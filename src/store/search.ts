@@ -18,6 +18,33 @@ export const SEARCH_PAGE_SIZE = 24
 /** 每次向后端多取一页的量：前端一页 24 条，后端一次取 48 条，减少往返 */
 const SEARCH_FETCH_SIZE = SEARCH_PAGE_SIZE * 2
 
+/**
+ * 单站搜索的前端等待上限：超过就标记超时、让出并发名额。
+ *
+ * 后端请求不会被取消（结果会进 Rust 侧 5 分钟缓存），但慢站/挂死站不能一直占着
+ * 并发槽——aowu 里个别站的 payload 初始化要 60s+，不设上限时 8 路并发会被拖到 100s。
+ */
+const SITE_SEARCH_TIMEOUT_MS = 25_000
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(
+      () => reject(new Error(`${label}超时（${Math.round(ms / 1000)} 秒）`)),
+      ms,
+    )
+    promise.then(
+      (value) => {
+        window.clearTimeout(timer)
+        resolve(value)
+      },
+      (err) => {
+        window.clearTimeout(timer)
+        reject(err)
+      },
+    )
+  })
+}
+
 function hitKey(hit: SearchHit): string {
   return `${hit.siteKey}:${hit.id}`
 }
@@ -26,7 +53,15 @@ function hitKey(hit: SearchHit): string {
 export interface SearchSiteRef {
   key: string
   name: string
+  /** TVBox 类型：0=XML/CMS、1=JSON、3=spider、4=HTTP 接口 */
+  type?: number
+  /** 站点 api（type3 时用来区分 jar / python / js：csp_ / py_ / js_ / drpy_ …） */
+  api?: string
 }
+
+/** 单站搜索的终态（用于顶部「已搜 / 超时 / 失败」统计） */
+export type SearchSiteStatus = 'pending' | 'loading' | 'done' | 'timeout' | 'error'
+
 
 /** 单个站点的搜索结果 */
 export interface SearchSiteGroup {
@@ -41,6 +76,12 @@ export interface SearchSiteGroup {
   loading: boolean
   /** 该站点搜索失败时的错误（不影响其它站点） */
   error: string
+  /** 该站点的检索状态（顶部统计用） */
+  status: SearchSiteStatus
+  /** TVBox 类型（侧栏类型徽标用） */
+  type?: number
+  /** 站点 api（侧栏类型徽标用） */
+  api?: string
 }
 
 /** 搜索选中项：全部站点聚合，或某个具体站点 */
@@ -166,6 +207,32 @@ export const useSearchStore = defineStore('search', {
     /** 有命中的站点数量 */
     hitSiteCount(state): number {
       return state.groups.filter((group) => group.hits.length > 0).length
+    },
+    /** 顶部状态条：本轮搜索的站点进度（对应 TVBox「源 65/65 超时 1」） */
+    searchStats(state): {
+      total: number
+      done: number
+      hit: number
+      timeout: number
+      failed: number
+      pending: number
+    } {
+      let done = 0
+      let hit = 0
+      let timeout = 0
+      let failed = 0
+      let pending = 0
+      for (const group of state.groups) {
+        if (group.status === 'pending' || group.status === 'loading') {
+          pending += 1
+          continue
+        }
+        done += 1
+        if (group.hits.length > 0) hit += 1
+        if (group.status === 'timeout') timeout += 1
+        else if (group.status === 'error') failed += 1
+      }
+      return { total: state.groups.length, done, hit, timeout, failed, pending }
     },
     /** 当前选中分组（选中 'all' 时为 undefined） */
     selectedGroup(state): SearchSiteGroup | undefined {
@@ -294,6 +361,9 @@ export const useSearchStore = defineStore('search', {
         nextPage: 0,
         loading: true,
         error: '',
+        status: 'pending' as SearchSiteStatus,
+        type: site.type,
+        api: site.api,
       }))
       if (!sites.length) {
         this.error = '当前线路没有可搜索的站点'
@@ -322,24 +392,32 @@ export const useSearchStore = defineStore('search', {
           const site = sites[index]
           const group = this.groups.find((item) => item.key === site.key)
           if (!group) continue
+          group.status = 'loading'
           try {
-            const res = await api.searchPageVideos(keyword, {
-              scope: 'current',
-              site: site.key,
-              page: 1,
-              pageSize: SEARCH_FETCH_SIZE,
-            })
+            const res = await withTimeout(
+              api.searchPageVideos(keyword, {
+                scope: 'current',
+                site: site.key,
+                page: 1,
+                pageSize: SEARCH_FETCH_SIZE,
+              }),
+              SITE_SEARCH_TIMEOUT_MS,
+              `「${site.name}」搜索`,
+            )
             if (seq !== this.searchSeq) return
             group.hits = res.items
             group.total = res.total
             group.nextPage = res.hasMore ? res.page + 1 : 0
             if (res.items.length && !this.arrived.includes(site.key)) this.arrived.push(site.key)
+            group.status = 'done'
           } catch (e) {
             if (seq !== this.searchSeq) return
             group.hits = []
             group.total = 0
             group.nextPage = 0
             group.error = api.formatError(e)
+            // 前端 25s 兜底超时和「站点报错」分开统计（对应 TVBox 顶部的「超时 N」）
+            group.status = String((e as Error)?.message || e).includes('超时') ? 'timeout' : 'error'
           } finally {
             if (seq === this.searchSeq) group.loading = false
           }
@@ -367,6 +445,7 @@ export const useSearchStore = defineStore('search', {
       if (!group) return
       group.loading = true
       group.error = ''
+      group.status = 'loading'
       try {
         const res = await api.searchPageVideos(keyword, {
           scope: 'current',
@@ -378,11 +457,13 @@ export const useSearchStore = defineStore('search', {
         group.total = res.total
         group.nextPage = res.hasMore ? res.page + 1 : 0
         this.visible[key] = SEARCH_PAGE_SIZE
+        group.status = 'done'
       } catch (e) {
         group.hits = []
         group.total = 0
         group.nextPage = 0
         group.error = api.formatError(e)
+        group.status = String((e as Error)?.message || e).includes('超时') ? 'timeout' : 'error'
       } finally {
         group.loading = false
       }

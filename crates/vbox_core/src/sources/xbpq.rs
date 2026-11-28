@@ -328,6 +328,9 @@ impl<'a> XbpqEngine<'a> {
                     name: name.trim().to_string(),
                     cover: non_empty(pic),
                     remark: non_empty(remark),
+                
+                    action: None,
+                    tag: None,
                 })
             })
             .collect()

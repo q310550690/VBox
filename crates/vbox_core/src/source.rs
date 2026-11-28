@@ -52,6 +52,20 @@ pub fn get_detail(cfg: &TvConfig, site_key: &str, id: &str) -> Result<VideoDetai
     }
 }
 
+/// 触发列表项按钮动作（TVBox `video.action` 语义：`spider.action(action)`）。
+///
+/// 当前只有 type3（jar spider）支持；返回值是蜘蛛给的 JSON 文本，前端按 `msg` 展示并刷新列表。
+pub fn run_action(cfg: &TvConfig, site_key: &str, action: &str) -> Result<Option<String>> {
+    let site = find_site(cfg, site_key)?;
+    match site.kind {
+        3 => mapped(site, crate::sources::spider::action(cfg, site, action)),
+        k => Err(CoreError::Config(format!(
+            "源类型 type={} 不支持 action 动作",
+            k
+        ))),
+    }
+}
+
 /// 解析播放地址（旧 API，无站点上下文；仅能处理直接播放页 + 全局解析链）
 pub fn resolve_play_url(cfg: &TvConfig, play_url: &str) -> Result<PlayResult> {
     crate::parse::run_parse_chain(cfg, play_url, None, &HashMap::new(), None)

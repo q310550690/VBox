@@ -9,7 +9,6 @@ import { computed, nextTick, onActivated, onDeactivated, onMounted, ref, watch }
 import { useRoute, useRouter } from 'vue-router'
 import type { ScrollbarInstance } from 'element-plus'
 import SolarIcon from '@/components/SolarIcon.vue'
-import BlurBackdrop from '@/components/BlurBackdrop.vue'
 import SearchInput from './components/SearchInput.vue'
 import KeywordHistory from './components/KeywordHistory.vue'
 import HotSearch from './components/HotSearch.vue'
@@ -17,8 +16,14 @@ import VideoGrid from '@/components/VideoGrid.vue'
 import SkeletonGrid from '@/components/SkeletonGrid.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import ErrorState from '@/components/ErrorState.vue'
+import * as api from '@/api'
 import { useConfigStore } from '@/store/config'
-import { useSearchStore, type SearchSelection, type SearchSiteRef } from '@/store/search'
+import {
+  useSearchStore,
+  type SearchSelection,
+  type SearchSiteGroup,
+  type SearchSiteRef,
+} from '@/store/search'
 import { useUiStore } from '@/store/ui'
 import { classifySite } from '@/utils/siteSupport'
 import type { SearchHit, VideoItem } from '@/types'
@@ -49,14 +54,83 @@ let savedResultScroll = 0
 let savedSiteScroll = 0
 /** 正在按 q 搜索的关键词：onMounted / onActivated 连续触发时避免重复发请求 */
 let pendingQuery = ''
+/** 本机图片代理前缀（catvod 结果封面可能带 `@Referer=…` 防盗链标记） */
+const imageProxyBase = ref<string | null>(null)
 
-/** 可搜索站点：与后端 search_all 的过滤保持一致（searchable=true 且非内置推送 type=-1），
- *  再排除本机不可加载的源（jar 等）——这些站点无法在本机发起搜索。 */
+/* ---------------- 子分类导航（TVBox folder / cover 语义，与点播页一致） ----------------
+   folder / cover 条目只在同一站点内下钻：进入时把所属站点 + 条目标签页 id 压栈，
+   返回上一级时出栈并重拉；栈空即回到搜索结果（关键词与结果一直保存在 search store 里）。 */
+
+/** 子分类层级：path 最后一项为当前层，空数组 = 搜索结果态 */
+interface FolderStep {
+  /** 该层所属站点（子分类不跨站） */
+  siteKey: string
+  /** 该层分类 id（进入时用条目 id） */
+  category: string
+  /** 该层名称（结果头展示） */
+  name: string
+}
+
+/** 子分类导航栈 */
+const folderPath = ref<FolderStep[]>([])
+/** 当前子分类列表 */
+const folderItems = ref<VideoItem[]>([])
+const folderLoading = ref(false)
+/** 当前子分类加载失败原因 */
+const folderError = ref('')
+/** 当前子分类已加载到的页码（下一页 = folderPage + 1） */
+const folderPage = ref(1)
+/** 当前子分类是否可能还有下一页（后端空数组即末页） */
+const folderHasNext = ref(false)
+/** 子分类列表请求序号：切层级 / 返回时让在途请求失效 */
+let folderReqSeq = 0
+/** 子分类列表离开前的滚动位置 */
+let savedFolderScroll = 0
+
+/** 可搜索站点：与 TVBox FastSearch 的过滤保持一致（只搜 searchable=true 的源，
+ *  type=-1 内置推送不参与），再排除本机不可加载的源（jar 等）——这些站点无法在本机发起搜索。
+ *  注意旧口径 `searchable !== false` 会把 searchable=0 的源也算进来（aowu 源有 19 个），
+ *  既拖慢首屏又和 TVBox 的结果集不一致。 */
 const searchSites = computed<SearchSiteRef[]>(() =>
   config.sortedSites
-    .filter((site) => site.type !== -1 && site.searchable !== false && classifySite(site).local)
-    .map((site) => ({ key: site.key, name: site.name })),
+    .filter((site) => site.type !== -1 && site.searchable === true && classifySite(site).local)
+    .map((site) => ({ key: site.key, name: site.name, type: site.type, api: site.api })),
 )
+
+/** 顶部状态条：源总数 / 可搜 / 已搜 / 命中 / 超时 / 失败 / 不支持（对齐 TVBox FastSearch 顶部）。 */
+const searchStatus = computed(() => {
+  const stats = searchStore.searchStats
+  const total = config.sortedSites.length
+  return {
+    total,
+    searchable: searchSites.value.length,
+    done: stats.done,
+    hit: stats.hit,
+    timeout: stats.timeout,
+    failed: stats.failed,
+    /** 不支持 = 源里不参与搜索的（searchable=0 / type=-1 / 本机跑不了的接口） */
+    unsupported: Math.max(0, total - searchSites.value.length),
+  }
+})
+
+/** 侧栏站点类型徽标：TVBox 的 type + api 前缀 → 简短标签（JAR / CMS / PY / JSON / T3 / T4）。 */
+function siteKindTag(group: SearchSiteGroup): { label: string; title: string } {
+  const type = group.type
+  const api = (group.api || '').toLowerCase()
+  if (type === 3) {
+    if (api.startsWith('csp_')) return { label: 'JAR', title: 'TVBox type3 · 安卓 jar 爬虫（JVM 车道）' }
+    if (api.startsWith('py')) return { label: 'PY', title: 'TVBox type3 · Python 爬虫' }
+    if (api.startsWith('js') || api.includes('drpy')) return { label: 'JS', title: 'TVBox type3 · JS(DRPY) 爬虫' }
+    if (api.startsWith('xyq')) return { label: 'XYQ', title: 'TVBox type3 · XYQHiker 规则' }
+    if (api.startsWith('xbpq')) return { label: 'XBPQ', title: 'TVBox type3 · XBPQ 规则' }
+    return { label: 'T3', title: 'TVBox type3 · 可执行 Spider 接口' }
+  }
+  if (type === 0) return { label: 'CMS', title: 'TVBox type0 · XML/CMS 采集接口' }
+  if (type === 1) return { label: 'JSON', title: 'TVBox type1 · JSON 采集接口' }
+  if (type === 4) return { label: 'T4', title: 'TVBox type4 · HTTP 远程接口' }
+  if (type === 2) return { label: 'T2', title: 'TVBox type2 接口' }
+  return { label: '—', title: '未知类型' }
+}
 
 /** 当前选中项标题（结果头左侧「搜索的名称」） */
 const selectedLabel = computed(() => {
@@ -74,6 +148,43 @@ const siteNameByKey = computed(() => {
   const map = new Map<string, string>()
   for (const group of searchStore.groups) map.set(group.key, group.name)
   return map
+})
+
+/** 左栏站点列表（对齐 TVBox FastSearch 的过滤栏语义）：
+ *  - 只展示**已有命中**的站点，并按「首个结果到达顺序」排列；
+ *  - 没有命中的源不占位（TVBox 的搜索源过滤栏同样只在有结果时加入站点名）；
+ *  - 当前选中站点即使暂时 0 命中也要保留，避免点击后从列表消失。 */
+const sidebarGroups = computed(() => {
+  // 常规搜索页保持原样：配置顺序、全部站点
+  if (!compactMode.value) return searchStore.groups
+  // 紧凑模式（msearch 进入）：按到达顺序、只列有命中的站点
+  const ordered = searchStore.orderedGroups
+  const hit = ordered.filter((group) => group.hits.length > 0)
+  if (searchStore.selectedKey === 'all') return hit
+  const selected = ordered.find((group) => group.key === searchStore.selectedKey)
+  if (selected && !hit.some((group) => group.key === selected.key)) return [...hit, selected]
+  return hit
+})
+
+/** 是否正在浏览子分类（folder / cover 条目打开） */
+const inFolder = computed(() => folderPath.value.length > 0)
+
+/** 当前子分类层级（不在子分类时为 undefined） */
+const folderCurrent = computed(() => folderPath.value[folderPath.value.length - 1])
+
+/** 当前子分类名称（结果头展示） */
+const folderTitle = computed(() => folderCurrent.value?.name ?? '')
+
+/** 当前子分类来源站点名 */
+const folderSiteName = computed(() => {
+  const key = folderCurrent.value?.siteKey
+  return key ? (siteNameByKey.value.get(key) ?? key) : ''
+})
+
+/** 子分类列表底部提示 */
+const folderHint = computed(() => {
+  if (folderLoading.value) return '正在加载…'
+  return folderHasNext.value ? '滚动到底部继续加载…' : '已经到底啦'
 })
 
 /** 当前选中项已展示的结果（给 id 加站点/下标前缀，避免跨站同名资源撞 key） */
@@ -95,9 +206,6 @@ const resultItems = computed<VideoItem[]>(() => {
       siteName: siteNameByKey.value.get(groupKey) ?? groupKey,
     }))
 })
-
-/** 整页模糊背景的封面：取当前结果第一条（无结果 / 无封面时回退页面底色） */
-const backdropCover = computed(() => resultItems.value[0]?.cover ?? null)
 
 /** 当前可见结果对应的原始命中（点击卡片时按 id 反查站点） */
 const visibleHits = computed<{ groupKey: string; hit: SearchHit }[]>(() => {
@@ -137,12 +245,40 @@ const streamingHint = computed(() => {
   return '已经到底啦'
 })
 
+/** 紧凑模式：由 msearch 条目进入（route.query.mode === 'compact'），顶部改为「返回 + 剧名 + 刷新」 */
+const compactMode = computed(() => route.query.mode === 'compact')
+
+/** 紧凑模式顶部显示的剧名（优先最近一次搜索词） */
+const compactTitle = computed(
+  () => searchStore.lastKeyword || searchStore.keyword || readQueryKeyword() || '搜索',
+)
+
+const compactRefreshing = computed(() => refreshing.value || searchStore.loading)
+
+/** 紧凑模式返回：优先回到上一页（详情 / 列表），无历史时才回点播首页 */
+function onCompactBack() {
+  if (window.history.length > 1) {
+    router.back()
+    return
+  }
+  goBack()
+}
+
 onMounted(() => {
   pageActive = true
   // 热搜异步加载，不阻塞搜索
   void searchStore.loadHotKeywords()
-  // 首次进入：/search?q=片名（首页豆瓣卡片）自动搜索；无 q 则保持初始态
+  // 首次进入：/search?q=片名（首页豆瓣卡片 / msearch: 条目）自动搜索；无 q 则保持初始态
   applyQuerySearch()
+  // 本机图片代理基址（失败时保持 null，封面退化为直连）
+  void api
+    .localBase()
+    .then((base) => {
+      imageProxyBase.value = base ? `${base}/img?url=` : null
+    })
+    .catch(() => {
+      imageProxyBase.value = null
+    })
 })
 
 onActivated(() => {
@@ -217,17 +353,25 @@ function restoreOne(scroller: ScrollbarInstance | null, target: number) {
   scroller.setScrollTop(target)
 }
 
-/** 缓存页面重新插入后恢复结果区 / 站点列表的滚动位置 */
+/** 缓存页面重新插入后恢复结果区（子分类导航时是分类列表）/ 站点列表的滚动位置 */
 function restoreScroll() {
   void nextTick(() => {
-    restoreOne(resultScrollRef.value, savedResultScroll)
+    restoreResultScroll()
     restoreOne(siteScrollRef.value, savedSiteScroll)
     // 卡片高度可能受图片 / 字体二次布局影响，稍后再补一次（不会盖住用户的新位置）
     window.setTimeout(() => {
-      restoreOne(resultScrollRef.value, savedResultScroll)
+      restoreResultScroll()
       restoreOne(siteScrollRef.value, savedSiteScroll)
     }, 80)
   })
+}
+
+/** 结果区恢复：子分类导航时套用分类列表的位置，否则套用搜索结果的位置 */
+function restoreResultScroll() {
+  restoreOne(
+    resultScrollRef.value,
+    inFolder.value ? savedFolderScroll : savedResultScroll,
+  )
 }
 
 /** KeepAlive 复用期间 q 变化（再次从首页豆瓣卡片进入）时按新关键词搜索 */
@@ -245,6 +389,8 @@ watch(
   (name, prev) => {
     if (prev !== 'search' || name === 'search' || name === 'detail') return
     appliedQuery = null
+    // 离开搜索页：子分类导航状态不再保留（下次进入按新入口重新开始）
+    resetFolder()
   },
 )
 
@@ -257,6 +403,8 @@ async function runSearch() {
     inputRef.value?.focus()
     return
   }
+  // 新搜索从搜索结果态开始：退出子分类导航（与点播页切换分类时清空 folderStack 一致）
+  resetFolder()
   // 首次进入时配置可能还没加载完：等一小会再判断“没有可搜索站点”
   for (let i = 0; i < 30 && !config.initialized && !searchSites.value.length; i += 1) {
     await new Promise((resolve) => window.setTimeout(resolve, 100))
@@ -270,6 +418,13 @@ async function runSearch() {
 }
 
 async function onRefresh() {
+  // 子分类导航：刷新当前分类列表（而不是搜索结果）
+  if (inFolder.value) {
+    if (folderLoading.value) return
+    await loadFolder(1)
+    scrollFolderTop()
+    return
+  }
   if (refreshing.value) return
   await searchStore.refreshCurrent(searchSites.value)
   scrollResultTop()
@@ -296,6 +451,7 @@ function onClearHistory() {
 
 /** Esc / 清空：输入与结果一起复位，回到初始态 */
 function onClearInput() {
+  resetFolder()
   searchStore.reset()
   inputRef.value?.focus()
 }
@@ -304,9 +460,12 @@ function focusInput() {
   inputRef.value?.focus()
 }
 
-/** 点击站点：切换右侧结果并回到顶部 */
+/** 点击站点：切换右侧结果并回到顶部；子分类导航状态下切站点先回到搜索结果态 */
 function onSelectSite(key: SearchSelection) {
-  if (searchStore.selectedKey === key) return
+  const wasInFolder = inFolder.value
+  // 子分类列表只属于当前站点：切站点时先退出子分类导航
+  if (wasInFolder) resetFolder()
+  if (!wasInFolder && searchStore.selectedKey === key) return
   searchStore.selectSite(key)
   scrollResultTop()
 }
@@ -325,6 +484,20 @@ function resultWrap(): HTMLElement | undefined {
 
 function onResultScroll(payload: { scrollTop: number; scrollLeft: number }) {
   if (!pageActive) return
+  // 子分类导航：滚动到底部继续拉该分类的下一页
+  if (inFolder.value) {
+    savedFolderScroll = payload.scrollTop
+    const wrap = resultWrap()
+    if (!wrap) return
+    if (
+      wrap.scrollHeight - payload.scrollTop - wrap.clientHeight < 120 &&
+      folderHasNext.value &&
+      !folderLoading.value
+    ) {
+      void loadFolder(folderPage.value + 1)
+    }
+    return
+  }
   // 记录位置：KeepAlive 停用后 DOM 重新插入会丢 scrollTop
   savedResultScroll = payload.scrollTop
   const wrap = resultWrap()
@@ -350,7 +523,10 @@ watch(
 watch(
   () => config.enabled,
   (next, prev) => {
-    if (prev && next && next !== prev) searchStore.resetResults()
+    if (prev && next && next !== prev) {
+      searchStore.resetResults()
+      resetFolder()
+    }
   },
 )
 
@@ -360,12 +536,161 @@ watch(
   () => scrollResultTop(),
 )
 
-/** 点击结果卡片：按命中项自带的 siteKey 进入详情 */
-function onSelect(item: VideoItem) {
+/* ---------------- 条目点击：action / folder / 详情（与点播页一致） ---------------- */
+
+/** 按钮条目动作回执 → 提示文案：解析 JSON 的 `msg`；不是 JSON 时把原文当提示（与点播页一致） */
+function actionMessage(raw: string | null): string {
+  const text = raw?.trim()
+  if (!text) return ''
+  try {
+    const parsed = JSON.parse(text) as unknown
+    if (typeof parsed === 'string') return parsed.trim()
+    if (parsed && typeof parsed === 'object') {
+      const msg = (parsed as { msg?: unknown }).msg
+      if (typeof msg === 'string') return msg.trim()
+    }
+  } catch {
+    // 不是 JSON：当作纯文本提示
+  }
+  return text
+}
+
+/** 执行按钮条目动作：按回执 msg 提示，随后刷新当前列表（动作可能改变列表内容） */
+async function runItemAction(siteKey: string, action: string) {
+  try {
+    const raw = await api.runAction(siteKey, action)
+    const msg = actionMessage(raw)
+    if (msg) ui.notify(msg, 'warning')
+    // 动作可能改变当前列表内容：子分类里刷新分类列表，搜索结果里刷新当前搜索结果
+    if (inFolder.value) await loadFolder(1)
+    else await searchStore.refreshCurrent(searchSites.value)
+  } catch (e) {
+    ui.notify('动作执行失败：' + api.formatError(e), 'error')
+  }
+}
+
+/** 进入 folder / cover 子分类：用条目 id 作为分类重新拉列表 */
+function enterFolder(item: VideoItem, siteKey: string) {
+  folderPath.value = [
+    ...folderPath.value,
+    { siteKey, category: item.id, name: item.name },
+  ]
+  folderItems.value = []
+  folderError.value = ''
+  folderPage.value = 1
+  folderHasNext.value = false
+  folderReqSeq += 1
+  scrollFolderTop()
+  void loadFolder(1)
+}
+
+/** 返回上一级：出栈并重拉上一级列表；栈空即回到搜索前的搜索结果态 */
+function backFolder() {
+  if (!folderPath.value.length) return
+  folderPath.value = folderPath.value.slice(0, -1)
+  folderItems.value = []
+  folderError.value = ''
+  folderPage.value = 1
+  folderHasNext.value = false
+  folderReqSeq += 1
+  if (!folderPath.value.length) {
+    // 搜索结果一直保存在 search store 里：回到搜索态只恢复滚动位置，不重新请求
+    void nextTick(() => {
+      restoreResultScroll()
+      window.setTimeout(restoreResultScroll, 80)
+    })
+    return
+  }
+  scrollFolderTop()
+  void loadFolder(1)
+}
+
+/** 退出子分类导航（新搜索 / 清空 / 切站点 / 切线路时） */
+function resetFolder() {
+  folderPath.value = []
+  folderItems.value = []
+  folderError.value = ''
+  folderPage.value = 1
+  folderHasNext.value = false
+  folderReqSeq += 1
+}
+
+/** 拉取当前子分类列表：page=1 替换，后续页按 id 去重追加 */
+async function loadFolder(page = folderPage.value) {
+  const current = folderCurrent.value
+  if (!current) return
+  const seq = ++folderReqSeq
+  folderLoading.value = true
+  folderError.value = ''
+  try {
+    const res = await api.listVideos(current.siteKey, current.category, page)
+    if (seq !== folderReqSeq) return
+    if (page === 1) {
+      folderItems.value = res
+      folderHasNext.value = res.length > 0
+    } else {
+      const known = new Set(folderItems.value.map((item) => item.id))
+      const added = res.filter((item) => !known.has(item.id))
+      folderItems.value = [...folderItems.value, ...added]
+      // 后端返回空数组即末页；整页重复（源不支持翻页）也视为到底，避免滚动反复请求
+      folderHasNext.value = res.length > 0 && added.length > 0
+    }
+    folderPage.value = page
+  } catch (e) {
+    if (seq !== folderReqSeq) return
+    folderError.value = api.formatError(e)
+    if (page === 1) folderItems.value = []
+    folderHasNext.value = false
+  } finally {
+    if (seq === folderReqSeq) folderLoading.value = false
+  }
+}
+
+/** 子分类列表回到顶部 */
+function scrollFolderTop() {
+  savedFolderScroll = 0
+  void nextTick(() => resultScrollRef.value?.setScrollTop(0))
+}
+
+/**
+ * 点击结果卡片（与点播页一致的三类语义）：
+ * ① `action` 非空 → 按钮项：执行 spider 动作，不进入详情；
+ * ② `tag` 为 folder / cover → 子分类导航：用条目 id 作为分类重新拉列表；
+ * ③ 其余 → 进入详情。
+ */
+async function onSelect(item: VideoItem) {
+  // 子分类列表里的条目：站点取当前层级来源站点，id 就是源站原始 id
+  if (inFolder.value) {
+    const current = folderCurrent.value
+    if (!current) return
+    if (item.action) {
+      await runItemAction(current.siteKey, item.action)
+      return
+    }
+    if (item.tag === 'folder' || item.tag === 'cover') {
+      enterFolder(item, current.siteKey)
+      return
+    }
+    void router.push({
+      name: 'vod-detail',
+      params: { site: current.siteKey, id: item.id },
+      state: { vodCategory: folderTitle.value },
+    })
+    return
+  }
+  // 搜索结果条目：按命中项自带的 siteKey 定位站点（展示 id 带前缀，跳转用原始 id）
   const entry = visibleHits.value.find(({ groupKey, hit }, index) => {
     return `${groupKey}:${index}:${hit.id}` === item.id
   })
   if (!entry) return
+  if (entry.hit.action) {
+    await runItemAction(entry.groupKey, entry.hit.action)
+    return
+  }
+  if (entry.hit.tag === 'folder' || entry.hit.tag === 'cover') {
+    enterFolder(entry.hit, entry.groupKey)
+    return
+  }
   void router.push({
     name: 'vod-detail',
     params: { site: entry.groupKey, id: entry.hit.id },
@@ -379,11 +704,49 @@ function goBack() {
 </script>
 
 <template>
-  <!-- 整页模糊封面背景：铺满内容区，页面内容浮在其上 -->
-  <BlurBackdrop :cover="backdropCover" />
   <div class="page search-page">
-    <!-- 顶部：左（搜索输入框 + 搜索历史） / 右（热搜条目，跨两行） -->
-    <section class="search-top">
+    <!-- 顶部：紧凑模式（msearch 进入：返回 + 剧名 + 刷新）/ 常规模式（搜索框 + 历史 + 热搜） -->
+    <section
+      v-if="compactMode"
+      class="search-top search-top-compact panel"
+    >
+      <el-button
+        circle
+        aria-label="返回上一页"
+        @click="onCompactBack"
+      >
+        <template #icon><SolarIcon name="arrow-left" /></template>
+      </el-button>
+      <span class="compact-title" :title="compactTitle">{{ compactTitle }}</span>
+      <!-- 搜索状态并入 header（不单独占一行）：源/已搜/超时/失败/不支持/命中 -->
+      <span class="compact-status" role="status" aria-live="polite">
+        <span class="search-status-main">
+          搜索{{ searchStore.loading ? '中' : '完成' }} {{ searchStore.totalCount }}
+        </span>
+        <span class="search-status-item">源 {{ searchStatus.searchable }}</span>
+        <span class="search-status-item">已搜 {{ searchStatus.done }}/{{ searchStatus.searchable }}</span>
+        <span class="search-status-item" :class="{ warn: searchStatus.timeout > 0 }">
+          超时 {{ searchStatus.timeout }}
+        </span>
+        <span class="search-status-item" :class="{ warn: searchStatus.failed > 0 }">
+          失败 {{ searchStatus.failed }}
+        </span>
+        <span class="search-status-item">不支持 {{ searchStatus.unsupported }}</span>
+        <span class="search-status-item hint">命中 {{ searchStatus.hit }} 个源</span>
+      </span>
+      <el-button
+        circle
+        class="refresh-btn"
+        :loading="compactRefreshing"
+        aria-label="刷新搜索结果"
+        @click="onRefresh"
+      >
+        <template #icon>
+          <SolarIcon name="refresh" :class="{ spinning: compactRefreshing }" />
+        </template>
+      </el-button>
+    </section>
+    <section v-else class="search-top">
       <div class="search-left">
         <section class="search-bar panel">
           <el-button
@@ -436,7 +799,7 @@ function goBack() {
             <span class="site-count">{{ searchStore.totalCount }}</span>
           </button>
           <button
-            v-for="group in searchStore.groups"
+            v-for="group in sidebarGroups"
             :key="group.key"
             type="button"
             class="site-item"
@@ -445,6 +808,7 @@ function goBack() {
             @click="onSelectSite(group.key)"
           >
             <span class="site-name">{{ group.name }}</span>
+            <span class="site-kind" :title="siteKindTag(group).title">{{ siteKindTag(group).label }}</span>
             <span v-if="group.loading" class="site-loading" aria-label="搜索中" />
             <span v-else class="site-count" :class="{ zero: !group.total && !group.hits.length }">
               {{ group.total || group.hits.length }}
@@ -455,29 +819,71 @@ function goBack() {
 
       <!-- 右：当前站点结果 -->
       <section class="result-pane panel" aria-label="搜索结果">
-        <header class="result-head">
+        <!-- 紧凑模式顶部已显示剧名/状态，结果区不再重复一行；子分类（folder）仍保留返回上一级 -->
+        <header v-if="!compactMode || inFolder" class="result-head">
           <div class="result-title">
-            <span class="result-keyword">
-              搜索「{{ searchStore.lastKeyword || searchStore.keyword || '—' }}」
-            </span>
-            <span class="result-meta">
-              {{ searchStore.selectedTotal }} 条 · {{ selectedLabel }}
-              <template v-if="searchStore.selectedKey === 'all'">
-                · {{ searchStore.hitSiteCount }} 个站点命中
-              </template>
-            </span>
-            <el-tag v-if="config.demoMode" effect="light" type="warning">演示数据</el-tag>
+            <!-- 子分类导航：返回上一级 + 当前分类名（与点播页 folder 语义一致） -->
+            <template v-if="inFolder">
+              <button type="button" class="folder-back" @click="backFolder">
+                ← 返回上一级
+              </button>
+              <span class="result-keyword">{{ folderTitle || '子分类' }}</span>
+              <span class="result-meta">
+                {{ folderItems.length }} 条 · {{ folderSiteName }}
+              </span>
+            </template>
+            <template v-else>
+              <span class="result-keyword">
+                搜索「{{ searchStore.lastKeyword || searchStore.keyword || '—' }}」
+              </span>
+              <span class="result-meta">
+                {{ searchStore.selectedTotal }} 条 · {{ selectedLabel }}
+                <template v-if="searchStore.selectedKey === 'all'">
+                  · {{ searchStore.hitSiteCount }} 个站点命中
+                </template>
+              </span>
+              <el-tag v-if="config.demoMode" effect="light" type="warning">演示数据</el-tag>
+            </template>
           </div>
-          <el-tooltip content="刷新当前结果" placement="left">
+          <!-- 常规模式：仅在结果头右侧补「源/已搜/超时/失败/不支持」；
+               条数与命中站数已在标题行，避免同一信息出现两次（整行单行显示） -->
+          <span v-if="!compactMode" class="result-status" role="status" aria-live="polite">
+            <span class="search-status-item">源 {{ searchStatus.searchable }}</span>
+            <span class="search-status-item">已搜 {{ searchStatus.done }}/{{ searchStatus.searchable }}</span>
+            <span class="search-status-item" :class="{ warn: searchStatus.timeout > 0 }">
+              超时 {{ searchStatus.timeout }}
+            </span>
+            <span class="search-status-item" :class="{ warn: searchStatus.failed > 0 }">
+              失败 {{ searchStatus.failed }}
+            </span>
+            <span class="search-status-item">不支持 {{ searchStatus.unsupported }}</span>
+          </span>
+          <!-- 紧凑模式顶部已有刷新按钮，结果头不再重复 -->
+          <el-tooltip
+            v-if="!compactMode"
+            :content="inFolder ? '刷新当前分类' : '刷新当前结果'"
+            placement="left"
+          >
             <el-button
               circle
               class="refresh-btn"
-              :disabled="!searchStore.searched || !searchStore.lastKeyword || refreshing"
-              :aria-label="`刷新${selectedLabel}搜索结果`"
+              :disabled="
+                inFolder
+                  ? folderLoading
+                  : !searchStore.searched || !searchStore.lastKeyword || refreshing
+              "
+              :aria-label="
+                inFolder
+                  ? `刷新${folderTitle || '当前'}分类列表`
+                  : `刷新${selectedLabel}搜索结果`
+              "
               @click="onRefresh"
             >
               <template #icon>
-                <SolarIcon name="refresh" :class="{ spinning: refreshing }" />
+                <SolarIcon
+                  name="refresh"
+                  :class="{ spinning: inFolder ? folderLoading : refreshing }"
+                />
               </template>
             </el-button>
           </el-tooltip>
@@ -488,52 +894,81 @@ function goBack() {
           class="result-scroll"
           @scroll="onResultScroll"
         >
-          <div class="result-body">
-            <!-- ① 全局搜索失败（如当前线路没有可搜索站点） -->
-            <ErrorState
-              v-if="searchStore.error"
-              :message="searchStore.error"
-              title="搜索失败"
-              retry-text="重试"
-              @retry="runSearch"
-            />
-
-            <!-- ② 已搜索：结果边到边展示，不再等所有站点一次性返回 -->
-            <template v-else-if="searchStore.searched">
-              <!-- 单站刷新失败 -->
+          <div class="result-body" :class="{ 'result-body--compact': compactMode }">
+            <!-- 子分类导航（TVBox folder / cover 条目）：用条目 id 作为分类重新拉取的列表 -->
+            <template v-if="inFolder">
               <ErrorState
-                v-if="searchStore.selectedGroup?.error && !resultItems.length"
-                :message="searchStore.selectedGroup.error"
-                title="站点搜索失败"
+                v-if="folderError"
+                :message="folderError"
+                title="加载分类列表失败"
                 retry-text="重试"
-                @retry="onRefresh"
+                @retry="loadFolder(1)"
               />
 
-              <!-- 还没有任何结果、仍在检索：骨架 -->
-              <SkeletonGrid v-else-if="!resultItems.length && selectedPending" :count="12" />
+              <!-- 首次进入该分类、仍在加载：骨架 -->
+              <SkeletonGrid v-else-if="!folderItems.length && folderLoading" :count="12" />
 
-              <!-- 搜索结束且没有结果 -->
               <EmptyState
-                v-else-if="!resultItems.length"
-                title="没有找到相关结果"
-                :desc="emptyDesc"
-                action-text="换个关键词"
-                @action="focusInput"
+                v-else-if="!folderItems.length"
+                title="该分类暂无内容"
+                desc="返回上一级，或切换到其它站点看看"
               />
 
-              <!-- 结果卡片 + 滚动到底自动加载下一页 -->
+              <!-- 分类条目卡片 + 滚动到底自动加载下一页 -->
               <template v-else>
-                <VideoGrid :items="resultItems" @select="onSelect" />
-                <p class="load-more">{{ streamingHint }}</p>
+                <VideoGrid :items="folderItems" :image-proxy="imageProxyBase" @select="onSelect" />
+                <p class="load-more">{{ folderHint }}</p>
               </template>
             </template>
 
-            <!-- ③ 初始态 -->
-            <EmptyState
-              v-else
-              title="输入关键词开始搜索"
-              desc="默认全站点搜索：输入片名 / 演员 / 关键词，按 Enter 直接搜索；结果按站点分组展示"
-            />
+            <!-- 搜索结果态：原有三态交互保持不变 -->
+            <template v-else>
+              <!-- ① 全局搜索失败（如当前线路没有可搜索站点） -->
+              <ErrorState
+                v-if="searchStore.error"
+                :message="searchStore.error"
+                title="搜索失败"
+                retry-text="重试"
+                @retry="runSearch"
+              />
+
+              <!-- ② 已搜索：结果边到边展示，不再等所有站点一次性返回 -->
+              <template v-else-if="searchStore.searched">
+                <!-- 单站刷新失败 -->
+                <ErrorState
+                  v-if="searchStore.selectedGroup?.error && !resultItems.length"
+                  :message="searchStore.selectedGroup.error"
+                  title="站点搜索失败"
+                  retry-text="重试"
+                  @retry="onRefresh"
+                />
+
+                <!-- 还没有任何结果、仍在检索：骨架 -->
+                <SkeletonGrid v-else-if="!resultItems.length && selectedPending" :count="12" />
+
+                <!-- 搜索结束且没有结果 -->
+                <EmptyState
+                  v-else-if="!resultItems.length"
+                  title="没有找到相关结果"
+                  :desc="emptyDesc"
+                  action-text="换个关键词"
+                  @action="focusInput"
+                />
+
+                <!-- 结果卡片 + 滚动到底自动加载下一页 -->
+                <template v-else>
+                  <VideoGrid :items="resultItems" :image-proxy="imageProxyBase" @select="onSelect" />
+                  <p class="load-more">{{ streamingHint }}</p>
+                </template>
+              </template>
+
+              <!-- ③ 初始态 -->
+              <EmptyState
+                v-else
+                title="输入关键词开始搜索"
+                desc="默认全站点搜索：输入片名 / 演员 / 关键词，按 Enter 直接搜索；结果按站点分组展示"
+              />
+            </template>
           </div>
         </el-scrollbar>
       </section>
@@ -585,6 +1020,99 @@ function goBack() {
 .hot-panel {
   min-width: 0;
   min-height: 0;
+}
+
+/* —— 紧凑模式顶部：与详情页头部一致（返回 / 剧名 / 刷新），高度远小于常规搜索区 —— */
+.search-top-compact {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  height: 56px;
+  min-height: 56px;
+  padding: 8px 12px;
+  box-sizing: border-box;
+}
+
+.compact-status {
+  display: flex;
+  flex: 1;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+  overflow: hidden;
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.compact-title {
+  flex: 0 0 auto;
+  max-width: 40%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 18px;
+  font-weight: 600;
+}
+
+/* —— 顶部状态条（源/已搜/超时/失败/不支持） —— */
+.search-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  flex-shrink: 0;
+  padding: 8px 14px;
+  font-size: 12px;
+  color: var(--text-muted, #9aa3af);
+  line-height: 1.4;
+}
+
+.search-status-main {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.search-status-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.search-status-item.warn {
+  color: #e0a458;
+}
+
+.search-status-item.hint {
+  margin-left: auto;
+  opacity: 0.85;
+}
+
+/* —— 侧栏类型标识（JAR/CMS/PY/JSON/T*）：与数量同款小字，不抢站点名 —— */
+.site-kind {
+  flex-shrink: 0;
+  min-width: 0;
+  padding: 0 2px;
+  background: none;
+  color: var(--text-faint);
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  line-height: 18px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.site-item:hover .site-kind {
+  color: var(--text-muted);
+}
+
+.site-item.active .site-kind {
+  color: var(--accent);
+  opacity: 0.72;
 }
 
 /* —— 结果 3/7 布局 —— */
@@ -643,6 +1171,8 @@ function goBack() {
 }
 
 .site-name {
+  flex: 1 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -719,17 +1249,16 @@ function goBack() {
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
-  padding: 0 0 var(--space-3);
-  border-bottom: 1px solid var(--border-lighter);
   flex-shrink: 0;
 }
 
 .result-title {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: var(--space-2);
   min-width: 0;
+  overflow: hidden;
 }
 
 .result-keyword {
@@ -743,8 +1272,45 @@ function goBack() {
 }
 
 .result-meta {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  line-height: 1;
+  color: var(--text-muted);
+}
+.result-status {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  margin-left: auto;
+  min-width: 0;
+  overflow: hidden;
   font-size: 12px;
   color: var(--text-muted);
+  white-space: nowrap;
+}
+
+/* 子分类返回上一级（与点播页 folder-bar 的返回入口同款） */
+.folder-back {
+  flex-shrink: 0;
+  height: 30px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: var(--fill-1);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  transition: var(--transition-color);
+}
+
+.folder-back:hover {
+  color: var(--accent);
 }
 
 .refresh-btn {
@@ -759,6 +1325,11 @@ function goBack() {
 .result-body {
   padding: var(--space-3) 0;
   padding-bottom: 0;
+}
+
+/* 紧凑模式顶部已是 56px 的返回/剧名/刷新条，结果区不再留上边距；常规模式保留 */
+.result-body--compact {
+  padding-top: 0;
 }
 
 .load-more {

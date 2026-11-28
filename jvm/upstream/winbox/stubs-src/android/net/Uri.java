@@ -108,6 +108,14 @@ public class Uri extends LegacyUriBuilderApi {
         catch (UnsupportedEncodingException e) { return value; }
     }
 
+    public static String encode(String value, String charset) {
+        try {
+            return URLEncoder.encode(value, charset == null || charset.isEmpty() ? "UTF-8" : charset);
+        } catch (Exception e) {
+            return value;
+        }
+    }
+
     public static String decode(String value) {
         try { return URLDecoder.decode(value, "UTF-8"); }
         catch (Exception e) { return value; }
@@ -147,7 +155,21 @@ public class Uri extends LegacyUriBuilderApi {
 
     public static class Builder extends Uri {
         private final String base;
+        public Builder() { super(""); this.base = ""; }
+
         Builder(String base) { super(base); this.base = base; }
+
+        public Builder encodedPath(String path) {
+            if (path == null || path.isEmpty()) return this;
+            StringBuilder sb = new StringBuilder(base);
+            if (!base.isEmpty() && !base.endsWith("/") && !path.startsWith("/")) sb.append('/');
+            sb.append(path);
+            return new Builder(sb.toString());
+        }
+
+        public Builder encodedQuery(String query) { return query(query); }
+
+        public Builder encodedAuthority(String authority) { return new Builder(base); }
         public Builder appendQueryParameter(String key, String value) {
             String sep = base.contains("?") ? "&" : "?";
             return new Builder(base + sep + encode(key) + "=" + encode(value == null ? "" : value));

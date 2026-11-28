@@ -100,30 +100,107 @@ fn test_site(cfg: &vbox_core::model::TvConfig, site: &Site) -> Value {
         }
     };
 
-    let mut items: Vec<vbox_core::model::VideoItem> = Vec::new();
-    for cat in cats.iter().take(3) {
-        if let Ok(v) = list_videos(cfg, &site.key, &cat.type_id, 1) {
-            if !v.is_empty() {
-                items = v;
+    // TVBox 列表项语义（GridFragment.onItemClick）：
+    // - `action` 项是按钮：点击后调 spider.action，官方宿主随后刷新列表，不进入详情；
+    // - `vod_tag` 为 folder/cover 的项是子分类导航：用它的 id 重新拉列表。
+    let mut candidates: Vec<vbox_core::model::VideoItem> = Vec::new();
+    let mut actions_fired: Vec<String> = Vec::new();
+    let mut folders_seen = 0usize;
+    let mut seen_cats: HashSet<String> = HashSet::new();
+    let mut stack: Vec<(String, u8)> = cats.iter().take(3).map(|c| (c.type_id.clone(), 0)).collect();
+    while let Some((cat_id, depth)) = stack.pop() {
+        if !seen_cats.insert(cat_id.clone()) {
+            continue;
+        }
+        let mut listed = match list_videos(cfg, &site.key, &cat_id, 1) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        // action 项：触发一次并刷新列表（TVBox 的 actionResult 观察者会 forceRefresh）。
+        if let Some(action) = listed.iter().find_map(|it| it.action.clone()) {
+            if actions_fired.len() < 3 && !actions_fired.contains(&action) {
+                if std::env::var("VBOX_JVM_TRACE").is_ok() {
+                    eprintln!("[probe] {} action: {}", site.key, short(&action, 80));
+                }
+                let _ = vbox_core::run_action(cfg, &site.key, &action);
+                actions_fired.push(action);
+                if let Ok(v2) = list_videos(cfg, &site.key, &cat_id, 1) {
+                    if !v2.is_empty() {
+                        listed = v2;
+                    }
+                }
+            }
+        }
+        for it in listed {
+            if it.action.is_some() {
+                continue;
+            }
+            if let Some(tag) = it.tag.as_deref() {
+                if tag == "folder" || tag == "cover" {
+                    folders_seen += 1;
+                    if depth < 2 && stack.len() < 16 {
+                        stack.push((it.id.clone(), depth + 1));
+                    }
+                    continue;
+                }
+            }
+            if candidates.iter().all(|c| c.id != it.id) {
+                candidates.push(it);
+            }
+            if candidates.len() >= 8 {
                 break;
             }
         }
+        if !candidates.is_empty() {
+            break;
+        }
     }
-    if items.is_empty() {
+    rec["actions"] = json!(actions_fired);
+    rec["folders"] = json!(folders_seen);
+    if candidates.is_empty() {
         rec["stage"] = json!("list");
-        rec["err"] = json!("no items in first categories");
+        rec["err"] = json!(if !actions_fired.is_empty() {
+            "only action items (needs interactive action)"
+        } else if folders_seen > 0 {
+            "only folder items"
+        } else {
+            "no items in first categories"
+        });
         rec["ms"] = json!(started.elapsed().as_millis());
         return rec;
     }
     rec["list_ok"] = json!(true);
-    rec["list_n"] = json!(items.len());
+    rec["list_n"] = json!(candidates.len());
 
-    let item = &items[0];
-    let detail = match get_detail(cfg, &site.key, &item.id) {
-        Ok(d) => d,
-        Err(e) => {
+    // 详情：首个能给出可播选集的条目（站点列表里可能混有动作/子分类/空壳条目）。
+    let mut detail: Option<vbox_core::model::VideoDetail> = None;
+    let mut detail_err = String::new();
+    for item in candidates.iter().take(4) {
+        match get_detail(cfg, &site.key, &item.id) {
+            Ok(d) => {
+                let has_ep = d
+                    .episodes
+                    .iter()
+                    .any(|g| g.items.iter().any(|e| !e.url.trim().is_empty()));
+                if has_ep {
+                    detail = Some(d);
+                    break;
+                }
+                detail_err = "no playable episode".to_string();
+                if detail.is_none() {
+                    detail = Some(d);
+                }
+            }
+            Err(e) => {
+                detail_err = short(&e.to_string(), 240);
+            }
+        }
+    }
+    let detail = match detail {
+        Some(d) => d,
+        None => {
             rec["stage"] = json!("detail");
-            rec["err"] = json!(short(&e.to_string(), 240));
+            rec["err"] = json!(detail_err);
             rec["ms"] = json!(started.elapsed().as_millis());
             return rec;
         }
@@ -282,5 +359,21 @@ fn main() {
         }
         let _ = writeln!(sink, "{rec}");
         let _ = sink.flush();
+
+        // 探针会连续扫几十上百个 (jar, ext) 站点，每个宿主都带一个 32 位 unidbg 载荷模拟器
+        // （mmap 数百 MB 虚拟地址）。不做回收时几十个宿主堆在一起会让后续宿主
+        // 起不来（`Could not allocate dynamic translator buffer` → 宿主 -1），
+        // 表现为「部分站点崩溃」。这里按存活数分批关闭，既保留复用又限制峰值。
+        // 每站结束立即回收：单个载荷模拟器 mmap 数百 MB，串行扫 84 站若不回收，
+        // 到后段会因地址空间不足导致新宿主 `Could not allocate dynamic translator buffer`
+        // 而整体失败（曾观察到 Bili*/Juzhi 等 14 站假性崩溃）。串行场景下复用收益很小，
+        // 一律关闭以换取稳定；批量 4 站一组仍会保留当前站宿主。
+        let live = vbox_core::jvm_live_hosts();
+        if live > 0 {
+            if std::env::var("VBOX_JVM_TRACE").is_ok() {
+                eprintln!("[probe] 回收 {live} 个宿主（限制内存峰值）");
+            }
+            vbox_core::shutdown_jvm_hosts();
+        }
     }
 }

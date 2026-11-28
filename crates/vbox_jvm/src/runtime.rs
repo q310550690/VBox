@@ -20,6 +20,18 @@ pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 /// 默认堆上限（与参考实现一致：蜘蛛是 IO 密集，256 MB 足够且省内存）。
 pub const DEFAULT_HEAP_MB: u32 = 256;
 
+/// 桌面 JVM 与 Android 的默认 HTTP UA 不同：`HttpURLConnection` 在桌面会发
+/// `Java/17.0.x`，在 Android 上发 `Dalvik/2.1.0 (Linux; U; Android <ver>; <model> Build/<id>)`。
+/// 部分站点（尤其墙外/网盘系）按 UA 判定客户端，桌面默认串会被直接拒绝或返回错误 JSON。
+/// 这里默认按「小米盒子 4 / Android 9」口径给值，`VBOX_HTTP_AGENT` 可整体覆盖。
+pub fn default_http_agent() -> String {
+    std::env::var("VBOX_HTTP_AGENT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Dalvik/2.1.0 (Linux; U; Android 14; TVBox Build/TVBOX)".to_string())
+}
+
 /// 拉起宿主时固定携带的 JVM 参数（顺序稳定，便于测试断言）。
 pub fn default_jvm_args(heap_mb: u32) -> Vec<String> {
     let mut args: Vec<String> = vec![
@@ -30,6 +42,8 @@ pub fn default_jvm_args(heap_mb: u32) -> Vec<String> {
         "-Dfile.encoding=UTF-8".into(),
         "-Dsun.stdout.encoding=UTF-8".into(),
         "-Dsun.stderr.encoding=UTF-8".into(),
+        // 设备模拟：把 `HttpURLConnection` 的默认 UA 换成 Android 的 Dalvik 串。
+        format!("-Dhttp.agent={}", default_http_agent()),
     ];
     // 蜘蛛普遍用反射摸 JDK 内部（尤其网盘签名、时间格式化）；17 起必须显式 open。
     for pkg in [
@@ -564,6 +578,11 @@ mod tests {
         assert!(args.iter().any(|a| a == "-Xmx256m"));
         assert!(args.iter().any(|a| a.starts_with("--add-opens=java.base/java.lang=")));
         assert!(args.iter().any(|a| a == "-noverify"));
+        // 设备模拟：桌面默认 UA 必须是 Android 口径的 Dalvik 串（可被 VBOX_HTTP_AGENT 覆盖）。
+        assert!(
+            args.iter().any(|a| a.starts_with("-Dhttp.agent=Dalvik/")),
+            "缺少安卓 UA: {args:?}"
+        );
     }
 
     #[test]

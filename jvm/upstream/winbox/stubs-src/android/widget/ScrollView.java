@@ -48,8 +48,20 @@ public class ScrollView extends ViewGroup {
     public void scrollTo(int x, int y) { }
     public void scrollBy(int x, int y) { }
 
+    // 桌面渲染层需要真实保留子树：配置中心的网盘登录列表就是把行容器 addView 进 ScrollView，
+    // 之前这里全 no-op，导致 UiEvents 的 viewTree 里 ScrollView 永远为空、网盘行抓不到。
     @Override
     public void addView(View child, int index, ViewGroup.LayoutParams params) {
-        // The desktop stub does not retain a UI tree.
+        super.addView(child, index, params);
     }
+
+    @Override
+    public void addView(View child) { super.addView(child); }
+
+    @Override
+    public void addView(View child, int index) { super.addView(child, index); }
+
+    @Override
+    public void addView(View child, ViewGroup.LayoutParams params) { super.addView(child, params); }
+
 }

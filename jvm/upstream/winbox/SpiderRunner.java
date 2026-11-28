@@ -586,9 +586,90 @@ public class SpiderRunner {
    * @param reason 失败原因容器（一次性路径传 null；serve 的失败由信封承载）
    */
   private static String dispatch(Env env, String cls, String method, String[] rest, StringBuilder reason) throws Exception {
+    String ui = uiBridge(method, rest);
+    if (ui != null) return ui;
     Object sp = newSpider(env, cls, rest);
     String result = dispatchMethod(sp, method, rest);
     return result == null ? "" : result;
+  }
+
+
+  /**
+   * 桌面 UI 事件桥（配置中心 / 网盘登录等交互）：不创建蜘蛛实例，直接回宿主内存里的弹窗事件。
+   *   __ui__       → 当前累积事件 JSON 数组（不清空；含 id 供 __uiInput__ 回填）
+   *   __uiClear__  → 清空事件，返回 {"cleared":N}
+   *   __uiClick__  → rest[1]=id、rest[2]=视图树节点下标（点击自绘弹窗按钮）
+   *   __uiFill__   → rest[1]=id、rest[2]=节点下标、rest[3]=文本（给 EditText 填值，不提交）
+   *   __uiInput__  → rest[1]=id、rest[2]=输入文本、rest[3]=which（-1 确定/-2 取消/-3 其他/>=0 列表项），
+   *                  回填 EditText 并回调蜘蛛注册的 listener（见 android.app.UiEvents）
+   * 与 android.app.UiEvents 的协议一一对应；事件列表在宿主 JVM 内是静态的，
+   * 因此必须同一个常驻宿主内先 action、再 __ui__、再 __uiInput__（vbox_cli jvm-script 即为此设计）。
+   */
+  private static String uiBridge(String method, String[] rest) {
+    try {
+      if ("__build__".equals(method)) {
+        // 设备模拟探针：不创建蜘蛛，直接回显 Build 指纹与默认 UA，便于验证 `-Dtvbox.device.*` / VBOX_HTTP_AGENT。
+        return "{\"MODEL\":\"" + android.os.Build.MODEL
+            + "\",\"BRAND\":\"" + android.os.Build.BRAND
+            + "\",\"MANUFACTURER\":\"" + android.os.Build.MANUFACTURER
+            + "\",\"DEVICE\":\"" + android.os.Build.DEVICE
+            + "\",\"PRODUCT\":\"" + android.os.Build.PRODUCT
+            + "\",\"HARDWARE\":\"" + android.os.Build.HARDWARE
+            + "\",\"BOARD\":\"" + android.os.Build.BOARD
+            + "\",\"FINGERPRINT\":\"" + android.os.Build.FINGERPRINT
+            + "\",\"CPU_ABI\":\"" + android.os.Build.CPU_ABI
+            + "\",\"SERIAL\":\"" + android.os.Build.SERIAL
+            + "\",\"SDK_INT\":" + android.os.Build.VERSION.SDK_INT
+            + ",\"RELEASE\":\"" + android.os.Build.VERSION.RELEASE
+            + "\",\"httpAgent\":\"" + String.valueOf(System.getProperty("http.agent", ""))
+            + "\"}";
+      }
+      if ("__ui__".equals(method)) {
+        long waitMs = 0L;
+        if (rest.length > 1 && rest[1] != null && !rest[1].trim().isEmpty()) {
+          try { waitMs = Long.parseLong(rest[1].trim()); } catch (Throwable t) { waitMs = 0L; }
+        }
+        return waitMs > 0L ? android.app.UiEvents.waitJson(waitMs) : android.app.UiEvents.takeJson();
+      }
+      if ("__uiWait__".equals(method)) {
+        String msS = rest.length > 1 ? rest[1] : "3000";
+        String afterS = rest.length > 2 ? rest[2] : "0";
+        long ms, after;
+        try { ms = Long.parseLong(msS.trim()); } catch (Throwable t) { ms = 3000L; }
+        try { after = Long.parseLong(afterS.trim()); } catch (Throwable t) { after = 0L; }
+        return android.app.UiEvents.waitJsonAfter(after, ms);
+      }
+      if ("__uiClear__".equals(method)) return android.app.UiEvents.clearAll();
+      if ("__uiClick__".equals(method)) {
+        String idS = rest.length > 1 ? rest[1] : "0";
+        String idxS = rest.length > 2 ? rest[2] : "0";
+        int id, idx;
+        try { id = Integer.parseInt(idS.trim()); } catch (Throwable t) { id = 0; }
+        try { idx = Integer.parseInt(idxS.trim()); } catch (Throwable t) { idx = 0; }
+        return android.app.UiEvents.click(id, idx);
+      }
+      if ("__uiFill__".equals(method)) {
+        String idS = rest.length > 1 ? rest[1] : "0";
+        String idxS = rest.length > 2 ? rest[2] : "0";
+        String text = rest.length > 3 ? rest[3] : "";
+        int id, idx;
+        try { id = Integer.parseInt(idS.trim()); } catch (Throwable t) { id = 0; }
+        try { idx = Integer.parseInt(idxS.trim()); } catch (Throwable t) { idx = 0; }
+        return android.app.UiEvents.fill(id, idx, text);
+      }
+      if ("__uiInput__".equals(method)) {
+        String idS = rest.length > 1 ? rest[1] : "0";
+        String text = rest.length > 2 ? rest[2] : "";
+        String whichS = rest.length > 3 ? rest[3] : "-1";
+        int id, which;
+        try { id = Integer.parseInt(idS.trim()); } catch (Throwable t) { id = 0; }
+        try { which = Integer.parseInt(whichS.trim()); } catch (Throwable t) { which = -1; }
+        return android.app.UiEvents.submit(id, text, which);
+      }
+    } catch (Throwable t) {
+      return "{\"ok\":false,\"err\":\"" + String.valueOf(t).replace("\"", "'") + "\"}";
+    }
+    return null;
   }
 
   /** 方法分发（一次性/常驻共用）。rest[0]=ext(init 已消费)，real args 从 rest[1:] 取值。 */
@@ -637,6 +718,10 @@ public class SpiderRunner {
       }
       return (String) sp.getClass().getMethod("playerContent", String.class, String.class, List.class)
           .invoke(sp, r.length > 0 ? r[0] : "", r.length > 1 ? r[1] : "", vips);
+    }
+    if ("action".equals(method)) {
+      Object ret = sp.getClass().getMethod("action", String.class).invoke(sp, r.length > 0 ? r[0] : "");
+      return ret == null ? "" : String.valueOf(ret);
     }
     if ("liveContent".equals(method)) {
       return (String) sp.getClass().getMethod("liveContent", String.class).invoke(sp, r.length > 0 ? r[0] : "");

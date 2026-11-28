@@ -429,6 +429,9 @@ impl<'a> XyqEngine<'a> {
                     name: name.trim().to_string(),
                     cover: (!pic_url.is_empty()).then_some(pic_url),
                     remark: (!remark_text.trim().is_empty()).then_some(remark_text),
+                
+                    action: None,
+                    tag: None,
                 })
             })
             .collect()
@@ -486,6 +489,9 @@ impl<'a> XyqEngine<'a> {
                 name,
                 cover: (!pic_url.is_empty()).then_some(pic_url),
                 remark: (!remark_text.is_empty()).then_some(remark_text),
+            
+                action: None,
+                tag: None,
             });
         }
         Ok(out)

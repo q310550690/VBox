@@ -856,6 +856,7 @@ onActivated(() => {
   align-items: center;
   gap: var(--space-2);
   font-size: 12px;
+  line-height: 1;
   color: var(--text-muted);
 }
 

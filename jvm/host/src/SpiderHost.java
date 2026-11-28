@@ -32,6 +32,26 @@ public class SpiderHost {
   /** 宿主代理实际绑定端口（ensureHostProxy 后生效；信封 `pp` 字段上报给宿主） */
   private static int hostProxyPort = -1;
 
+  /** 桌面回环中继已监听的端口（见 ensureLoopbackRelay） */
+  private static final java.util.List<Integer> loopbackRelayPorts = new java.util.ArrayList<Integer>();
+
+  /**
+   * 存活蜘蛛实例登记表（桌面版 `jarLoader` 的等价物之一）。
+   *
+   * <p>安卓侧 `/proxy?do=<siteKey>` 的 type3 路由是三步：`spider.proxy()` → `jarLoader.proxyInvoke()`
+   * （反射 jar 内 `com.github.catvod.spider.Proxy.proxy(Map)`）→ `proxyDirect()`。壳 jar 里第一步
+   * 与第二步都落到壳 native（awdm `DexNative.proxyInvoke`），桌面 unidbg 下实测**返回 null**
+   * （见 docs/… 与 host-proxy 日志）。但真实蜘蛛类就在本 JVM 里：壳的守卫链
+   * `DexNative.getSpider` 已按需加载过它，而 AowuShinidie 之类的包装类把它放在
+   * `l1lIl1l1IlIlIl1l1I` 字段。于是这里保留一份**弱语义登记**（按创建顺序，超过容量丢最早），
+   * 供 `siteProxy` 反查「哪个实例内层蜘蛛类名 == do 值」，再调用它的静态 `proxy(Map)` ——
+   * 与安卓 native 的最终效果一致（同一份真实 spider 字节码，同参数）。
+   */
+  private static final java.util.List<Object> LIVE_SPIDERS = new java.util.concurrent.CopyOnWriteArrayList<Object>();
+
+  /** 登记表容量（站点数上限的宽松倍数；超限丢最早，避免常驻进程长期积累）。 */
+  private static final int LIVE_SPIDERS_MAX = 512;
+
   /**
    * （jar 自解链前置，勿删）：**启动即拉起 JVM 内宿主代理**。
    *   背景：jar 里的 `com.github.catvod.spider.Proxy.a()` 自己探 9978~9999 的 `/proxy?do=ck`
@@ -66,6 +86,109 @@ public class SpiderHost {
     }
   }
 
+  /**
+   * 桌面回环中继：拦截 jar 内嵌的 `http://127.0.0.1:2525/...` 本地服务地址。
+   *
+   * 背景（aowu v8 实测）：Xxxg 等源的详情/播放会把媒体地址交给 jar 自带的 **Go 服务**
+   * （`.pvideo-load-*`，16.8MB Go 运行时 + quic-go），桌面 unidbg 无法执行 Go 运行时
+   * （见 NativeBridge.payloadLoad 的 Go 跳过），于是 2525 无人监听：DASH 清单里的
+   * `<BaseURL>http://127.0.0.1:2525/hongguo?s=…&url=<编码后的 CDN 直链></BaseURL>` 播放必失败。
+   * 实测「内层 url= 参数里的 CDN 直链本身可直连」（HTTP 200 video/mp4，172MB）。
+   * 这里在 127.0.0.1:2525 起一个最小中继：任何带 `url=` 查询参数且值为 http(s) 的请求，
+   * 302 到该直链（播放器/ffmpeg 默认跟随重定向，Range 由 CDN 处理）；其它请求 404。
+   * 端口可用 `-Dtvbox.loopback.relayPorts=2525,...` 覆盖，设为空串可关闭。
+   */
+  private static void ensureLoopbackRelay() {
+    String spec = System.getProperty("tvbox.loopback.relayPorts", "2525");
+    if (spec == null || spec.trim().isEmpty()) return;
+    for (String part : spec.split(",")) {
+      final int port;
+      try {
+        port = Integer.parseInt(part.trim());
+      } catch (Throwable ignored) {
+        continue;
+      }
+      if (port <= 0) continue;
+      try {
+        final java.net.ServerSocket ss = new java.net.ServerSocket();
+        ss.setReuseAddress(true);
+        ss.bind(new java.net.InetSocketAddress(java.net.InetAddress.getByName("127.0.0.1"), port), 50);
+        Thread t = new Thread(new Runnable() {
+          public void run() { loopbackRelayLoop(ss); }
+        }, "loopback-relay-" + port);
+        t.setDaemon(true);
+        t.start();
+        loopbackRelayPorts.add(port);
+        System.err.println("[loopback-relay] 监听 127.0.0.1:" + port
+            + "（桌面替代 jar 内 Go 服务：带 url= 的请求 302 到内层直链）");
+      } catch (Throwable t) {
+        System.err.println("[loopback-relay] 跳过 127.0.0.1:" + port + "（" + t + "）");
+      }
+    }
+  }
+
+  private static void loopbackRelayLoop(java.net.ServerSocket ss) {
+    while (true) {
+      java.net.Socket s = null;
+      try {
+        s = ss.accept();
+        handleRelayRequest(s);
+      } catch (Throwable t) {
+        // 端口被外部关闭/单请求失败都不影响后续
+      } finally {
+        if (s != null) try { s.close(); } catch (Throwable ignored) {}
+      }
+    }
+  }
+
+  private static void handleRelayRequest(java.net.Socket s) throws Exception {
+    s.setSoTimeout(15000);
+    java.io.InputStream in = s.getInputStream();
+    java.io.OutputStream out = s.getOutputStream();
+    java.io.BufferedReader br = new java.io.BufferedReader(new java.io.InputStreamReader(in, "UTF-8"));
+    String requestLine = br.readLine();
+    if (requestLine == null) return;
+    while (true) {
+      String h = br.readLine();
+      if (h == null || h.isEmpty()) break;
+    }
+    String target = null;
+    String line = requestLine;
+    int sp1 = line.indexOf(' ');
+    if (sp1 > 0) {
+      int sp2 = line.indexOf(' ', sp1 + 1);
+      if (sp2 > sp1) target = line.substring(sp1 + 1, sp2);
+    }
+    if (target == null) { writeRelay(out, 400, "Bad Request", null); return; }
+    int q = target.indexOf('?');
+    String query = q >= 0 ? target.substring(q + 1) : "";
+    String url = null;
+    for (String kv : query.split("&")) {
+      int eq = kv.indexOf('=');
+      if (eq <= 0) continue;
+      String k = java.net.URLDecoder.decode(kv.substring(0, eq), "UTF-8");
+      if (!"url".equals(k)) continue;
+      url = java.net.URLDecoder.decode(kv.substring(eq + 1), "UTF-8");
+      break;
+    }
+    if (url != null && (url.startsWith("http://") || url.startsWith("https://"))) {
+      writeRelay(out, 302, "Found", url);
+    } else {
+      writeRelay(out, 404, "Not Found", null);
+    }
+  }
+
+  private static void writeRelay(java.io.OutputStream out, int status, String reason, String location) throws Exception {
+    StringBuilder sb = new StringBuilder();
+    sb.append("HTTP/1.1 ").append(status).append(' ').append(reason).append("\r\n");
+    if (location != null) sb.append("Location: ").append(location).append("\r\n");
+    sb.append("Content-Length: 0\r\n");
+    sb.append("Access-Control-Allow-Origin: *\r\n");
+    sb.append("Connection: close\r\n\r\n");
+    out.write(sb.toString().getBytes("UTF-8"));
+    out.flush();
+  }
+
   public static void main(String[] args) {
     // stdout 专供「结果/信封」：蜘蛛自己的 System.out.println 会与结果/信封共用同一管道，
     //   打印碎片（不带换行的半行）+ 信封 → 整行 JSON 解析失败 → 常驻池侧挂起到超时
@@ -94,6 +217,7 @@ public class SpiderHost {
       }
     }
     ensureHostProxy();
+    ensureLoopbackRelay();
     int code = 0;
     try {
       // 常驻模式：--serve <jars;...>（环境只初始化一次，服务多请求）
@@ -178,6 +302,15 @@ public class SpiderHost {
         }
         writeEnvelope(realOut, gson, reqId, err.isEmpty(), err, errCode);
         continue;
+      }
+      // UI 事件桥：__ui__/__uiClear__/__uiInput__ 不创建蜘蛛实例（配置中心交互走这里，避免每步都付 init 成本）；
+      // __build__ 是设备模拟探针，同样不需要蜘蛛实例。
+      if (method.startsWith("__ui") || "__build__".equals(method)) {
+        String ui = uiBridge(method, args);
+        if (ui != null) {
+          writeEnvelope(realOut, gson, reqId, true, ui, null);
+          continue;
+        }
       }
       final String fId = reqId;
       final String fCls = cls;
@@ -404,7 +537,175 @@ public class SpiderHost {
     } catch (Throwable ig) {
       System.err.println("[SpiderHost.initApi] " + ig);
     }
+    LIVE_SPIDERS.add(sp);
+    if (LIVE_SPIDERS.size() > LIVE_SPIDERS_MAX) LIVE_SPIDERS.remove(0);
     return sp;
+  }
+
+  // ---------------------------------------------------------------- 桌面版 jarLoader.proxyInvoke
+
+  /**
+   * 桌面等价于安卓 `JarLoader.proxyInvoke(Map)` / 壳 `DexNative.proxyInvoke`：
+   * 按 `siteKey`（没有则 `do`）找到内层真实蜘蛛类，调用它的 `public static Object[] proxy(Map)`。
+   *
+   * <p>由 `com.github.catvod.Proxy.dispatch` 在壳 Proxy 返回 null 时反射调用（见 stubs Proxy.java）。
+   * 匹配规则与安卓 JarLoader 一致：先精确 siteKey，再整体遍历（安卓也是 siteKey → recent → 全部 jar）。
+   * 真实蜘蛛类是**载荷/动态 dex** 里的类（如 `com.github.catvod.spider.Xxxg`），其静态 `proxy`
+   * 在安卓上同样由 native 反射调用，行为等价。
+   *
+   * @param params 本地代理 query/头合并后的参数（`do`/`siteKey`/`id`/`type`…）
+   * @return 安卓同款 `Object[]{status(Integer), contentType(String), body(InputStream)}`；无匹配返回 null
+   */
+  public static Object[] siteProxy(java.util.Map<String, String> params) {
+    if (params == null || params.isEmpty()) return null;
+    String key = params.get("siteKey");
+    if (key == null || key.isEmpty()) key = params.get("do");
+    if (key == null || key.isEmpty()) return null;
+    java.util.List<Object> snapshot = new ArrayList<Object>(LIVE_SPIDERS);
+    // ① siteKey 精确匹配内层类名（com.github.catvod.spider.<siteKey>）
+    for (Object sp : snapshot) {
+      Object inner = innerSpider(sp);
+      if (inner == null) continue;
+      if (!matchesSite(inner.getClass(), key)) continue;
+      Object[] r = invokeStaticProxy(inner.getClass(), params);
+      if (r != null) {
+        System.err.println("[SpiderHost.siteProxy] 命中内层蜘蛛: " + inner.getClass().getName() + " do=" + key);
+        return r;
+      }
+    }
+    // ② 安卓兜底：遍历所有 jar（这里=所有已登记实例），谁先返回非 null 用谁
+    for (Object sp : snapshot) {
+      Object inner = innerSpider(sp);
+      if (inner == null) continue;
+      Object[] r = invokeStaticProxy(inner.getClass(), params);
+      if (r != null) {
+        System.err.println("[SpiderHost.siteProxy] 兜底命中: " + inner.getClass().getName() + " do=" + key);
+        return r;
+      }
+    }
+    System.err.println("[SpiderHost.siteProxy] 无站点代理处理器 do=" + key + "（登记实例 " + snapshot.size() + " 个）");
+    return null;
+  }
+
+  /** 壳包装类 → 内层真实蜘蛛实例：优先已知字段名，其次任意 Spider 类型公开字段。 */
+  private static Object innerSpider(Object sp) {
+    if (sp == null) return null;
+    Class<?> c = sp.getClass();
+    try {
+      java.lang.reflect.Field f = c.getField("l1lIl1l1IlIlIl1l1I");
+      Object v = f.get(sp);
+      if (v != null) return v;
+    } catch (Throwable ignored) {
+    }
+    for (java.lang.reflect.Field f : c.getFields()) {
+      if (f.getType() == c) continue;
+      if (!com.github.catvod.crawler.Spider.class.isAssignableFrom(f.getType())) continue;
+      try {
+        Object v = f.get(sp);
+        if (v != null) return v;
+      } catch (Throwable ignored) {
+      }
+    }
+    return null;
+  }
+
+  /** 内层类名是否对应 do/siteKey（`Xxxg` → `com.github.catvod.spider.Xxxg`）。 */
+  private static boolean matchesSite(Class<?> c, String key) {
+    String name = c.getName();
+    if (name.endsWith("." + key)) return true;
+    return key.equals(c.getSimpleName());
+  }
+
+  /** 反射调用真实蜘蛛类的静态 `proxy(Map)`；非静态/异常/返回非 Object[] 都视为未命中。 */
+  private static Object[] invokeStaticProxy(Class<?> c, java.util.Map<String, String> params) {
+    try {
+      Method m = c.getMethod("proxy", java.util.Map.class);
+      if (!java.lang.reflect.Modifier.isStatic(m.getModifiers())) return null;
+      Object r = m.invoke(null, params);
+      return r instanceof Object[] ? (Object[]) r : null;
+    } catch (NoSuchMethodException ignored) {
+      return null;
+    } catch (Throwable t) {
+      System.err.println("[SpiderHost.siteProxy] " + c.getName() + "#proxy 失败: " + t);
+      return null;
+    }
+  }
+
+  /**
+   * 运行期类加载诊断（`__diag__`）：对给定类名，用多个候选 ClassLoader 分别 `Class.forName(..., false, loader)`，
+   * 输出「哪个 loader 能加载、加载到哪个 loader、codeSource 路径、是否声明 getProxyUrlDo」。
+   *
+   * 动机：桌面替身 `com.github.catvod.spider.Proxy`（stubs.jar）应被 parent-first 命中，但实测载荷仍用
+   * 自己的实现生成 32-hex token —— 需要用真实 loader 归属判断是「替身未加载」还是「加载到了别的副本」，
+   * 再决定修正 loader 链还是提前定义同名类。仅诊断，不改变任何行为。
+   */
+  private static String diagClassLoaders(Object sp, String[] r) {
+    String name = (r.length > 0 && r[0] != null && !r[0].trim().isEmpty())
+        ? r[0].trim() : "com.github.catvod.spider.Proxy";
+    Object inner = innerSpider(sp);
+    ClassLoader spLoader = sp == null ? null : sp.getClass().getClassLoader();
+    ClassLoader innerLoader = inner == null ? null : inner.getClass().getClassLoader();
+    StringBuilder sb = new StringBuilder(768);
+    sb.append("{\"name\":\"").append(escJson(name)).append('"');
+    sb.append(",\"spClass\":\"").append(escJson(sp == null ? null : sp.getClass().getName())).append('"');
+    sb.append(",\"innerClass\":\"").append(escJson(inner == null ? null : inner.getClass().getName())).append('"');
+    sb.append(",\"threadContext\":\"").append(escJson(Thread.currentThread().getContextClassLoader())).append('"');
+    sb.append(",\"spLoader\":\"").append(escJson(spLoader)).append('"');
+    sb.append(",\"innerLoader\":\"").append(escJson(innerLoader)).append('"');
+    sb.append(",\"probes\":[");
+    appendLoaderProbe(sb, "sp", name, spLoader, true);
+    appendLoaderProbe(sb, "inner", name, innerLoader, true);
+    appendLoaderProbe(sb, "host", name, SpiderHost.class.getClassLoader(), true);
+    appendLoaderProbe(sb, "app", name, ClassLoader.getSystemClassLoader(), false);
+    if (inner != null) appendLoaderProbe(sb, "inner-self", inner.getClass().getName(), innerLoader, false);
+    sb.append("]}");
+    return sb.toString();
+  }
+
+  private static void appendLoaderProbe(StringBuilder sb, String by, String name, ClassLoader cl, boolean leadingComma) {
+    if (sb.charAt(sb.length() - 1) != '[') sb.append(',');
+    sb.append("{\"by\":\"").append(escJson(by)).append("\",\"loader\":\"").append(escJson(cl)).append('"');
+    if (cl == null) {
+      sb.append(",\"ok\":false,\"err\":\"loader is null\"}");
+      return;
+    }
+    try {
+      Class<?> c = Class.forName(name, false, cl);
+      String code = null;
+      try {
+        java.security.CodeSource cs = c.getProtectionDomain().getCodeSource();
+        if (cs != null && cs.getLocation() != null) code = cs.getLocation().toString();
+      } catch (Throwable ignored) {
+      }
+      boolean has = false;
+      try { c.getMethod("getProxyUrlDo", String.class); has = true; } catch (Throwable ignored) { }
+      sb.append(",\"ok\":true,\"definedLoader\":\"").append(escJson(c.getClassLoader()))
+        .append("\",\"codeSource\":\"").append(escJson(code))
+        .append("\",\"hasGetProxyUrlDo\":").append(has).append('}');
+    } catch (Throwable t) {
+      sb.append(",\"ok\":false,\"err\":\"").append(escJson(String.valueOf(t))).append("\"}");
+    }
+  }
+
+  /** 极简 JSON 字符串转义（诊断输出用，不引入额外依赖）。 */
+  private static String escJson(Object v) {
+    if (v == null) return "null";
+    String s = String.valueOf(v);
+    StringBuilder b = new StringBuilder(s.length() + 8);
+    for (int i = 0; i < s.length(); i++) {
+      char ch = s.charAt(i);
+      switch (ch) {
+        case '"': b.append("\\\""); break;
+        case '\\': b.append("\\\\"); break;
+        case '\n': b.append("\\n"); break;
+        case '\r': b.append("\\r"); break;
+        case '\t': b.append("\\t"); break;
+        default:
+          if (ch < 0x20) b.append(String.format("\\u%04x", (int) ch));
+          else b.append(ch);
+      }
+    }
+    return b.toString();
   }
 
   private static Throwable unwrap(Throwable t) {
@@ -728,14 +1029,123 @@ public class SpiderHost {
    * @param reason 失败原因容器（一次性路径传 null；serve 的失败由信封承载）
    */
   private static String dispatch(Env env, String cls, String method, String[] rest, StringBuilder reason) throws Exception {
+    String ui = uiBridge(method, rest);
+    if (ui != null) return ui;
     Object sp = newSpider(env, cls, rest);
     String result = dispatchMethod(sp, method, rest);
     return result == null ? "" : result;
   }
 
+
+  /**
+   * 桌面 UI 事件桥（配置中心 / 网盘登录等交互）：不创建蜘蛛实例，直接回宿主内存里的弹窗事件。
+   *   __ui__       → 当前累积事件 JSON 数组（不清空；含 id 供 __uiInput__ 回填）
+   *   __uiClear__  → 清空事件，返回 {"cleared":N}
+   *   __uiClick__  → rest[1]=id、rest[2]=视图树节点下标（点击自绘弹窗按钮）
+   *   __uiFill__   → rest[1]=id、rest[2]=节点下标、rest[3]=文本（给 EditText 填值，不提交）
+   *   __uiInput__  → rest[1]=id、rest[2]=输入文本、rest[3]=which（-1 确定/-2 取消/-3 其他/>=0 列表项），
+   *                  回填 EditText 并回调蜘蛛注册的 listener（见 android.app.UiEvents）
+   * 与 android.app.UiEvents 的协议一一对应；事件列表在宿主 JVM 内是静态的，
+   * 因此必须同一个常驻宿主内先 action、再 __ui__、再 __uiInput__（vbox_cli jvm-script 即为此设计）。
+   */
+  private static String uiBridge(String method, String[] rest) {
+    try {
+      if ("__build__".equals(method)) {
+        // 设备模拟探针：不创建蜘蛛，直接回显 Build 指纹与默认 UA，便于验证 `-Dtvbox.device.*` / VBOX_HTTP_AGENT。
+        return "{\"MODEL\":\"" + android.os.Build.MODEL
+            + "\",\"BRAND\":\"" + android.os.Build.BRAND
+            + "\",\"MANUFACTURER\":\"" + android.os.Build.MANUFACTURER
+            + "\",\"DEVICE\":\"" + android.os.Build.DEVICE
+            + "\",\"PRODUCT\":\"" + android.os.Build.PRODUCT
+            + "\",\"HARDWARE\":\"" + android.os.Build.HARDWARE
+            + "\",\"BOARD\":\"" + android.os.Build.BOARD
+            + "\",\"FINGERPRINT\":\"" + android.os.Build.FINGERPRINT
+            + "\",\"CPU_ABI\":\"" + android.os.Build.CPU_ABI
+            + "\",\"SERIAL\":\"" + android.os.Build.SERIAL
+            + "\",\"SDK_INT\":" + android.os.Build.VERSION.SDK_INT
+            + ",\"RELEASE\":\"" + android.os.Build.VERSION.RELEASE
+            + "\",\"httpAgent\":\"" + String.valueOf(System.getProperty("http.agent", ""))
+            + "\"}";
+      }
+      if ("__ui__".equals(method)) {
+        long waitMs = 0L;
+        if (rest.length > 1 && rest[1] != null && !rest[1].trim().isEmpty()) {
+          try { waitMs = Long.parseLong(rest[1].trim()); } catch (Throwable t) { waitMs = 0L; }
+        }
+        return waitMs > 0L ? android.app.UiEvents.waitJson(waitMs) : android.app.UiEvents.takeJson();
+      }
+      if ("__uiWait__".equals(method)) {
+        String msS = rest.length > 1 ? rest[1] : "3000";
+        String afterS = rest.length > 2 ? rest[2] : "0";
+        long ms, after;
+        try { ms = Long.parseLong(msS.trim()); } catch (Throwable t) { ms = 3000L; }
+        try { after = Long.parseLong(afterS.trim()); } catch (Throwable t) { after = 0L; }
+        return android.app.UiEvents.waitJsonAfter(after, ms);
+      }
+      if ("__uiClear__".equals(method)) return android.app.UiEvents.clearAll();
+      if ("__uiDismiss__".equals(method)) {
+        int id = 0;
+        if (rest.length > 1 && rest[1] != null) {
+          try { id = Integer.parseInt(rest[1].trim()); } catch (Throwable ignored) { }
+        }
+        return android.app.UiEvents.dismissById(id);
+      }
+      if ("__uiClick__".equals(method)) {
+        String idS = rest.length > 1 ? rest[1] : "0";
+        String idxS = rest.length > 2 ? rest[2] : "0";
+        String label = rest.length > 3 ? rest[3] : null;
+        int id, idx;
+        try { id = Integer.parseInt(idS.trim()); } catch (Throwable t) { id = 0; }
+        try { idx = Integer.parseInt(idxS.trim()); } catch (Throwable t) { idx = 0; }
+        return android.app.UiEvents.click(id, idx, label);
+      }
+      if ("__uiFill__".equals(method)) {
+        String idS = rest.length > 1 ? rest[1] : "0";
+        String idxS = rest.length > 2 ? rest[2] : "0";
+        String text = rest.length > 3 ? rest[3] : "";
+        int id, idx;
+        try { id = Integer.parseInt(idS.trim()); } catch (Throwable t) { id = 0; }
+        try { idx = Integer.parseInt(idxS.trim()); } catch (Throwable t) { idx = 0; }
+        return android.app.UiEvents.fill(id, idx, text);
+      }
+      if ("__uiInput__".equals(method)) {
+        String idS = rest.length > 1 ? rest[1] : "0";
+        String text = rest.length > 2 ? rest[2] : "";
+        String whichS = rest.length > 3 ? rest[3] : "-1";
+        int id, which;
+        try { id = Integer.parseInt(idS.trim()); } catch (Throwable t) { id = 0; }
+        try { which = Integer.parseInt(whichS.trim()); } catch (Throwable t) { which = -1; }
+        return android.app.UiEvents.submit(id, text, which);
+      }
+    } catch (Throwable t) {
+      return "{\"ok\":false,\"err\":\"" + String.valueOf(t).replace("\"", "'") + "\"}";
+    }
+    return null;
+  }
+
   /** 方法分发（一次性/常驻共用）。rest[0]=ext(init 已消费)，real args 从 rest[1:] 取值。 */
   private static String dispatchMethod(Object sp, String method, String[] rest) throws Exception {
     String[] r = rest.length > 0 ? Arrays.copyOfRange(rest, 1, rest.length) : new String[0];
+    if ("__diag__".equals(method)) {
+      // 运行期类加载诊断：r[0]=类名（默认探测载荷的 com.github.catvod.spider.Proxy）。
+      // 用于回答「同名类到底由哪个 ClassLoader 定义」——例如桌面替身为何没生效。
+      return diagClassLoaders(sp, r);
+    }
+    if ("__proxydo__".equals(method)) {
+      // 直接调用 com.github.catvod.spider.Proxy.getProxyUrlDo(url)，回显「哪个类的实现 + 生成什么 token」。
+      // 与 Xfdh playerContent 对比，用来判断站点是否真的调用替身、以及替身返回的令牌格式。
+      String url = (r.length > 0 && r[0] != null && !r[0].trim().isEmpty())
+          ? r[0].trim() : "https://example.com/v/test.m3u8";
+      Object inner = innerSpider(sp);
+      ClassLoader cl = inner != null ? inner.getClass().getClassLoader() : SpiderHost.class.getClassLoader();
+      Class<?> c = Class.forName("com.github.catvod.spider.Proxy", true, cl);
+      Method m = c.getMethod("getProxyUrlDo", String.class);
+      Object token = m.invoke(null, url);
+      return "{\"declaringClass\":\"" + escJson(m.getDeclaringClass().getName())
+          + "\",\"declaringLoader\":\"" + escJson(m.getDeclaringClass().getClassLoader())
+          + "\",\"input\":\"" + escJson(url)
+          + "\",\"token\":\"" + escJson(token) + "\"}";
+    }
     if ("homeContent".equals(method)) {
       return (String) sp.getClass().getMethod("homeContent", boolean.class).invoke(sp, true);
     }
@@ -779,6 +1189,10 @@ public class SpiderHost {
       }
       return (String) sp.getClass().getMethod("playerContent", String.class, String.class, List.class)
           .invoke(sp, r.length > 0 ? r[0] : "", r.length > 1 ? r[1] : "", vips);
+    }
+    if ("action".equals(method)) {
+      Object ret = sp.getClass().getMethod("action", String.class).invoke(sp, r.length > 0 ? r[0] : "");
+      return ret == null ? "" : String.valueOf(ret);
     }
     if ("liveContent".equals(method)) {
       return (String) sp.getClass().getMethod("liveContent", String.class).invoke(sp, r.length > 0 ? r[0] : "");

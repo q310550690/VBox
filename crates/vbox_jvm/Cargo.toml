@@ -10,4 +10,6 @@ serde_json = "1"
 thiserror = "1"
 sha2 = "0.10"
 flate2 = "1"
+# proxyurl token（URL-safe base64，与 Java 侧 Proxy.getProxyUrlDo 约定一致）
+base64 = "0.22"
 tracing = "0.1"

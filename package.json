@@ -5,19 +5,15 @@
   "license": "AGPL-3.0-only",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "vue-tsc --noEmit && vite build",
+    "dev": "node scripts/clean-artifacts.mjs --quick && vite",
+    "build": "node scripts/clean-artifacts.mjs --quick && vue-tsc --noEmit && vite build",
     "preview": "vite preview",
-    "fetch:ffmpeg": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-ffmpeg.ps1",
-    "fetch:python": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-python.ps1",
-    "fetch:node": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-node.ps1",
-    "fetch:tools": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-tools.ps1",
-    "fetch:jre": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-jre.ps1",
-    "build:jvm": "node scripts/build-jvm.mjs",
-    "ensure:tools": "node scripts/ensure-tools.mjs",
-    "tauri:build": "node scripts/build.mjs",
-    "tauri": "tauri",
-    "tauri:mock": "node scripts/tauri-mock.mjs"
+    "tauri": "node scripts/clean-artifacts.mjs --quick && tauri",
+    "tauri:build": "node scripts/clean-artifacts.mjs --quick && node scripts/build.mjs",
+    "tauri:mock": "node scripts/tauri-mock.mjs",
+    "clean": "node scripts/clean-artifacts.mjs --deep",
+    "clean:quick": "node scripts/clean-artifacts.mjs --quick --force",
+    "clean:dry": "node scripts/clean-artifacts.mjs --dry-run"
   },
   "dependencies": {
     "@element-plus/icons-vue": "^2.3.2",

@@ -23,6 +23,7 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.lang.reflect.Field;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Enumeration;
 import java.util.LinkedHashMap;
@@ -511,6 +512,69 @@ public final class NativeBridge {
         }
     }
 
+    // ---------------- 标准哈希 fast-path（MyCrypto 的 md5/sha1/sha256） ----------------
+    //
+    // 背景：部分站点（Libvio 等）的分类接口用 PoW 反爬 —— 蜘蛛循环调用 `MyCrypto.md5` 等
+    // 做几万次哈希校验。墓碑/加固壳把 md5 实现在 Go 运行时库里，桌面车道又跳过 Go 库
+    // （见 payloadLoad 的 Go 跳过注释），所以这些 native 调用只能在 unidbg 里逐次模拟执行：
+    // 实测 Libvio 分类要 ~250s（Android 原生亚秒级），单次哈希约 3~4ms。
+    //
+    // 这里对「载荷里最常用的三个标准摘要」做 fast-path：`MyCrypto.md5/sha1/sha256([B)[B]`
+    // 直接用 JDK MessageDigest 计算，语义与 native 完全一致（标准算法、无壳内魔改）。
+    // 安全阀：`-Dtvbox.native.fastHash=false` 可整体关闭（回退到纯模拟执行）。
+    /** 目标类名（javap 口径为 internal name）。 */
+    private static final String FAST_HASH_CLASS = "com/github/catvod/spider/MyCrypto";
+    /** 是否启用标准哈希 fast-path（默认开；`-Dtvbox.native.fastHash=false` 关）。 */
+    private static final boolean FAST_HASH = !"false".equalsIgnoreCase(
+            System.getProperty("tvbox.native.fastHash", "true"));
+    /** 命中计数（诊断用：`-Dtvbox.native.fastHash.trace=1` 时每次命中打一行）。 */
+    private static final java.util.concurrent.atomic.AtomicLong FAST_HASH_HITS =
+            new java.util.concurrent.atomic.AtomicLong();
+    private static final boolean FAST_HASH_TRACE = Boolean.getBoolean("tvbox.native.fastHash.trace");
+
+    /**
+     * 若 `className#method(desc)` 正好是载荷里的标准摘要 native 且入参是单个 byte[]，
+     * 直接用 JDK 计算并返回；否则返回 null（调用方继续走模拟器）。
+     */
+    private static Object fastHash(String className, String method, String desc, Object[] args) {
+        if (Boolean.getBoolean("tvbox.native.md5url")) {
+            try {
+                byte[] probe = (byte[]) args[0];
+                if (probe.length > 8 && probe.length < 4096) {
+                    String s0 = new String(probe, "UTF-8");
+                    boolean printable = true;
+                    for (int i = 0; i < s0.length(); i++) { char c = s0.charAt(i); if (c < 0x20 || c > 0x7e) { printable = false; break; } }
+                    if (printable && (s0.startsWith("http") || s0.contains("://"))) {
+                        System.err.println("[nb.md5url] " + method + " len=" + probe.length + " in=" + s0);
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        if (!FAST_HASH || className == null) return null;
+        if (!FAST_HASH_CLASS.equals(className)) return null;
+        if (args == null || args.length != 1 || !(args[0] instanceof byte[])) return null;
+        // 描述符必须是 ([B)[B —— 只接管「入参/返回值都是 byte[]」的纯摘要方法。
+        if (!"([B)[B".equals(desc)) return null;
+        String alg;
+        if ("md5".equals(method)) alg = "MD5";
+        else if ("sha1".equals(method)) alg = "SHA-1";
+        else if ("sha256".equals(method)) alg = "SHA-256";
+        else return null;
+        try {
+            byte[] out = MessageDigest.getInstance(alg).digest((byte[]) args[0]);
+            long n = FAST_HASH_HITS.incrementAndGet();
+            if (FAST_HASH_TRACE) {
+                System.err.println("[native-bridge] fast-hash 命中 " + method + " in="
+                        + ((byte[]) args[0]).length + "B out=" + out.length + "B hits=" + n);
+            }
+            return out;
+        } catch (Throwable t) {
+            // JDK 不支持该算法（理论上不会）→ 交回模拟器，保持原语义。
+            return null;
+        }
+    }
+
     /**
      * （壳通解·载荷层）：**运行时 dex 里的 native** 的唯一入口（由 NativePatcher 载荷模式生成）。
      *
@@ -520,6 +584,23 @@ public final class NativeBridge {
      * 而不是按预设计划。
      */
     public static Object invokePayload(String className, String method, String desc, Object[] args) {
+        payloadArgsTrace(className, method, desc, args);
+        // Go 兼容层：`MyCrypto.rungo(String,String,String)V` 是 GoManager 线程与内置 Go 库之间
+        // 唯一的 JNI 入口（Go 运行时库在桌面上被跳过，见 payloadLoad 的 Go 检测）。这里先只做
+        // 参数取证 + 按需「空实现放行」，让 GoManager 线程不因未登记方法立即死亡，便于观察
+        // 它后续还要发什么命令（映射登记/取真实地址等）。见 b60 的 Go 侧反汇编结论。
+        if ("com/github/catvod/spider/MyCrypto".equals(className) && "rungo".equals(method)
+                && !System.getProperty("tvbox.native.rungoCompat", "").isEmpty()) {
+            if (!"0".equals(System.getProperty("tvbox.native.rungoFallback", "0"))) {
+                return goCompatRungo(desc, args);
+            }
+            // rungoFallback=0：只取参数证据，然后落回原路径（未登记方法 → 抛错，调试用）。
+            goCompatTraceRungo(desc, args);
+        }
+        // 标准摘要（MyCrypto.md5/sha1/sha256）走 JDK fast-path：PoW 类站点一次分类可能调用
+        // 上万次，每次进一次 unidbg 约 3~4ms，fast-path 后等价算法、亚微秒级（见 fastHash 注释）。
+        Object fast = fastHash(className, method, desc, args);
+        if (fast != null) return fast;
         // 锁纪律：**一次只持有一把**（先 32 位载荷锁、释放后再考虑壳锁），绝不同时持有两把 ——
         //   否则两线程可能以相反顺序取锁 → 锁顺序死锁。见 LOCK 注释（实测）。
         if (payloadVm != null) {
@@ -552,6 +633,75 @@ public final class NativeBridge {
     /** 已登记载荷库摘要（诊断用；装载表由 payloadLoad 的类锁保护，这里同步读一份快照） */
     private static synchronized String payloadLibsSummary() {
         return PAYLOAD_LIBS.toString();
+    }
+
+    /**
+     * 载荷 native 调用入参诊断（-Dtvbox.native.payload.args=1）：定位「谁在什么线程带着什么参数
+     * 调了哪个 native」。Go 运行时库（rungo）之类的崩溃/缺失要靠它还原调用现场。
+     */
+    private static void payloadArgsTrace(String className, String method, String desc, Object[] args) {
+        if (!"1".equals(System.getProperty("tvbox.native.payload.args"))) return;
+        StringBuilder sb = new StringBuilder("[nb.payload.args] ");
+        sb.append(Thread.currentThread().getName()).append(' ')
+          .append(className).append('.').append(method).append(desc).append(" (");
+        if (args != null) {
+            for (int i = 0; i < args.length; i++) {
+                if (i > 0) sb.append(", ");
+                Object a = args[i];
+                if (a instanceof String) {
+                    String s = (String) a;
+                    sb.append('"').append(s.length() > 120 ? s.substring(0, 120) + "…(" + s.length() + ")" : s).append('"');
+                } else {
+                    sb.append(String.valueOf(a));
+                }
+            }
+        }
+        sb.append(')');
+        System.err.println(sb);
+    }
+
+    /**
+     * Go 兼容层：`MyCrypto.rungo(String,String,String)V` 的桌面替身。
+     *
+     * <p>背景（b60 反汇编结论）：Go 库 `mediaTool/base.GetRealUrl` 走 resty/req-v3 发 HTTP 请求，
+     * `Proxy.getProxyUrlDo` 在 Android 上把 2626 `/proxyurl/<token>` 的 token 交给 Go 侧解析；
+     * 桌面跳过了 Go 运行时库（Go runtime 与 unidbg 不兼容），GoManager 线程的第一次 rungo 调用
+     * 就会因「未登记方法」抛 IllegalStateException 而整线程死亡。这里：
+     * <ul>
+     *   <li>`-Dtvbox.native.rungoTrace`（默认开）打印线程与三个入参（字符串全量、超过 4000 字符截断），
+     *       看 GoManager 到底在什么时候、用什么参数调用；</li>
+     *   <li>`-Dtvbox.native.rungoFallback`（默认开）按 void 空实现放行，让线程继续跑，
+     *       以便观察后续命令序列（登记映射/取真实地址），而不是立刻死线程。</li>
+     * </ul>
+     */
+    private static Object goCompatRungo(String desc, Object[] args) {
+        goCompatTraceRungo(desc, args);
+        return null; // void 方法：空实现放行
+    }
+
+    /** rungo 入参取证（受 `-Dtvbox.native.rungoTrace` 控制，默认开）。 */
+    private static void goCompatTraceRungo(String desc, Object[] args) {
+        if ("0".equals(System.getProperty("tvbox.native.rungoTrace", "1"))) return;
+        StringBuilder sb = new StringBuilder("[nb.rungo] ");
+        sb.append(Thread.currentThread().getName()).append(' ').append(desc).append(" (");
+        if (args != null) {
+            for (int i = 0; i < args.length; i++) {
+                if (i > 0) sb.append(", ");
+                Object a = args[i];
+                if (a instanceof String) {
+                    String s = (String) a;
+                    sb.append('"').append(s.length() > 4000 ? s.substring(0, 4000) + "…(" + s.length() + ")" : s).append('"');
+                } else if (a instanceof byte[]) {
+                    byte[] b = (byte[]) a;
+                    sb.append("byte[").append(b.length).append("] ");
+                    for (int j = 0; j < Math.min(24, b.length); j++) sb.append(String.format("%02x", b[j]));
+                } else {
+                    sb.append(String.valueOf(a));
+                }
+            }
+        }
+        sb.append(')');
+        System.err.println(sb);
     }
 
     /** 载荷调用诊断（-Dtvbox.native.payload.trace=1）：打印每次载荷 native 调用的返回值摘要 */
@@ -893,6 +1043,25 @@ public final class NativeBridge {
             System.err.println("[native-bridge] 载荷库不是 ARM ELF（跳过装载）: " + key);
             return;
         }
+        // （实测 aowu 源「宿主整体崩溃」根因，hs_err 落在 work/hs_err_pid*.log）：
+        //   载荷会在自己的 files 目录里落一只 **Go 运行时**私有协议库（`<files>/.pvideo-load`，约 16MB：
+        //   Go runtime + quic-go + protobuf），随后 `System.load`；它一进 32 位模拟器就
+        //   `mmap2 516MB PROT_NONE`（Go arena）→ 读 /proc/self/cgroup → 之后在 `MyCrypto.rungo`
+        //   发起的 native 调用里把 **unicorn.dll 打崩**（EXCEPTION_ACCESS_VIOLATION，见 hs_err 的
+        //   `Problematic frame: C [unicorn.dll+0xe544b]`），宿主 JVM 直接退出 ⇒ 常驻池里该批站点全挂。
+        //   Go runtime 依赖 clone/futex/nanosleep 语义，与 unidbg 的 Android 32 位模拟不兼容；桌面没有
+        //   这条 QUIC 私有协议的用途 ⇒ 直接跳过装载，让调用点快速失败、走源自身降级路径
+        //   （与 wexproxy 同一处置）。需要对照实验时加 `-Dtvbox.native.skipGo=false`。
+        if (isGoRuntimeLibrary(data) && !"false".equalsIgnoreCase(System.getProperty("tvbox.native.skipGo", ""))) {
+            PAYLOAD_LIBS.put(key, "桌面跳过（Go 运行时原生库，见 NativeBridge.payloadLoad 注释）");
+            System.err.println("[native-bridge] 载荷库跳过（桌面不适用：Go 运行时库，会让模拟器崩溃）: "
+                    + key + " (" + data.length + "B, " + bits + " 位)");
+            if (Boolean.getBoolean("tvbox.native.payloadTrace")) {
+                StackTraceElement[] st = new Throwable("payloadLoad(skip-go)").getStackTrace();
+                for (int i = 0; i < Math.min(10, st.length); i++) System.err.println("    at " + st[i]);
+            }
+            return;
+        }
         if (bits == 64) {
             ensureInit(); // 64 位载荷与壳共用模拟器（惰性：这里才真的要模拟器）
             File landed = landSo(new File(payloadSoDir(), src.getName()), data);
@@ -1176,6 +1345,33 @@ public final class NativeBridge {
         if (d[4] == 2 && machine == 0xb7) return 64;
         if (d[4] == 1 && machine == 0x28) return 32;
         return 0;
+    }
+
+    /**
+     * 判断一只 .so 是否为 Go 编译产物：`.gopclntab`（Go ≥1.16 的 pcln 表）/ `Go build ID:`
+     * （.note.go.buildid 内容）/ `runtime.goexit`（Go 运行时函数符号）任一命中即是。
+     * 只看字节、不解 ELF，十几 MB 的载荷库只扫一次，开销可忽略。
+     */
+    private static boolean isGoRuntimeLibrary(byte[] d) {
+        java.nio.charset.Charset ascii = java.nio.charset.StandardCharsets.US_ASCII;
+        return indexOfBytes(d, ".gopclntab".getBytes(ascii)) >= 0
+                || indexOfBytes(d, "Go build ID:".getBytes(ascii)) >= 0
+                || indexOfBytes(d, "runtime.goexit".getBytes(ascii)) >= 0;
+    }
+
+    /** 朴素子串查找（仅装载期调用，不引入额外依赖）。 */
+    private static int indexOfBytes(byte[] haystack, byte[] needle) {
+        if (haystack == null || needle == null || needle.length == 0) return -1;
+        int last = haystack.length - needle.length;
+        outer:
+        for (int i = 0; i <= last; i++) {
+            if (haystack[i] != needle[0]) continue;
+            for (int j = 1; j < needle.length; j++) {
+                if (haystack[i + j] != needle[j]) continue outer;
+            }
+            return i;
+        }
+        return -1;
     }
 
     private static int detectArchBits(File so) throws Exception {

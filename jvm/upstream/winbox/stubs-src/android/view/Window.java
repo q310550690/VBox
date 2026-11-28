@@ -10,6 +10,8 @@ package android.view;
  */
 public class Window {
 
+    private android.graphics.drawable.Drawable background;
+
     public Window() {
     }
 
@@ -29,4 +31,53 @@ public class Window {
     public View getDecorView() {
         return new View();
     }
+
+    private WindowManager.LayoutParams attributes = new WindowManager.LayoutParams();
+    private final android.window.OnBackInvokedDispatcher backDispatcher =
+            new android.window.OnBackInvokedDispatcher() {
+                @Override
+                public void registerOnBackInvokedCallback(int priority,
+                        android.window.OnBackInvokedCallback callback) {
+                }
+
+                @Override
+                public void unregisterOnBackInvokedCallback(android.window.OnBackInvokedCallback callback) {
+                }
+            };
+
+    public void clearFlags(int flags) { }
+
+    public WindowManager.LayoutParams getAttributes() { return attributes; }
+
+    public void setAttributes(WindowManager.LayoutParams params) {
+        if (params != null) attributes = params;
+    }
+
+    public android.window.OnBackInvokedDispatcher getOnBackInvokedDispatcher() {
+        return backDispatcher;
+    }
+
+    public void setBackgroundDrawable(android.graphics.drawable.Drawable drawable) { this.background = drawable; }
+
+    public android.graphics.drawable.Drawable getBackground() { return background; }
+
+    public void setLayout(int width, int height) { }
+
+    public void setNavigationBarColor(int color) { }
+
+    public void setNavigationBarContrastEnforced(boolean enforceContrast) { }
+
+    public void setSoftInputMode(int mode) { }
+
+    public void setStatusBarColor(int color) { }
+
+    public void setStatusBarContrastEnforced(boolean enforceContrast) { }
+
+    public void setDimAmount(float amount) { }
+
+    public void setGravity(int gravity) { }
+
+    public void setWindowAnimations(int resId) { }
+
+
 }

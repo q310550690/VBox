@@ -10,8 +10,9 @@
    --surface-2: var(--el-fill-color);
    /* 凹槽：卡片里"陷下去"的子块（输入框、提示条、分区底）。
       亮色用比白卡更暗的 fill；暗色要反过来 —— 比卡片再压黑一档，否则会读成"浮起"。 */
-   --surface-inset: var(--el-fill-color);
-   --surface-3: var(--el-fill-color-light);
+   /* 掺 5% 主色：输入框/凹槽不再是一层纯灰，和主题色相呼应 */
+   --surface-inset: color-mix(in oklab, var(--el-color-primary) 5%, var(--el-fill-color));
+   --surface-3: color-mix(in oklab, var(--el-color-primary) 5%, var(--el-fill-color-light));
    --surface-4: var(--el-fill-color-lighter);
    --overlay: var(--el-bg-color-overlay);
 
@@ -102,10 +103,10 @@
    --shell-bg: color-mix(in srgb, var(--el-text-color-primary) 8%, var(--el-bg-color-page));
    /* 亚克力外壳：仅在原生 Acrylic 生效（html.acrylic-on）时使用，
      半透明主题色叠在窗口毛玻璃上，既保留主题色又透出桌面 */
-   /* 玻璃三层：外壳 76%（透桌面但不被拖浑）/ 内容区 94%（正文优先）/ 浮层 88% + 模糊 */
-   --glass-bg: color-mix(in srgb, var(--el-bg-color) 76%, transparent);
+   /* 玻璃三层：外壳 66%（透桌面但不被拖浑）/ 内容区 94%（正文优先）/ 浮层 80% + 模糊 */
+   --glass-bg: color-mix(in srgb, var(--el-bg-color) 66%, transparent);
    --glass-bg2: color-mix(in srgb, var(--el-bg-color) 94%, transparent);
-   --glass-overlay-bg: color-mix(in srgb, var(--el-bg-color) 88%, transparent);
+   --glass-overlay-bg: color-mix(in srgb, var(--el-bg-color) 80%, transparent);
    --glass-edge: color-mix(in srgb, var(--el-text-color-primary) 10%, transparent);
    --glass-sheen: linear-gradient(180deg, rgba(255, 255, 255, .10), transparent 46%);
    /* L1 内容区：使用页面底色（主题自带），卡片在其上浮起 */
@@ -120,25 +121,12 @@ html.dark {
    /* 暗色下"卡片比内容区亮 4%"只有 1.04:1，去掉描边后读不出来 —— 内容区再压深一档 */
    --content-bg: color-mix(in srgb, #000 12%, var(--el-bg-color-page));
    --surface-card: color-mix(in srgb, var(--el-color-primary) 9%, var(--el-bg-color));
-   --surface-inset: color-mix(in srgb, #000 26%, var(--surface-card));
+   --surface-inset: color-mix(in oklab, var(--el-color-primary) 7%, color-mix(in srgb, #000 26%, var(--surface-card)));
 }
 
-/* 亚克力开启（设置 → 外观 → 亚克力效果）：卡片/面板底色统一降为 66% 主题底色，
+/* 亚克力开启（设置 → 外观 → 亚克力效果）：卡片/面板底色统一降为 56% 主题底色，
    让原生毛玻璃与页面模糊封面透进卡片；关闭时保持上面的纯白/暗色实底。
    放在 html.dark 之后，保证亮暗两套主题都被覆盖（同优先级后置生效）。 */
 html.acrylic-on {
-   --surface-card: color-mix(in srgb, var(--el-bg-color) 66%, transparent);
-}
-
-/* 整页模糊封面背景（点播搜索页 / 播放详情页）
-   亮色主题需要更实的存在感；暗色主题压暗，避免整页发亮影响正文对比度。 */
-:root {
-  --blur-backdrop-opacity: 0.6;
-  --blur-backdrop-brightness: 1;
-}
-
-html.dark {
-  /* 暗色主题：保留封面色相，但压暗亮度，让整页保持“暗”的观感 */
-  --blur-backdrop-opacity: 0.5;
-  --blur-backdrop-brightness: 0.5;
+   --surface-card: color-mix(in srgb, var(--el-bg-color) 36%, transparent);
 }

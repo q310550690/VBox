@@ -17,6 +17,7 @@ import SkeletonGrid from '@/components/SkeletonGrid.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import ErrorState from '@/components/ErrorState.vue'
 import PageScroll from '@/components/PageScroll.vue'
+import SiteUiDialog from '@/components/SiteUiDialog.vue'
 import { useConfigStore } from '@/store/config'
 import { useHistoryStore } from '@/store/history'
 import { useUiStore } from '@/store/ui'
@@ -43,6 +44,23 @@ const listLoading = ref(false)
 const error = ref('')
 /** 分类接口失败原因：与「真空分类」区分，避免把分类接口故障显示成「该分类暂无内容」 */
 const catError = ref('')
+/** 本机图片代理前缀：catvod 封面可能带 `@Referer=…` 防盗链标记，需要本机 `/img` 代理补头 */
+const imageProxyBase = ref<string | null>(null)
+
+/* ---------------- 子分类导航（TVBox folder / cover 语义） ---------------- */
+
+/** 进入子分类前的层级快照：返回上一级时还原分类与页码 */
+interface FolderTrail {
+  category: string
+  page: number
+  /** 该层级名称（返回到该层时作为面包屑展示；顶层为空串） */
+  name: string
+}
+
+/** 子分类导航栈（空 = 不在子分类里） */
+const folderStack = ref<FolderTrail[]>([])
+/** 当前子分类名称（进入 folder / cover 条目时展示） */
+const folderTitle = ref('')
 
 /** 首页（豆瓣）数据状态 */
 const home = ref<DoubanHomeData | null>(null)
@@ -65,6 +83,11 @@ let loadedEnabled = ''
 
 /** 当前是否在「首页」（分类为空串） */
 const isHome = computed(() => category.value === '')
+
+/** 当前分类名（顶部标签；子分类导航时用 folderTitle 展示） */
+const currentCategoryName = computed(
+  () => categories.value.find((c) => c.type_id === category.value)?.type_name ?? '',
+)
 
 /** 当前点播站点 key（来自 config 的站点记忆） */
 const siteKey = computed(() => config.activeSiteKey('vod'))
@@ -127,6 +150,14 @@ const currentSiteName = computed(() => site.value?.name ?? '')
 /** 站点选择弹窗 */
 const siteDialogVisible = ref(false)
 const siteKeyword = ref('')
+/** 列表按钮动作的「站点配置中心」会话（type3 jar：action 可能弹 Android 弹窗） */
+const actionDialog = ref<{ sessionId: string; siteName: string; action: string } | null>(null)
+/** 正在拉起配置中心宿主（首次约 10s，防重复点击） */
+const actionOpening = ref(false)
+/** 当前站点是否走 JVM 车道（type3 + 带 jar）：按钮条目动作应进配置中心 UI 桥 */
+const actionSiteIsJar = computed(
+  () => site.value?.type === 3 && (site.value?.jar ?? '').trim() !== '',
+)
 /** 弹窗内站点列表：可用源在前（config.sourceTabs 已排序），仅按关键字过滤名称 / key */
 const filteredSites = computed<SourceTabItem[]>(() => {
   const kw = siteKeyword.value.trim().toLowerCase()
@@ -181,8 +212,10 @@ async function loadCategories(force = false) {
     const res = await api.listCategories(key, force)
     if (key !== siteKey.value) return
     categories.value = res
-    // 当前分类在新站点不存在时回退到「首页」
-    if (category.value && !res.some((c) => c.type_id === category.value)) category.value = ''
+    // 当前分类在新站点不存在时回退到「首页」；子分类导航的 id 不在顶层分类里，不能误回退
+    if (!folderStack.value.length && category.value && !res.some((c) => c.type_id === category.value)) {
+      category.value = ''
+    }
   } catch (e) {
     categories.value = []
     catError.value = api.formatError(e)
@@ -285,6 +318,9 @@ async function loadAll(force = false) {
   items.value = []
   hasNext.value = false
   error.value = ''
+  // 站点切换 / 整体刷新：退出子分类导航
+  folderStack.value = []
+  folderTitle.value = ''
   // 分类标签始终展示（即使当前在首页），无站点时只剩「首页」
   await loadCategories(force)
   if (isHome.value) {
@@ -315,7 +351,7 @@ function retry() {
 
 /* ---------------- 交互 ---------------- */
 
-/** 顶部分类 tab：内置「首页」+ 后端分类（与下载/设置页同款 StatusTabs） */
+/** 顶部分类 tab：「首页」（豆瓣主页，与站点无关，常驻第一个）+ 当前站点后端分类 */
 const categoryTabs = computed(() => [
   { value: '', label: '首页' },
   ...categories.value.map((c) => ({ value: c.type_id, label: c.type_name })),
@@ -323,6 +359,9 @@ const categoryTabs = computed(() => [
 
 function onCategorySelect(typeId: string) {
   if (typeId === category.value) return
+  // 手动切换分类：退出子分类导航，回到所选分类
+  folderStack.value = []
+  folderTitle.value = ''
   category.value = typeId
   page.value = 1
   hasNext.value = false
@@ -350,6 +389,8 @@ function onNext() {
 
 /** 空态「回到首页」 */
 function goHome() {
+  folderStack.value = []
+  folderTitle.value = ''
   category.value = ''
   page.value = 1
   hasNext.value = false
@@ -367,14 +408,149 @@ function onEmptyAction() {
   goHome()
 }
 
-function onSelect(item: VideoItem) {
+/** 按钮条目动作回执 → 提示文案：解析 JSON 的 `msg`；不是 JSON 时把原文当提示 */
+function actionMessage(raw: string | null): string {
+  const text = (raw ?? '').trim()
+  if (!text) return ''
+  try {
+    const parsed: unknown = JSON.parse(text)
+    if (typeof parsed === 'string') return parsed.trim()
+    if (parsed && typeof parsed === 'object' && 'msg' in parsed) {
+      const msg = (parsed as { msg?: unknown }).msg
+      if (typeof msg === 'string') return msg.trim()
+    }
+    return ''
+  } catch {
+    // 回执不是 JSON：按 TVBox 语义把原文当提示
+    return text
+  }
+}
+
+/** 执行按钮条目动作：按回执 msg 提示，随后刷新当前列表（动作可能改变列表内容） */
+async function runItemAction(item: VideoItem) {
+  const key = siteKey.value
+  if (!key || !item.action) return
+  // type3 jar 蜘蛛的按钮动作（网盘登录 / 线路排序 / 线程…）常在 Android 侧弹
+  // AlertDialog：直接走 JVM 的 run_action 只能拿到回执文本，弹窗会被丢掉。
+  // 这里统一进「站点配置中心」UI 桥：宿主记录弹窗 → 桌面渲染 → 点击/回填闭环。
+  if (actionSiteIsJar.value) {
+    await openActionDialog(item.action)
+    return
+  }
+  try {
+    const raw = await api.runAction(key, item.action)
+    const msg = actionMessage(raw)
+    if (msg) ui.notify(msg, 'warning')
+    if (isHome.value) await loadHome(true)
+    else await loadList()
+  } catch (e) {
+    ui.notify('动作执行失败：' + api.formatError(e), 'error')
+  }
+}
+
+/** 打开站点配置中心并执行列表按钮动作（会话按站点复用，关闭前重复点击很快） */
+async function openActionDialog(action: string) {
+  const key = siteKey.value
+  if (!key || actionOpening.value) return
+  actionOpening.value = true
+  // 宿主已热（复用会话）时不要每次都弹「约 10 秒」；超过 700ms 才提示
+  const slowTip = window.setTimeout(() => {
+    ui.notify(`正在启动 JVM 宿主（约 10 秒），随后执行「${action}」…`, 'info')
+  }, 700)
+  try {
+    const session = await api.siteUiOpen(key)
+    actionDialog.value = {
+      sessionId: session.sessionId,
+      siteName: session.siteName || currentSiteName.value || key,
+      action,
+    }
+  } catch (e) {
+    ui.notify('打开配置中心失败：' + api.formatError(e), 'error')
+  } finally {
+    window.clearTimeout(slowTip)
+    actionOpening.value = false
+  }
+}
+
+/** 配置中心关闭：刷新当前列表（登录 / 线路变更后列表内容可能变化） */
+async function onActionDialogClose() {
+  actionDialog.value = null
+  // 蜘蛛可能在 dismiss 的线程里才落盘配置：稍等一下再刷新，避免读到旧值
+  await new Promise((resolve) => window.setTimeout(resolve, 500))
+  if (isHome.value) await loadHome(true)
+  else await loadList()
+}
+
+/** 进入 folder / cover 子分类：记录当前层级，用条目 id 作为新的分类重新拉列表 */
+function enterFolder(item: VideoItem) {
+  folderStack.value = [
+    ...folderStack.value,
+    {
+      category: category.value,
+      page: page.value,
+      name: folderTitle.value || currentCategoryName.value,
+    },
+  ]
+  folderTitle.value = item.name
+  category.value = item.id
+  page.value = 1
+  hasNext.value = false
+  items.value = []
+  error.value = ''
+  void loadList()
+}
+
+/** 返回上一级：还原进入子分类前的分类 / 页码并重新拉列表 */
+function backFolder() {
+  const prev = folderStack.value[folderStack.value.length - 1]
+  if (!prev) return
+  folderStack.value = folderStack.value.slice(0, -1)
+  folderTitle.value = prev.name
+  category.value = prev.category
+  page.value = prev.page
+  hasNext.value = false
+  items.value = []
+  error.value = ''
+  if (!prev.category) {
+    if (!home.value && !homeLoading.value) void loadHome(false)
+    return
+  }
+  void loadList()
+}
+
+/**
+ * 点击列表条目（对齐 TVBoxOS GridFragment.onItemClick 的三类语义）：
+ * ① `action` 非空 → 按钮项：执行 spider 动作，不进入详情；
+ * ② `tag` 为 folder / cover → 子分类导航：用条目 id 重新拉分类列表；
+ * ③ 其余 → 进入详情。
+ */
+async function onSelect(item: VideoItem) {
   if (!siteKey.value) return
+  if (item.action) {
+    await runItemAction(item)
+    return
+  }
+  if (item.tag === 'folder' || item.tag === 'cover') {
+    enterFolder(item)
+    return
+  }
+  // TVBox 契约：`msearch:` 条目是跨站聚合搜索结果（豆瓣等索引源），点开走「快搜」而不是详情
+  // （DetailActivity 明确拒绝对 msearch: 调 detailContent；见 GridFragment.onItemClick）。
+  if (item.id.startsWith('msearch:')) {
+    const q = item.name.trim()
+    if (q) {
+      // 从 msearch 条目进入：搜索页改用「详情页式紧凑顶部」（返回 + 剧名 + 刷新，无历史/热搜）
+      void router.push({ path: '/vod/search', query: { q, mode: 'compact' } })
+    } else {
+      ui.notify('该条目缺少片名，无法快搜', 'warning')
+    }
+    return
+  }
   // 分类名通过 history state 传给详情页（不改路由 URL；详情接口本身无分类字段）
-  const categoryName = categories.value.find((c) => c.type_id === category.value)?.type_name ?? ''
   void router.push({
     name: 'vod-detail',
     params: { site: siteKey.value, id: item.id },
-    state: { vodCategory: categoryName },
+    state: { vodCategory: folderTitle.value || currentCategoryName.value },
   })
 }
 
@@ -534,6 +710,15 @@ onMounted(() => {
   }
   // 「继续观看」区块依赖观看历史；未初始化时补一次加载
   if (!history.initialized) void history.load()
+  // 本机图片代理基址（失败时保持 null，封面退化为直连）
+  void api
+    .localBase()
+    .then((base) => {
+      imageProxyBase.value = base ? `${base}/img?url=` : null
+    })
+    .catch(() => {
+      imageProxyBase.value = null
+    })
 })
 
 // 兼容 /category/:site 重定向：KeepAlive 缓存期间再次带 ?site= 进入时也能生效
@@ -569,19 +754,7 @@ onActivated(() => {
         role="group"
         aria-label="首页与当前站点分类"
       >
-        <div
-          v-if="catLoading && !categories.length"
-          class="chips-skeleton"
-          aria-label="分类加载中"
-        >
-          <span
-            v-for="n in 8"
-            :key="n"
-            class="chip-skel"
-          />
-        </div>
         <StatusTabs
-          v-else
           scrollable
           :items="categoryTabs"
           :model-value="category"
@@ -861,6 +1034,21 @@ onActivated(() => {
 
         <!-- ⑦ 正常：网格 + 分页 -->
         <template v-else>
+          <!-- 子分类导航（folder / cover 条目）：显示当前层级与返回入口 -->
+          <div
+            v-if="folderStack.length"
+            class="folder-bar"
+          >
+            <button
+              type="button"
+              class="folder-back"
+              @click="backFolder"
+            >
+              ← 返回上一级
+            </button>
+            <span class="folder-current">{{ folderTitle || currentCategoryName }}</span>
+          </div>
+
           <!-- 列表错误 -->
           <ErrorState
             v-if="error"
@@ -889,6 +1077,7 @@ onActivated(() => {
           <template v-else>
             <VideoGrid
               :items="items"
+              :image-proxy="imageProxyBase"
               @select="onSelect"
             />
             <Pager
@@ -904,6 +1093,16 @@ onActivated(() => {
     </div>
     </div>
   </PageScroll>
+
+  <!-- 列表按钮动作（type3 jar）：把蜘蛛的 Android 弹窗渲染成 VBox 弹窗 -->
+  <SiteUiDialog
+    v-if="actionDialog"
+    :session-id="actionDialog.sessionId"
+    :site-name="actionDialog.siteName"
+    :initial-action="actionDialog.action"
+    compact
+    @close="onActionDialogClose"
+  />
 </template>
 
 <style scoped>
@@ -1187,36 +1386,38 @@ onActivated(() => {
 }
 
 
-.chips-skeleton {
+
+/* —— 子分类导航（folder / cover 条目）：返回上一级 + 当前层级名 —— */
+.folder-bar {
   display: flex;
+  align-items: center;
   gap: var(--space-2);
-  overflow: hidden;
+  margin-bottom: var(--space-3);
 }
 
-.chip-skel {
+.folder-back {
   flex-shrink: 0;
-  width: 64px;
-  height: 28px;
+  height: 30px;
+  padding: 0 12px;
+  border: 0;
   border-radius: var(--radius-pill);
-  background: var(--surface-2);
-  animation: vod-pulse 1.2s ease-in-out infinite;
+  background: var(--fill-1);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  transition: var(--transition-color);
 }
 
-@keyframes vod-pulse {
-
-  0%,
-  100% {
-    opacity: 0.55;
-  }
-
-  50% {
-    opacity: 1;
-  }
+.folder-back:hover {
+  color: var(--accent);
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .chip-skel {
-    animation: none;
-  }
+.folder-current {
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 </style>

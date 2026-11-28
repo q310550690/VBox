@@ -47,4 +47,14 @@ pub mod subtitle_online; // 在线字幕搜索（SubHD）与下载直链解析
 // 对外统一 API
 pub use config::{inspect_config, load_config, load_config_shallow, load_config_with_options};
 pub use search::{search_all, search_site};
-pub use source::{get_detail, list_categories, list_videos, resolve_play_url};
+pub use source::{get_detail, list_categories, list_videos, resolve_play_url, run_action};
+
+/// 当前 JVM 宿主池存活数（探针/诊断用）。
+pub fn jvm_live_hosts() -> usize {
+    spider::catvod::jvm::live_hosts()
+}
+
+/// 关闭全部 JVM 宿主（探针分批清理、应用退出时用）。
+pub fn shutdown_jvm_hosts() {
+    spider::catvod::jvm::shutdown_all();
+}

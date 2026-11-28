@@ -156,12 +156,12 @@ onMounted(() => {
   display: flex;
   align-items: flex-start;
   gap: var(--space-2);
-  padding: 10px var(--space-3);
+  padding: 6px 0 6px var(--space-3);
   margin: var(--space-3) 0;
   border: 0;
-  border-left: 3px solid var(--text-faint);
-  border-radius: var(--radius-md);
-  background: var(--surface-inset);
+  border-left: 2px solid var(--border);
+  border-radius: 0;
+  background: transparent;
 }
 
 .node-status.ok {

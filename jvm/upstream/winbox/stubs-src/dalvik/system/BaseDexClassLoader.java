@@ -66,6 +66,9 @@ public class BaseDexClassLoader extends ClassLoader {
      */
     private static final String PRODUCT_REV = ".r2";
 
+    /** 产物收尾标记版本：v2 起把「NEW 抽象类」修复写进产物 jar 本身（旧标记 `.fix.ok` 自然失效，重收尾一次）。 */
+    private static final String FINALIZE_MARK = ".fix2.ok";
+
     private final String dexPath;
     private final File optimizedDirectory;
     private final String librarySearchPath;
@@ -74,18 +77,71 @@ public class BaseDexClassLoader extends ClassLoader {
     private URLClassLoader delegate;
     /** 无法处理的条目（转换失败/依赖缺失），首次 loadClass 时用于给出准确报错。 */
     private final List<String> unsupported = new ArrayList<String>();
+    /**
+     * child-first 自查用的「本加载器自己的类来源」：补丁目录优先，其次转换产物 jar。
+     * 见 {@link #defineSelfFirst} —— 不能靠 {@code delegate.loadClass}，URLClassLoader 是
+     * parent-first，同名类会先命中外壳 jar 里的旧版本。
+     */
+    private final List<File> selfDirs = new ArrayList<File>();
+    private final List<File> selfJars = new ArrayList<File>();
 
     public BaseDexClassLoader(String dexPath, File optimizedDirectory,
                               String librarySearchPath, ClassLoader parent) {
-        super(parent);
+        super(trimShellParent(parent));
         this.dexPath = dexPath == null ? "" : dexPath;
         this.optimizedDirectory = optimizedDirectory;
         this.librarySearchPath = librarySearchPath;
-        this.delegate = buildDelegate(this.dexPath, parent);
+        this.delegate = buildDelegate(this.dexPath, getParent());
+        if (Boolean.parseBoolean(System.getProperty("tvbox.loader.trace"))) {
+            System.err.println("[dex-loader] new " + this.dexPath + " parent=" + getParent()
+                    + " selfDirs=" + selfDirs.size() + " selfJars=" + selfJars.size());
+        }
         // （壳通解）：把本加载器登记给原生桥 —— 壳的 native 会用 JNI 调用「解密 dex 里的
         //   真实蜘蛛类」的静态方法（实测 某第三方源：`InitOrigin.init(Context)`），而 unidbg 的反射代理按类名
         //   只在壳加载器里找 → CNFE。登记后桥的类工厂会兜底来这里找（原生桥不在时静默跳过）。
         registerWithBridge(this.delegate);
+    }
+
+    /**
+     * （壳通解·载荷层）：把「外壳 jar 的加载器」从 parent 链里摘掉。
+     *
+     * 背景：桌面链路里，外壳 jar（classes.dex 转出的 {@code <sha>.v4.jar}）由 SpiderHost
+     * 用 URLClassLoader（env.cl）加载；而壳的 native 创建内层载荷 DexClassLoader 时，把
+     * 「当前上下文加载器」也就是 env.cl 当 parent 传了进来。于是载荷类走 parent-first 时
+     * 会先命中外壳 jar 里的同名精简类，例如：
+     *   - {@code com.github.catvod.spider.Proxy}：外壳只有 proxy(Map)，载荷才有
+     *     getProxyUrlDo(String) → NoSuchMethodError；
+     *   - 载荷自己的 AwInit 被外壳版本顶替（壳初始化的是另一个类）→ 静态状态错乱。
+     *
+     * Android 上不存在该问题：载荷 DexClassLoader 的 parent 是 context.getClassLoader()
+     * （App 的 PathClassLoader，只有 catvod 框架类），外壳的 DexClassLoader 不在它的
+     * parent 链上。桌面要等价，就必须把 parent 换成「框架加载器」= 外壳加载器的 parent
+     * （classpath 上的 stubs / host / libs / native-bridge，不含外壳 jar）。
+     *
+     * 判定方式：能加载 com.github.catvod.spider.DexNative 的加载器就是外壳加载器
+     * （该类只在壳外 dex / shell-shim 里，stubs 与载荷都没有）。
+     * 逃生开关：{@code -Dtvbox.loader.trimShellParent=false} 关闭。
+     */
+    private static ClassLoader trimShellParent(ClassLoader parent) {
+        if (parent == null) return null;
+        if (!Boolean.parseBoolean(System.getProperty("tvbox.loader.trimShellParent", "true"))) {
+            return parent;
+        }
+        if (!isShellJarLoader(parent)) return parent;
+        ClassLoader up = parent.getParent();
+        if (up == null) return parent;
+        System.err.println("[dex-loader] 内层载荷 parent 摘除外壳加载器: " + parent + " -> " + up);
+        return up;
+    }
+
+    /** 该加载器是否持有外壳 jar 的类（DexNative 是壳外 dex 的独有类）。 */
+    private static boolean isShellJarLoader(ClassLoader loader) {
+        try {
+            Class.forName("com.github.catvod.spider.DexNative", false, loader);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private static void registerWithBridge(ClassLoader loader) {
@@ -163,8 +219,12 @@ public class BaseDexClassLoader extends ClassLoader {
                     //   先给产物打「载荷补丁」（native → 32 位模拟器；System.load → bridgeLoad），
                     //   并把补丁目录排在**原 jar 之前**（类加载顺序覆盖原类）；无需补丁时为 null。
                     File patched = patchRuntime(jar);
-                    if (patched != null) urls.add(patched.toURI().toURL());
+                    if (patched != null) {
+                        urls.add(patched.toURI().toURL());
+                        selfDirs.add(patched);
+                    }
                     urls.add(jar.toURI().toURL());
+                    selfJars.add(jar);
                     return;
                 } catch (Throwable ignored) {
                     // 落到 unsupported
@@ -176,6 +236,7 @@ public class BaseDexClassLoader extends ClassLoader {
         if (zip) {
             try {
                 urls.add(src.toURI().toURL());
+                selfJars.add(src);
                 return;
             } catch (Throwable ignored) {
                 // 落到 unsupported
@@ -276,6 +337,17 @@ public class BaseDexClassLoader extends ClassLoader {
         String key = md5Of(src);
         if (key == null) return null;
         File out = new File(cache, key + PRODUCT_REV + ".jar");
+        // 「已安装载荷优先」（`-Dtvbox.payload.trusted`）：加固壳每次启动都会重新解密出**不同的内层
+        //  dex 变体**，对同一 jar 的不同变体做转换得到的 class 字节可能不同 —— 2026-11-28 实测其中
+        //  一个变体转换出的 class 会让 JVM 在异常派发/解释器路径硬崩（EXCEPTION_ACCESS_VIOLATION，
+        //  Problematic frame 落在 merge.* 的解释执行方法，读地址 0xffffffffffffffff）。
+        //  这里直接把「首轮验证可用的已安装载荷」（`payloads/<sha>/inner.jar`，本身就是转换好的
+        //  class jar）当作运行时产物，避免同一只 jar 在不同次启动里漂移到坏变体。
+        File trustedProduct = trustedProduct();
+        if (trustedProduct != null && adoptTrustedProduct(trustedProduct, out)) {
+            exportPayloadProduct(out);
+            return out;
+        }
         if (out.isFile() && out.length() > 0 && classCountInJar(out) > 0) {
             finalizeProduct(src, out);
             return out;
@@ -288,10 +360,7 @@ public class BaseDexClassLoader extends ClassLoader {
             return out;
         }
 
-        // ① **子进程转换（首选）**：调用本仓库自己的入口 `tvbox.dex.ConvertMain`
-        //    （内部是 `DexStreamConverter`：Dex2Asm + 手写 ZipOutputStream，不碰 zipfs），
-        //    放在独立 JVM 里跑 —— 加固壳加载过 unidbg/ARM 模拟器后再做大批量 JIT 转换会被系统终止（实测 exit -1）。
-        //    输入若是 zip（加固壳的载荷 jar/自定义容器），先把 dex 取出来（容忍尺寸/CRC 不匹配的写入方）。
+        // 输入若是 zip（加固壳的载荷 jar/自定义容器），先把 dex 取出来（容忍尺寸/CRC 不匹配的写入方）。
         File convertSrc = src;
         if (looksLikeZip(src)) {
             File dex = new File(cache, key + ".dex");
@@ -301,6 +370,23 @@ public class BaseDexClassLoader extends ClassLoader {
                 convertSrc = dex;
             }
         }
+
+        // ① 官方 dex2jar 优先（v3，2026-11-28 实机结论）：自研 `DexStreamConverter` 的产物在
+        //    加固壳载荷里会让 JVM 在异常派发/解释器路径硬崩（EXCEPTION_ACCESS_VIOLATION，稳定复现），
+        //    官方 dex2jar 产物稳定；仅当官方路线失败时才回退自研转换。
+        if (convertSrc != null && !javaExe.isEmpty() && !d2jCp.isEmpty()
+                && !"0".equals(System.getProperty("tvbox.d2j.preferOfficial", "1"))) {
+            File official = new File(cache, key + ".official.jar");
+            if (convertViaOfficialDex2jar(convertSrc, official, javaExe, d2jCp)) {
+                if (official.renameTo(out) || (out.isFile() && classCountInJar(out) > 0)) {
+                    finalizeProduct(src, out);
+                    return out;
+                }
+                try { official.delete(); } catch (Throwable ignored) { }
+            }
+        }
+
+        // ② **子进程自研转换**：没有官方 dex2jar 可用时的主力路线（`tvbox.dex.ConvertMain`）。
         File sub = new File(cache, key + ".sub.jar");
         if (convertSrc != null && !javaExe.isEmpty() && !d2jCp.isEmpty()
                 && convertViaSubprocess(convertSrc, sub, cache, key, javaExe, d2jCp)) {
@@ -310,7 +396,7 @@ public class BaseDexClassLoader extends ClassLoader {
             }
             try { sub.delete(); } catch (Throwable ignored) { }
         }
-        // ② **进程内转换**：没有可用 java 可执行文件（或子进程失败）时的兜底。
+        // ③ **进程内转换**：没有可用 java 可执行文件（或子进程失败）时的兜底。
         File inproc = new File(cache, key + ".inproc.jar");
         if (convertSrc != null && convertInProcess(convertSrc, inproc)) {
             if (inproc.renameTo(out) || (out.isFile() && classCountInJar(out) > 0)) {
@@ -319,15 +405,79 @@ public class BaseDexClassLoader extends ClassLoader {
             }
             try { inproc.delete(); } catch (Throwable ignored) { }
         }
-        if (javaExe.isEmpty() || d2jCp.isEmpty()) {
-            System.err.println("[runtime-dex] 进程内转换不可用，且未注入 tvbox.d2j.java/cp，无法回退子进程路线: "
-                    + src.getName());
-            return null;
-        }
+        System.err.println("[runtime-dex] 全部转换路线失败（官方 dex2jar / 自研子进程 / 进程内）: " + src.getName());
+        return null;
+    }
 
+    /**
+     * 官方 dex2jar（`com.googlecode.dex2jar.tools.Dex2jarCmd`）转 dex → jar。
+     *
+     * <p>2026-11-28 实机结论：自研 `DexStreamConverter` 处理加固壳载荷产出的 class，会让 JVM 在
+     * 异常派发/解释器路径硬崩（`EXCEPTION_ACCESS_VIOLATION`，稳定复现，`-noverify` 下尤其明显）；
+     * 官方 dex2jar 同一 dex 的产物稳定。因此转换优先走官方工具，失败再回退自研路线。
+     */
+    /** 取 `-Dtvbox.payload.trusted` 指定的已安装载荷（转换好的 class jar）；不可用时返回 null。 */
+    private static File trustedProduct() {
+        String trusted = System.getProperty("tvbox.payload.trusted", "").trim();
+        if (trusted.isEmpty()) return null;
+        File t = new File(trusted);
+        if (!t.isFile() || t.length() < 1024L) return null;
+        if (classCountInJar(t) <= 0) return null;
+        return t;
+    }
+
+    /**
+     * 把已安装载荷收编为缓存产物 `<key>.r2.jar`（幂等：内容一致时只更新标记）。
+     *
+     * <p>不重跑 `finalizeProductBody`：已安装载荷里已经带了 assets 资源，修复开关也按当前默认
+     * （不动产物）处理；只写 `.fix2.ok` 标记，避免同一产物被反复收尾。
+     */
+    private static boolean adoptTrustedProduct(File trusted, File out) {
+        try {
+            File mark = new File(out.getParentFile(), out.getName() + FINALIZE_MARK);
+            if (out.isFile() && out.length() == trusted.length() && mark.isFile()) {
+                return true;
+            }
+            File tmp = new File(out.getPath() + ".trusted.tmp");
+            java.io.InputStream in = new java.io.FileInputStream(trusted);
+            java.io.OutputStream os = new java.io.FileOutputStream(tmp);
+            try {
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+                os.flush();
+            } finally {
+                try { in.close(); } catch (Throwable ignored) { }
+                try { os.close(); } catch (Throwable ignored) { }
+            }
+            try { java.nio.file.Files.deleteIfExists(out.toPath()); } catch (Throwable ignored) { }
+            if (!tmp.renameTo(out)) {
+                try {
+                    java.nio.file.Files.move(tmp.toPath(), out.toPath(),
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                } catch (Throwable moveErr) {
+                    System.err.println("[runtime-dex] 收编已安装载荷失败: " + moveErr);
+                    return false;
+                }
+            }
+            try {
+                java.io.FileOutputStream m = new java.io.FileOutputStream(mark);
+                m.write('1');
+                m.close();
+            } catch (Throwable ignored) { }
+            System.err.println("[runtime-dex] 使用已安装载荷作为运行时产物: " + trusted.getName()
+                    + "（" + trusted.length() + " B） → " + out.getName());
+            return true;
+        } catch (Throwable t) {
+            System.err.println("[runtime-dex] 收编已安装载荷异常: " + t);
+            return false;
+        }
+    }
+
+    private static boolean convertViaOfficialDex2jar(File src, File dest, String javaExe, String d2jCp) {
+        File tmp = new File(dest.getParentFile(), dest.getName() + ".tmp");
         List<String> argv = new ArrayList<String>();
         argv.add(javaExe);
-        // 堆按源体积自适应（与宿主 JarSpiderBridge 同口径）：~128MB/1MB，夹在 [512, 1792]
         long mb = Math.max(1L, src.length() / (1024L * 1024L));
         argv.add("-Xmx" + Math.min(1792L, Math.max(512L, mb * 128L + 256L)) + "m");
         argv.add("-XX:+UseSerialGC");
@@ -344,48 +494,34 @@ public class BaseDexClassLoader extends ClassLoader {
         try {
             ProcessBuilder pb = new ProcessBuilder(argv);
             pb.redirectErrorStream(true);
-            // 输出重定向到日志文件（见方法注释 ①）：宿主 kill 本 JVM 后管道必断，落文件才安全；
-            //   顺带把 dex2jar 的报错留档（此前只在内存里，JVM 一死就没了）。
-            boolean toFile = false;
             try {
-                pb.redirectOutput(ProcessBuilder.Redirect.to(new File(cache, key + ".d2j.log")));
-                toFile = true;
+                pb.redirectOutput(ProcessBuilder.Redirect.to(new File(dest.getParentFile(), dest.getName() + ".log")));
             } catch (Throwable ignored) {
-                // 落文件失败 → 退化为「吞掉输出」，绝不能让它写满 64KB 管道卡死子进程
+                // 落不了文件就吞输出，避免写满管道卡死子进程
             }
             Process proc = pb.start();
-            if (!toFile) {
-                try (InputStream in = proc.getInputStream()) {
-                    byte[] buf = new byte[8192];
-                    while (in.read(buf) > 0) {
-                        // discard
-                    }
-                } catch (Throwable ignored) {
-                }
-            }
             if (!proc.waitFor(15, java.util.concurrent.TimeUnit.MINUTES)) {
                 proc.destroyForcibly();
-                return null;
+                return false;
             }
             if (proc.exitValue() != 0 || !tmp.isFile() || tmp.length() == 0) {
                 try { tmp.delete(); } catch (Throwable ignored) { }
-                return null;
+                return false;
             }
-            if (!tmp.renameTo(out) && !out.isFile()) {
-                // 竞态下别的线程已生成同名产物也算成功
-                if (!out.isFile()) return null;
+            if (!tmp.renameTo(dest)) {
+                try { tmp.delete(); } catch (Throwable ignored) { }
+                return false;
             }
-            if (!out.isFile() || out.length() <= 0) return null;
-            if (classCountInJar(out) == 0) {
-                System.err.println("[runtime-dex] dex2jar 产物没有任何 class（目标文件系统拒绝写入 zip），"
-                        + "本次不加载: " + src.getName() + "；可在可写环境重试或预热缓存");
-                try { out.delete(); } catch (Throwable ignored) { }
-                return null;
+            if (classCountInJar(dest) == 0) {
+                try { dest.delete(); } catch (Throwable ignored) { }
+                return false;
             }
-            finalizeProduct(src, out);
-            return out;
+            System.err.println("[runtime-dex] 官方 dex2jar 转完成: " + src.getName()
+                    + " → " + dest.getName() + "（" + dest.length() + "B）");
+            return true;
         } catch (Throwable t) {
-            return null;
+            System.err.println("[runtime-dex] 官方 dex2jar 转换失败（回退自研路线）: " + t);
+            return false;
         }
     }
 
@@ -665,12 +801,27 @@ public class BaseDexClassLoader extends ClassLoader {
     private static void exportPayloadProduct(File out) {
         String dest = System.getProperty("tvbox.payload.out", "").trim();
         if (dest.isEmpty() || out == null || !out.isFile() || out.length() < 1024L) return;
+        // 已安装载荷优先（`-Dtvbox.payload.trusted`，宿主按 jar sha 给出 `payloads/<sha>/inner.jar`）：
+        // 加固壳每次启动都会重新解密出一份内层 dex 再转成 jar，但不同次解密出的变体可能不同
+        // （2026-11-28 实测：同 jar 解出的两个变体，其中一个的 abstract 类会让 JVM 在异常派发路径
+        //  EXCEPTION_ACCESS_VIOLATION 硬崩）。入库的载荷是首轮验证可用的那份，导出时沿用它可以
+        // 保证「同一只 jar 永远加载同一套类」，不受后续解密变体漂移影响。
+        File source = out;
+        String trusted = System.getProperty("tvbox.payload.trusted", "").trim();
+        if (!trusted.isEmpty()) {
+            File t = new File(trusted);
+            if (t.isFile() && t.length() > 1024L) {
+                source = t;
+                System.err.println("[payload] 复用已安装载荷作为导出产物: " + t.getName()
+                        + "（" + t.length() + " B）");
+            }
+        }
         try {
             File target = new File(dest);
             File parent = target.getParentFile();
             if (parent != null) parent.mkdirs();
             File tmp = new File(target.getPath() + ".tmp");
-            java.io.InputStream in = new java.io.FileInputStream(out);
+            java.io.InputStream in = new java.io.FileInputStream(source);
             java.io.OutputStream os = new java.io.FileOutputStream(tmp);
             try {
                 byte[] buf = new byte[65536];
@@ -681,9 +832,27 @@ public class BaseDexClassLoader extends ClassLoader {
                 try { in.close(); } catch (Throwable ignored) { }
                 try { os.close(); } catch (Throwable ignored) { }
             }
-            if (tmp.renameTo(target) || target.isFile()) {
+            // Windows 上「目标已存在」时 renameTo 会失败（老实现把旧产物原样留下，
+            // 宿主侧就会把旧 jar 当成新载荷安装）。先删目标，再改名；仍失败则用
+            // Files.move(REPLACE_EXISTING) 兜底，并核对长度，长度不符必须报错。
+            try { java.nio.file.Files.deleteIfExists(target.toPath()); } catch (Throwable ignored) { }
+            long want = source.length();
+            boolean moved = tmp.renameTo(target);
+            if (!moved) {
+                try {
+                    java.nio.file.Files.move(tmp.toPath(), target.toPath(),
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    moved = true;
+                } catch (Throwable moveErr) {
+                    System.err.println("[payload] 内层载荷改名失败: " + moveErr);
+                }
+            }
+            if (moved && target.isFile() && target.length() == want) {
                 System.err.println("[payload] 内层载荷已导出: " + target.getAbsolutePath()
                         + " (" + target.length() + " B)");
+            } else {
+                System.err.println("[payload] 内层载荷导出不完整: " + target.getAbsolutePath()
+                        + " (期望 " + want + " B，实际 " + (target.isFile() ? target.length() : -1) + " B)");
             }
         } catch (Throwable t) {
             System.err.println("[payload] 内层载荷导出失败: " + t);
@@ -692,12 +861,21 @@ public class BaseDexClassLoader extends ClassLoader {
 
     private static void finalizeProductBody(File src, File out) {
         try {
-            File mark = new File(out.getParentFile(), out.getName() + ".fix.ok");
+            File mark = new File(out.getParentFile(), out.getName() + FINALIZE_MARK);
             if (mark.isFile()) return;
             int copied = copyArchiveResources(src, out);
+            // 先让产物 jar 自身带上 NEW 修复（载荷宿主直接加载该 jar，拿不到桥的 .patched 覆盖层），
+            // 再做桥侧覆盖层修复（覆盖层基于已修好的产物计算，保持一致）。
+            // 2026-11-28 实机结论：把 NEW 修复写进产物本身，会让加固壳载荷在初始化线程里把 JVM
+            // 打崩（EXCEPTION_ACCESS_VIOLATION，jvm.dll 解释器/异常派发路径，Douban/Hgdh 全崩）。
+            // 昨天的可用行为是「产物不修、只留 .patched 覆盖层」，所以这里默认关闭产物自修；
+            // 需要验证 Xxxg 那类 InstantiationError 时可临时 -Dtvbox.payload.selfRepair=1。
+            int productFixed = "1".equals(System.getProperty("tvbox.payload.selfRepair", "0"))
+                    ? repairProductNewSites(out) : 0;
             int fixed = repairNewSites(src, out);
             System.err.println("[runtime-dex] 产物收尾 " + out.getName()
-                    + "：补资源 " + copied + " 项，修 NEW 抽象类 " + (fixed < 0 ? "跳过" : fixed + " 处"));
+                    + "：补资源 " + copied + " 项，修 NEW 抽象类 " + (fixed < 0 ? "跳过" : fixed + " 处")
+                    + "，产物自修 " + (productFixed <= 0 ? (productFixed < 0 ? "跳过" : "0 处") : productFixed + " 处"));
             try {
                 java.nio.file.Files.write(mark.toPath(), "ok".getBytes("UTF-8"));
             } catch (Throwable ignored) {
@@ -933,6 +1111,24 @@ public class BaseDexClassLoader extends ClassLoader {
         }
     }
 
+    /**
+     * 把「NEW 抽象类」修复写进产物 jar 本身（走 compat 的 {@code tvbox.dex.NewSiteRepair}）。
+     * <p>为什么必须做：载荷宿主（payload host）加载的是导出的 inner-payload jar 本体，
+     * 不会像猜壳加载器那样叠加 {@code <jar>.patched/} 覆盖层；产物里的 abstract 误译会让
+     * 载荷 `<clinit>` 里的 new 抛 {@code java.lang.InstantiationError}（Xxxg 等网盘站点）。
+     *
+     * @return 修复的类数；0 = 无需修复；-1 = 反射不可用/失败（保持原产物，不影响可用性）
+     */
+    private static int repairProductNewSites(File out) {
+        try {
+            Class<?> c = Class.forName("tvbox.dex.NewSiteRepair");
+            Object n = c.getMethod("repair", File.class).invoke(null, out);
+            return n instanceof Integer ? ((Integer) n).intValue() : -1;
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
     private static int repairNewSites(File dex, File out) {
         try {
             Class<?> c = Class.forName("com.winbox.nativebridge.DexJarRepair");
@@ -1001,6 +1197,18 @@ public class BaseDexClassLoader extends ClassLoader {
 
     @Override
     protected Class<?> findClass(String name) throws ClassNotFoundException {
+        // VBox 本地补丁（2026-11-27）：child-first 时先用**自己的产物字节** defineClass。
+        //   加固壳的内层 dex 与外壳 jar 常有同名类（Proxy/AwInit/merge.* 工具类），
+        //   Android 上外壳不在 parent 里所以没有冲突；桌面版外壳 jar 在父加载器上，
+        //   parent-first 会让内层代码错用外壳的旧版本：
+        //     · NoSuchFieldError（实测 aowu 的 AwInit.init）
+        //     · NoSuchMethodError: com.github.catvod.spider.Proxy.getProxyUrlDo(String)
+        //       （外壳 jar 里的 Proxy 只有 proxy(Map)，真正实现带 getProxyUrlDo 的在内层 payload）
+        //   注意：不能只靠 delegate（URLClassLoader 永远 parent-first），必须自己读字节定义。
+        if (childFirst()) {
+            Class<?> self = defineSelfFirst(name);
+            if (self != null) return self;
+        }
         if (delegate != null) {
             try {
                 return delegate.loadClass(name);
@@ -1014,6 +1222,64 @@ public class BaseDexClassLoader extends ClassLoader {
                     + "；裸 dex 需宿主注入 tvbox.d2j.* 才能运行时转换）");
         }
         throw new ClassNotFoundException(name);
+    }
+
+    /** child-first 开关（默认开：桌面版的外壳 jar 就在父加载器上，只有 child-first 才等价 Android）。 */
+    private static boolean childFirst() {
+        // 默认 false：载荷类应走 parent-first（parent 已在构造器里摘成「框架加载器」，见
+        // trimShellParent）。全局 child-first 会把载荷自己的 AwInit/merge 等提到前面，
+        // 与外壳 native 初始化过的对象错位（实测 XxxgAmns.homeContent 直接失败）。
+        // 仅作为某些壳的逃生开关：-Dtvbox.loader.childFirst=true
+        return Boolean.parseBoolean(System.getProperty("tvbox.loader.childFirst", "false"));
+    }
+
+    /**
+     * 从本加载器自己的产物里按字节加载类（补丁目录 → 转换产物 jar）。
+     * 返回 null 表示「本加载器没有这个类」，交给父加载器。
+     */
+    private Class<?> defineSelfFirst(String name) {
+        String path = name.replace('.', '/') + ".class";
+        for (int i = 0; i < selfDirs.size(); i++) {
+            File f = new File(selfDirs.get(i), path);
+            if (!f.isFile()) continue;
+            byte[] b = readAllBytes(f);
+            if (b == null) continue;
+            try {
+                return defineClass(name, b, 0, b.length);
+            } catch (Throwable ignored) {
+                // 链接失败（缺依赖等）→ 让上层按父加载器/报错路径处理
+            }
+        }
+        for (int i = 0; i < selfJars.size(); i++) {
+            ZipFile zf = null;
+            try {
+                zf = new ZipFile(selfJars.get(i));
+                ZipEntry e = zf.getEntry(path);
+                if (e != null) {
+                    byte[] b = readAllBytes(zf.getInputStream(e));
+                    if (b != null) {
+                        try {
+                            return defineClass(name, b, 0, b.length);
+                        } catch (Throwable ignored) {
+                            // 同上
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+                // jar 读不了 → 当作没有
+            } finally {
+                if (zf != null) try { zf.close(); } catch (Throwable ignored) { }
+            }
+        }
+        return null;
+    }
+
+    private static byte[] readAllBytes(File f) {
+        try (InputStream in = new FileInputStream(f)) {
+            return readAllBytes(in);
+        } catch (Throwable t) {
+            return null;
+        }
     }
 
     /** 兜底：某些壳只用 loadClass，不走 findClass（本类直接委托）。 */

@@ -176,9 +176,9 @@ onBeforeUnmount(() => {
 }
 
 .log-scroll {
-  border: 0;
-  border-radius: var(--radius-md);
-  background: var(--surface-inset);
+  border: 1px solid var(--border-lighter);
+  border-radius: 0;
+  background: transparent;
   margin: 0;
   padding: 0;
 }
@@ -210,10 +210,10 @@ onBeforeUnmount(() => {
 .log-level {
   flex-shrink: 0;
   min-width: 34px;
-  padding: 0 var(--space-1);
-  border-radius: var(--radius-sm);
-  background: var(--surface-3);
-  color: var(--text-muted);
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-faint);
   font-size: 10px;
   text-align: center;
   text-transform: uppercase;

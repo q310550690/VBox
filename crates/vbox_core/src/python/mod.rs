@@ -1249,6 +1249,9 @@ fn items_from(value: &Json) -> Vec<VideoItem> {
                 name: pick_str(v, &["vod_name", "name", "title"]).unwrap_or_default(),
                 cover: pick_str(v, &["vod_pic", "pic", "cover"]),
                 remark: pick_str(v, &["vod_remarks", "remark", "remarks", "note"]),
+            
+                action: None,
+                tag: None,
             })
         })
         .collect()

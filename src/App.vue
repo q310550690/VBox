@@ -6,7 +6,7 @@ import DefaultLayout from '@/layouts/default/index.vue'
 import { useConfigStore } from '@/store/config'
 import { useUiStore } from '@/store/ui'
 import { checkUpdate, updatesSupported } from '@/api/update'
-import { isTauri } from '@/api'
+import { isTauri, jvmPrewarm } from '@/api'
 
 const route = useRoute()
 const router = useRouter()
@@ -61,6 +61,8 @@ function scheduleUpdateCheck() {
 onMounted(async () => {
   ui.init()
   await config.init()
+  // 后台预热 JVM 宿主：把 10–15s 的宿主冷启动藏到导航之前，第一次搜索直接见效（失败静默）
+  void jvmPrewarm()
   scheduleUpdateCheck()
 
   // Tauri 原生拖放（WebView 默认把文件拖放交给系统处理，浏览器里没有这个事件）

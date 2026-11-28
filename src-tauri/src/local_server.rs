@@ -433,6 +433,10 @@ fn respond_file_range(
 }
 
 /// 复用一个图片代理客户端：首页一次要拉几十张封面，复用连接池能省掉重复 TLS 握手。
+///
+/// 默认**不发 Referer**：不同图床的防盗链策略互相冲突——豆瓣必须带豆瓣 Referer，
+/// 而美图等 CDN 带豆瓣 Referer 会直接 403。需要 Referer 的源会在 URL 里带
+/// `@Referer=` 标记（`split_image_markers` 负责拆出来）。
 fn image_client() -> Result<&'static reqwest::blocking::Client, String> {
     static CLIENT: OnceLock<Result<reqwest::blocking::Client, String>> = OnceLock::new();
     CLIENT
@@ -441,10 +445,6 @@ fn image_client() -> Result<&'static reqwest::blocking::Client, String> {
             headers.insert(
                 reqwest::header::USER_AGENT,
                 reqwest::header::HeaderValue::from_static(IMG_UA),
-            );
-            headers.insert(
-                reqwest::header::REFERER,
-                reqwest::header::HeaderValue::from_static(IMG_REFERER),
             );
             reqwest::blocking::Client::builder()
                 .timeout(IMG_TIMEOUT)
@@ -456,38 +456,72 @@ fn image_client() -> Result<&'static reqwest::blocking::Client, String> {
         .map_err(|e| e.clone())
 }
 
-/// `/img?url=<百分号编码的图片地址>`：豆瓣图片代理。
+/// `/img?url=<百分号编码的图片地址>`：通用图片代理（豆瓣 / 美图 / catvod 源封面）。
 ///
 /// WebView 里直接加载 `img*.doubanio.com` 会被豆瓣按 418 拒绝（缺 Referer），
-/// 所以统一走本地代理补上 UA/Referer。只允许豆瓣域名，避免变成任意 SSRF 跳板。
+/// 所以统一走本地代理。默认不带 Referer：只有豆瓣图床补豆瓣 Referer，
+/// 其它图床（如美图 CDN）带豆瓣 Referer 会 403；URL 自带 `@Referer=` 标记时以标记为准。
+/// 只允许公网 http(s)，拒绝 loopback/私有网段，避免变成任意 SSRF 跳板。
 fn handle_img(request: Request, query: &str) -> Result<(), String> {
     let params = parse_query(query);
-    let url = params.get("url").map(String::as_str).unwrap_or("").trim();
-    if url.is_empty() {
+    let raw_url = params.get("url").map(String::as_str).unwrap_or("").trim();
+    if raw_url.is_empty() {
         return respond_text(request, 400, "missing url", "text/plain; charset=utf-8");
     }
-    if !is_allowed_image_url(url) {
+    // catvod 源的封面会带 `@Referer=...@User-Agent=...` 标记（豆瓣等站点防盗链），
+    // 这里把它们拆出来作为请求头，避免把带标记的 URL 原样发出去导致 403/404。
+    let (fetch_url, mut ref_header, mut ua_header, mut cookie_header) =
+        split_image_markers(raw_url);
+    if let Some(value) = params.get("ref").filter(|v| !v.trim().is_empty()) {
+        ref_header = Some(value.clone());
+    }
+    if let Some(value) = params.get("ua").filter(|v| !v.trim().is_empty()) {
+        ua_header = Some(value.clone());
+    }
+    if let Some(value) = params.get("cookie").filter(|v| !v.trim().is_empty()) {
+        cookie_header = Some(value.clone());
+    }
+    if !is_fetchable_image_url(&fetch_url) {
         return respond_text(
             request,
             403,
-            "forbidden: only douban.com / doubanio.com images are allowed",
+            "forbidden: only public http(s) image urls are allowed",
             "text/plain; charset=utf-8",
         );
     }
+    // 只有豆瓣图床需要默认 Referer（不带会 418）；别的图床带豆瓣 Referer 反而 403
+    // （例如美图 CDN：`xiuxiu-pro-new.meitudata.com` 带 douban Referer 直接 403）。
+    if ref_header.is_none() && is_douban_host(&fetch_url) {
+        ref_header = Some(IMG_REFERER.to_string());
+    }
 
-    let client = match image_client() {
-        Ok(client) => client,
-        Err(e) => {
-            return respond_text(
-                request,
-                502,
-                format!("create image client failed: {e}"),
-                "text/plain; charset=utf-8",
-            );
+    let client = if ref_header.is_none() && ua_header.is_none() && cookie_header.is_none() {
+        match image_client() {
+            Ok(client) => (*client).clone(),
+            Err(e) => {
+                return respond_text(
+                    request,
+                    502,
+                    format!("create image client failed: {e}"),
+                    "text/plain; charset=utf-8",
+                );
+            }
+        }
+    } else {
+        match build_image_client(ref_header.as_deref(), ua_header.as_deref(), cookie_header.as_deref()) {
+            Ok(client) => client,
+            Err(e) => {
+                return respond_text(
+                    request,
+                    502,
+                    format!("create image client failed: {e}"),
+                    "text/plain; charset=utf-8",
+                );
+            }
         }
     };
 
-    let response = match client.get(url).send() {
+    let response = match client.get(&fetch_url).send() {
         Ok(response) => response,
         Err(e) => {
             return respond_text(
@@ -547,6 +581,142 @@ fn handle_img(request: Request, query: &str) -> Result<(), String> {
     }
 
     respond_image(request, body, &mime)
+}
+
+/// 京东/豆瓣等防盗链头的最小实现：把 `url@Referer=...@User-Agent=...` 拆成 URL + 请求头。
+///
+/// catvod 蜘蛛的 `vod_pic` 约定：地址后用 `@` 拼接请求头（`@Referer=`、`@User-Agent=`、
+/// `@Cookie=`，值里可能再出现 `@`），确认是已知头名才切分，避免误伤带 `@` 的普通 URL。
+fn split_image_markers(raw: &str) -> (String, Option<String>, Option<String>, Option<String>) {
+    const KEYS: [&str; 5] = ["Referer=", "User-Agent=", "Cookie=", "Origin=", "Accept="];
+    let mut cut = None;
+    for (idx, _) in raw.match_indices('@') {
+        let rest = &raw[idx + 1..];
+        if KEYS.iter().any(|key| rest.to_ascii_lowercase().starts_with(&key.to_ascii_lowercase())) {
+            cut = Some(idx);
+            break;
+        }
+    }
+    let Some(idx) = cut else {
+        return (raw.trim().to_string(), None, None, None);
+    };
+    let url = raw[..idx].trim().to_string();
+    let mut referer = None;
+    let mut user_agent = None;
+    let mut cookie = None;
+    let mut origin = None;
+    let mut accept = None;
+    for segment in raw[idx + 1..].split('@') {
+        let Some((name, value)) = segment.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        match name.trim().to_ascii_lowercase().as_str() {
+            "referer" => referer = Some(value.to_string()),
+            "user-agent" | "ua" => user_agent = Some(value.to_string()),
+            "cookie" => cookie = Some(value.to_string()),
+            "origin" => origin = Some(value.to_string()),
+            "accept" => accept = Some(value.to_string()),
+            _ => {}
+        }
+    }
+    // Origin/Accept 复用为附加头，写入 Referer/UA 之外的兼容位：origin 覆盖 Referer 时优先。
+    if let Some(value) = origin {
+        if referer.is_none() {
+            referer = Some(value);
+        }
+    }
+    let _ = accept;
+    (url, referer, user_agent, cookie)
+}
+
+/// 是否豆瓣图床（`douban.com` / `doubanio.com` 及其子域）。
+fn is_douban_host(url: &str) -> bool {
+    let rest = match url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+    {
+        Some(rest) => rest,
+        None => return false,
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host_port
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    host == "douban.com"
+        || host.ends_with(".douban.com")
+        || host == "doubanio.com"
+        || host.ends_with(".doubanio.com")
+}
+
+/// 检查图片 URL 是否允许代理（只允许公网 http/https，拒绝 loopback / 私有网段）。
+fn is_fetchable_image_url(url: &str) -> bool {
+    let rest = match url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+    {
+        Some(rest) => rest,
+        None => return false,
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host_port.split(':').next().unwrap_or("").trim_end_matches('.');
+    if host.is_empty() {
+        return false;
+    }
+    let host = host.to_ascii_lowercase();
+    if host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]" {
+        return false;
+    }
+    if let Some(rest) = host.strip_prefix("10.") {
+        let _ = rest;
+        return false;
+    }
+    if host.starts_with("192.168.") || host.starts_with("169.254.") {
+        return false;
+    }
+    if let Some(rest) = host.strip_prefix("172.") {
+        if let Some(second) = rest.split('.').next().and_then(|v| v.parse::<u8>().ok()) {
+            if (16..=31).contains(&second) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// 按请求头构造一次性图片客户端（只在带防盗链标记时使用，避免污染共享连接池的默认头）。
+fn build_image_client(
+    referer: Option<&str>,
+    user_agent: Option<&str>,
+    cookie: Option<&str>,
+) -> Result<reqwest::blocking::Client, String> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    let ua = user_agent.unwrap_or(IMG_UA);
+    if let Ok(value) = reqwest::header::HeaderValue::from_str(ua) {
+        headers.insert(reqwest::header::USER_AGENT, value);
+    }
+    if let Some(referer) = referer {
+        if let Ok(value) = reqwest::header::HeaderValue::from_str(referer) {
+            headers.insert(reqwest::header::REFERER, value);
+        }
+    }    if let Some(cookie) = cookie {
+        if let Ok(value) = reqwest::header::HeaderValue::from_str(cookie) {
+            headers.insert(reqwest::header::COOKIE, value);
+        }
+    }
+    reqwest::blocking::Client::builder()
+        .timeout(IMG_TIMEOUT)
+        .default_headers(headers)
+        .build()
+        .map_err(|e| format!("create image client failed: {e}"))
 }
 
 /// 图片代理域名白名单：douban.com / doubanio.com 及其子域。
@@ -1275,6 +1445,50 @@ mod tests {
         assert!(!is_allowed_image_url("http://douban.com.evil.com/a.jpg"));
         assert!(!is_allowed_image_url("ftp://img3.doubanio.com/a.jpg"));
         assert!(!is_allowed_image_url("https:///a.jpg"));
+    }
+
+    #[test]
+    fn img_default_referer_only_for_douban() {
+        assert!(is_douban_host("https://img3.doubanio.com/a.jpg"));
+        assert!(is_douban_host("https://movie.douban.com/a.jpg"));
+        assert!(is_douban_host("https://douban.com/a.jpg"));
+        assert!(!is_douban_host(
+            "https://xiuxiu-pro-new.meitudata.com/ai_quality/x.png"
+        ));
+        assert!(!is_douban_host("https://douban.com.evil.com/a.jpg"));
+    }
+
+    #[test]
+    fn img_splits_catvod_markers() {
+        let raw = "https://img3.doubanio.com/view/photo/public/p1.jpg\
+            @Referer=https://api.douban.com/@User-Agent=Mozilla/5.0 (Windows NT 10.0) Chrome/120";
+        let (url, referer, ua, cookie) = split_image_markers(raw);
+        assert_eq!(
+            url,
+            "https://img3.doubanio.com/view/photo/public/p1.jpg"
+        );
+        assert_eq!(referer.as_deref(), Some("https://api.douban.com/"));
+        assert!(ua.as_deref().unwrap_or("").starts_with("Mozilla/5.0"));
+        assert!(cookie.is_none());
+
+        // 普通 URL（含路径里的 @）不拆
+        let (url, referer, ua, _) = split_image_markers("https://x.com/a@b.jpg");
+        assert_eq!(url, "https://x.com/a@b.jpg");
+        assert!(referer.is_none() && ua.is_none());
+    }
+
+    #[test]
+    fn img_rejects_private_and_loopback_hosts() {
+        assert!(is_fetchable_image_url("https://img3.doubanio.com/a.jpg"));
+        assert!(is_fetchable_image_url("http://example.com/a.jpg"));
+        assert!(!is_fetchable_image_url("ftp://example.com/a.jpg"));
+        assert!(!is_fetchable_image_url("http://127.0.0.1/a.jpg"));
+        assert!(!is_fetchable_image_url("http://localhost/a.jpg"));
+        assert!(!is_fetchable_image_url("http://192.168.1.10/a.jpg"));
+        assert!(!is_fetchable_image_url("http://10.0.0.1/a.jpg"));
+        assert!(!is_fetchable_image_url("http://172.20.0.1/a.jpg"));
+        assert!(!is_fetchable_image_url("http://169.254.1.1/a.jpg"));
+        assert!(is_fetchable_image_url("http://172.32.0.1/a.jpg"));
     }
 
     /// 真实网络测试（默认不跑）：

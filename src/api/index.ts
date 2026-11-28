@@ -272,6 +272,13 @@ export async function listVideos(site: string, category: string, page: number): 
   return core.listVideos(site, category, page)
 }
 
+/** 执行列表「按钮」条目的动作（TVBox action 语义，仅 type3 / jar 蜘蛛源）。
+ *  返回 spider 回执的原始 JSON 文本（可能为 null）；演示模式无宿主，直接返回空回执。 */
+export async function runAction(siteKey: string, action: string): Promise<string | null> {
+  if (demoMode) return null
+  return core.runAction(siteKey, action)
+}
+
 export async function getDetail(site: string, id: string): Promise<VideoDetail> {
   if (demoMode) return mockGetDetail(site, id)
   return core.getDetail(site, id)
@@ -334,9 +341,19 @@ export async function searchPageVideos(
   })
 }
 
+/** 预热 JVM 宿主：隐藏 10–15s 冷启动，让第一次搜索直接走热路径（幂等、失败静默） */
+export async function jvmPrewarm(): Promise<string[]> {
+  if (!isTauri) return []
+  try {
+    return await core.jvmPrewarm()
+  } catch {
+    return []
+  }
+}
+
 /** 浏览器预览的搜索设置占位（真实值由桌面端 search.json 提供） */
 const DEMO_SEARCH_PREFS_KEY = 'vbox.search.prefs'
-const DEMO_DEFAULT_SEARCH_PREFS: SearchPrefs = { threads: 8 }
+const DEMO_DEFAULT_SEARCH_PREFS: SearchPrefs = { threads: 12 }
 
 /** 读取搜索设置（跨源搜索线程数） */
 export async function searchPrefs(): Promise<SearchPrefs> {
@@ -1229,7 +1246,15 @@ export const refreshPythonStatus = core.refreshPythonStatus
 
 export const jvmStatus = core.jvmStatus
 export const jvmClearCache = core.jvmClearCache
+export const jvmOpenLogs = core.jvmOpenLogs
 export const jvmConvertProgress = core.jvmConvertProgress
+
+/* ---------------- Go 兼容服务（桌面替代 jar 内 GoManager/MyProxy）---------------- */
+
+export const goServiceStatus = core.goServiceStatus
+export const goServiceSetEnabled = core.goServiceSetEnabled
+export const goServiceSetPort = core.goServiceSetPort
+export const goServiceRestart = core.goServiceRestart
 export const telemetryStatus = core.telemetryStatus
 export const telemetryExport = core.telemetryExport
 export const telemetryIssueUrl = core.telemetryIssueUrl
@@ -1256,6 +1281,11 @@ export async function windowBackdrop(): Promise<boolean> {
 /** 本地媒体 HTTP 地址（Range 流式）；失败时调用方回退到绝对路径 */
 export function localMediaUrl(path: string): Promise<string> {
   return core.localMediaUrl(path)
+}
+
+/** 本机 HTTP 服务基址（未启动时为 null）；供封面代理等拼接使用 */
+export function localBase(): Promise<string | null> {
+  return core.localBase()
 }
 
 /* ---------------- 网盘账号登录（W13） ---------------- */
@@ -1316,3 +1346,8 @@ export async function doubanDetail(
   if (demoMode) return mockDoubanDetail(title, year)
   return core.doubanDetail(title, year)
 }
+
+/* ---------------- 站点配置中心（JVM UI 桥） ---------------- */
+
+// 只在 Tauri 下可用；浏览器演示模式请调用方先判 `demoMode` 再决定是否调用。
+export * from './siteUi'

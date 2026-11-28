@@ -432,8 +432,9 @@ onMounted(() => {
 
 .plugin-list-box {
   border: 0;
-  border-radius: var(--radius-md);
-  background: var(--surface-inset);
+  border-top: 1px solid var(--border-lighter);
+  border-radius: 0;
+  background: transparent;
   overflow: hidden;
 }
 
@@ -483,12 +484,12 @@ onMounted(() => {
 }
 
 .plugin-badge {
-  padding: 3px;
-  border-radius: var(--radius-sm);
-  background: var(--accent-weak);
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
   color: var(--accent);
   font-size: 11px;
-  line-height: 1;
+  line-height: 1.2;
 }
 
 .plugin-status {

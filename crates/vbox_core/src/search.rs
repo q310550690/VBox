@@ -16,20 +16,63 @@ use crate::error::Result;
 use crate::model::{SearchHit, Site, TvConfig, VideoItem};
 
 /// 默认跨源搜索线程数（与设置页默认值保持一致）
-pub const DEFAULT_SEARCH_THREADS: usize = 8;
+///
+/// 65 站实测：8 线程 63.4s / 20 命中，16 线程 47.8s / 21 命中（受宿主池与 CPU 限制，
+/// 不是线性加速）。默认取 12，兼顾速度与宿主内存。
+pub const DEFAULT_SEARCH_THREADS: usize = 12;
 /// 线程数上限（防止误配置成上千个并发请求）
 pub const MAX_SEARCH_THREADS: usize = 32;
 /// 跨源搜索结果总量上限（前端分页展示，不会一次性渲染）
 const MAX_RESULTS: usize = 2000;
 
 /// 单源搜索（供搜索结果页/快速搜索使用）
+///
+/// 返回前按 TVBox `SearchHelper.sortSearchResults` 的口径做**单源内相关度稳定排序**：
+/// 片名与关键词完全相同 > 以关键词开头 > 包含关键词 > 其它（都忽略空白与大小写）。
+/// 跨源合并时仍按站点/到达顺序，不在这个函数里做（见 [`search_all_with_threads`]）。
 pub fn search_site(
     cfg: &TvConfig,
     site: &Site,
     keyword: &str,
     quick: bool,
 ) -> Result<Vec<VideoItem>> {
-    crate::sources::search_site(cfg, site, keyword, quick)
+    let mut items = crate::sources::search_site(cfg, site, keyword, quick)?;
+    sort_by_relevance(&mut items, keyword);
+    Ok(items)
+}
+
+/// 归一化关键词用于相关度打分：去掉所有空白并转小写。
+fn normalize_search_text(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// 单条结果的相关度：3=完全相同 2=开头匹配 1=包含 0=其它。
+fn relevance_score(name: &str, keyword: &str) -> u8 {
+    let name = normalize_search_text(name);
+    let keyword = normalize_search_text(keyword);
+    if keyword.is_empty() || name.is_empty() {
+        return 0;
+    }
+    if name == keyword {
+        3
+    } else if name.starts_with(&keyword) {
+        2
+    } else if name.contains(&keyword) {
+        1
+    } else {
+        0
+    }
+}
+
+/// 稳定排序：只按相关度降序调整当前站点内的顺序，所有结果都保留（与 TVBox 一致）。
+fn sort_by_relevance(items: &mut [VideoItem], keyword: &str) {
+    if items.len() < 2 {
+        return;
+    }
+    items.sort_by_key(|item| std::cmp::Reverse(relevance_score(&item.name, keyword)));
 }
 
 /// 跨源并发搜索（默认线程数）：按站点顺序合并结果，单源失败/超时不影响其它源
@@ -183,6 +226,27 @@ mod tests {
         let mut cfg = TvConfig::empty();
         cfg.sites = vec![site("a", 1, false), site("b", -1, true)];
         assert!(search_all_with_threads(&cfg, "x", 60, 8000, 8).is_empty());
+    }
+
+    /// 单源相关度排序：与 TVBox `SearchHelper.sortSearchResults` 对齐，
+    /// 完全相同 > 开头匹配 > 包含 > 其它；同分保持原始顺序（稳定）。
+    #[test]
+    fn relevance_sort_within_site_matches_tvbox() {
+        let mut items = vec![
+            VideoItem { id: "1".into(), name: "别的片子".into(), ..Default::default() },
+            VideoItem { id: "2".into(), name: "前传可能的爱".into(), ..Default::default() },
+            VideoItem { id: "3".into(), name: "可能的爱".into(), ..Default::default() },
+            VideoItem { id: "4".into(), name: "可能 的 爱".into(), ..Default::default() },
+            VideoItem { id: "5".into(), name: "可能的爱 前传".into(), ..Default::default() },
+        ];
+        sort_by_relevance(&mut items, "可能的爱");
+        let names: Vec<&str> = items.iter().map(|item| item.name.as_str()).collect();
+        // 3 与 4 都是「完全相同」（忽略空白），稳定排序保留 3 在 4 前；
+        // 5 是开头匹配；2 是包含；1 不包含。
+        assert_eq!(
+            names,
+            vec!["可能的爱", "可能 的 爱", "可能的爱 前传", "前传可能的爱", "别的片子"]
+        );
     }
 
     /// 线程数归一化不会 panic：0 按 1 处理，超大值按上限处理。

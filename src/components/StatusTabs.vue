@@ -292,7 +292,7 @@ defineExpose({ updateArrows })
   background: var(--accent-solid);
   color: var(--accent-on);
   font-weight: 600;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, .2), inset 0 1px 0 rgba(255, 255, 255, .14);
+  /* box-shadow: 0 1px 2px rgba(0, 0, 0, .2), inset 0 1px 0 rgba(255, 255, 255, .14); */
 }
 
 /* 过期/不可用项：降低不透明度（云盘过期凭据胶囊） */

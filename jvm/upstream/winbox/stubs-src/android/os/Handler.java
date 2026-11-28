@@ -47,13 +47,30 @@ public class Handler {
 
     public boolean post(Runnable r) {
         if (r == null) return false;
-        SCHED.schedule(r, 0, TimeUnit.MILLISECONDS);
+        SCHED.schedule(wrap(r), 0, TimeUnit.MILLISECONDS);
         return true;
+    }
+
+    /**
+     * 异常可见性：Android 主线程 runnable 抛异常会打 Log 到 logcat；桌面调度线程默认静默吞掉，
+     * 于是「弹窗/配置中心点了没反应」无从排查。这里统一捕获并打 stderr（带栈）。
+     */
+    private static Runnable wrap(final Runnable r) {
+        return new Runnable() {
+            @Override public void run() {
+                try {
+                    r.run();
+                } catch (Throwable t) {
+                    System.err.println("[android-handler] runnable 异常: " + t);
+                    t.printStackTrace();
+                }
+            }
+        };
     }
 
     public boolean postDelayed(Runnable r, long delayMillis) {
         if (r == null) return false;
-        SCHED.schedule(r, Math.max(0L, delayMillis), TimeUnit.MILLISECONDS);
+        SCHED.schedule(wrap(r), Math.max(0L, delayMillis), TimeUnit.MILLISECONDS);
         return true;
     }
 

@@ -1,6 +1,6 @@
 package android.text;
 
-/** Editable stub：无真实编辑框，返回自身/空即可（蜘蛛一般只用 isEmpty/toString）。 */
+/** Editable stub：桌面输入框的文本容器（EditText.getText() 返回它的实例）。 */
 public interface Editable extends CharSequence {
     Editable replace(int st, int en, CharSequence text);
     Editable clear();

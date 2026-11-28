@@ -22,27 +22,30 @@ import type { RouteRecordRaw } from 'vue-router'
 
 import { rememberNavRoute } from './navMemory'
 
-import VodLayout from '@/layouts/VodLayout.vue'
-import LiveLayout from '@/layouts/LiveLayout.vue'
-import CloudLayout from '@/layouts/CloudLayout.vue'
-import SearchLayout from '@/layouts/SearchLayout.vue'
-import HistoryLayout from '@/layouts/HistoryLayout.vue'
-import FavoritesLayout from '@/layouts/FavoritesLayout.vue'
-import VodView from '@/views/vod/index.vue'
-import CloudHomeView from '@/views/cloud/index.vue'
-import CloudSearchView from '@/views/cloud/search.vue'
-import CloudManageView from '@/views/cloud/manage.vue'
-import DetailView from '@/views/detail/index.vue'
-import LocalPlayerView from '@/views/local-player/index.vue'
-import SearchView from '@/views/search/index.vue'
-import LiveView from '@/views/live/index.vue'
-import LiveDetailView from '@/views/live/detail.vue'
-import FavoritesView from '@/views/favorites/index.vue'
-import HistoryView from '@/views/history/index.vue'
-import DownloadsView from '@/views/downloads/index.vue'
-import LogWindowView from '@/views/log-window/index.vue'
-import PlayerWindowView from '@/views/player-window/index.vue'
-import SettingsView from '@/views/settings/index.vue'
+// 路由组件全部改为懒加载：首屏只编译/加载当前页面用到的模块。
+// 之前这里是 21 个静态 import，首屏必须排队编译整个应用的模块图，
+// dev 冷缓存下会因此拖出几十秒的 splash。
+const VodLayout = () => import('@/layouts/VodLayout.vue')
+const LiveLayout = () => import('@/layouts/LiveLayout.vue')
+const CloudLayout = () => import('@/layouts/CloudLayout.vue')
+const SearchLayout = () => import('@/layouts/SearchLayout.vue')
+const HistoryLayout = () => import('@/layouts/HistoryLayout.vue')
+const FavoritesLayout = () => import('@/layouts/FavoritesLayout.vue')
+const VodView = () => import('@/views/vod/index.vue')
+const CloudHomeView = () => import('@/views/cloud/index.vue')
+const CloudSearchView = () => import('@/views/cloud/search.vue')
+const CloudManageView = () => import('@/views/cloud/manage.vue')
+const DetailView = () => import('@/views/detail/index.vue')
+const LocalPlayerView = () => import('@/views/local-player/index.vue')
+const SearchView = () => import('@/views/search/index.vue')
+const LiveView = () => import('@/views/live/index.vue')
+const LiveDetailView = () => import('@/views/live/detail.vue')
+const FavoritesView = () => import('@/views/favorites/index.vue')
+const HistoryView = () => import('@/views/history/index.vue')
+const DownloadsView = () => import('@/views/downloads/index.vue')
+const LogWindowView = () => import('@/views/log-window/index.vue')
+const PlayerWindowView = () => import('@/views/player-window/index.vue')
+const SettingsView = () => import('@/views/settings/index.vue')
 
 const routes: RouteRecordRaw[] = [
   { path: '/', redirect: '/vod' },

@@ -12,6 +12,8 @@ import java.util.*;
 public class SQLiteDatabase extends SQLiteClosable {
 
     private final String path;
+    /** `-Dtvbox.sqlite.trace=true` 时输出打开/成功日志；失败日志始终输出。 */
+    private static final boolean TRACE = Boolean.getBoolean("tvbox.sqlite.trace");
     private boolean open = true;
     private Connection connection;
     private boolean transactionSuccessful;
@@ -37,7 +39,11 @@ public class SQLiteDatabase extends SQLiteClosable {
             properties.setProperty("open_mode", String.valueOf(readOnly ? 1 : 2 | ((flags & CREATE_IF_NECESSARY) != 0 ? 4 : 0)));
             connection = DriverManager.getConnection("jdbc:sqlite:" + this.path, properties);
             try (Statement statement = connection.createStatement()) { statement.execute("PRAGMA busy_timeout=10000"); }
-        } catch (Exception e) { throw failure(e); }
+            if (TRACE) System.err.println("[sqlite] opened " + this.path);
+        } catch (Exception e) {
+            System.err.println("[sqlite] open failed " + this.path + " -> " + e);
+            throw failure(e);
+        }
     }
 
     // ---------------- 打开 / 关闭 ----------------
@@ -58,7 +64,9 @@ public class SQLiteDatabase extends SQLiteClosable {
 
     public static SQLiteDatabase openOrCreateDatabase(java.io.File file, CursorFactory factory) {
         requireDefaultFactory(factory);
-        return new SQLiteDatabase(file == null ? null : file.getAbsolutePath());
+        String path = file == null ? null : file.getAbsolutePath();
+        if (TRACE) System.err.println("[sqlite] openOrCreate " + path);
+        return new SQLiteDatabase(path);
     }
 
     public static SQLiteDatabase openOrCreateDatabase(String path, CursorFactory factory, DatabaseErrorHandler errorHandler) {
@@ -194,7 +202,15 @@ public class SQLiteDatabase extends SQLiteClosable {
         try { cursor.moveToFirst(); return cursor.getLong(0); } finally { cursor.close(); }
     }
 
-    private static String identifier(String name) { return "\"" + name.replace("\"", "\"\"") + "\""; }
+    private static String identifier(String name) {
+        if (name == null) return "\"\"";
+        String n = name.trim();
+        // 蜘蛛会对 key/value 这类保留字自带双引号；不能再包一层，否则列名变成 "\"key\""
+        if (n.length() >= 2 && n.startsWith("\"") && n.endsWith("\"")) {
+            n = n.substring(1, n.length() - 1).replace("\"\"", "\"");
+        }
+        return "\"" + n.replace("\"", "\"\"") + "\"";
+    }
     private static SQLiteException failure(Exception cause) {
         SQLiteException error = new SQLiteException("SQLite: " + cause.getMessage()); error.initCause(cause); return error;
     }
@@ -209,7 +225,10 @@ public class SQLiteDatabase extends SQLiteClosable {
     private synchronized int execute(String sql, Object[] args) {
         try (PreparedStatement statement = prepare(sql, args)) {
             statement.execute(); return Math.max(0, statement.getUpdateCount());
-        } catch (SQLException e) { throw failure(e); }
+        } catch (SQLException e) {
+            System.err.println("[sqlite] exec failed sql=" + sql + " -> " + e);
+            throw failure(e);
+        }
     }
     private synchronized Cursor select(String sql, Object[] args) {
         try (PreparedStatement statement = prepare(sql, args); ResultSet result = statement.executeQuery()) {

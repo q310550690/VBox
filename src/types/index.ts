@@ -196,6 +196,10 @@ export interface VideoItem {
   remark?: string | null
   /** 来源站点名：搜索页多站点聚合时用于卡片上标注该条来自哪个站点（其它列表为空） */
   siteName?: string
+  /** 按钮条目：非空时点击执行该动作（交给 spider.action），不进入详情 */
+  action?: string | null
+  /** 特殊条目：folder / cover 表示子分类导航，点击用 id 重新拉分类列表 */
+  tag?: string | null
 }
 
 export interface Episode {
@@ -1155,4 +1159,42 @@ export interface DoubanSubjectDetail {
   people: DoubanPerson[]
   stills: string[]
   meta: DoubanSubjectMeta
+}
+
+/* ---------------- Go 兼容服务（桌面替代 aowu jar 内 GoManager/MyProxy） ---------------- */
+
+/** 设置页「Go 兼容服务」状态：进程内 Rust 实现，无需安装 Go 工具链 */
+export interface GoServiceStatus {
+  /** 实现是否可用（内置实现恒为 true） */
+  installed: boolean
+  /** 实现类型：builtin = 进程内 Rust 实现 */
+  implementation: string
+  /** 给用户看的实现说明 */
+  implementationLabel: string
+  /** 用户是否启用（关闭后不监听端口） */
+  enabled: boolean
+  /** 当前是否在监听 */
+  running: boolean
+  /** 实际监听端口 */
+  port: number
+  /** 用户偏好的端口（配置文件里保存的） */
+  preferredPort: number
+  /** 服务地址（如 http://127.0.0.1:2626） */
+  endpoint: string
+  /** 允许的最小端口 */
+  minPort: number
+  /** 允许的最大端口 */
+  maxPort: number
+  /** 累计处理 /proxyurl 请求数 */
+  requests: number
+  /** 最近一次 /proxyurl 的目标地址 */
+  lastTarget?: string | null
+  /** 最近一次错误（端口占用等） */
+  lastError?: string | null
+  /** 已运行秒数 */
+  uptimeSecs: number
+  /** 面向用户的说明 */
+  note: string
+  /** 已知限制（逐条展示） */
+  limitations: string[]
 }

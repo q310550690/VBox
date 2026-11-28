@@ -781,6 +781,29 @@ pub async fn get_detail(
     result
 }
 
+/// 执行列表「按钮」条目的动作（TVBox 语义：`video.action != null` 的条目点击不进入详情，
+/// 而是调用 `spider.action(action)`），仅 type3 / jar 蜘蛛源支持。
+///
+/// 返回值是 spider 回执的原始 JSON 文本（可能为 null）：前端解析其中的 `msg` 字段做提示，
+/// 随后刷新当前列表（动作可能新增 / 改变分类）。
+#[tauri::command]
+pub async fn run_action(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    site_key: String,
+    action: String,
+) -> Result<Option<String>, String> {
+    let cfg = config_snapshot(&state)?;
+    let label = site_label(&cfg, &site_key);
+    let health_key = site_key.clone();
+    let result = run_blocking("动作执行", move || {
+        wrap(vbox_core::run_action(&cfg, &site_key, &action))
+    })
+    .await;
+    record_site_health(&app, &health_key, &label, &result);
+    result
+}
+
 /// 搜索分页：一次全网搜索的结果在进程内保留 5 分钟，翻页不重复发起请求。
 const SEARCH_CACHE_TTL: Duration = Duration::from_secs(300);
 
@@ -812,8 +835,10 @@ fn collect_search(
     threads: usize,
 ) -> Result<Vec<SearchHit>, String> {
     if all {
+        // 与 TVBox FastSearch 对齐：搜全部可搜索源（aowu 源有 65 个 searchable 站点，
+        // 旧上限 60 会静默漏掉 5 个源），总等待上限放宽到 15s，超时后返回已完成的部分。
         return Ok(vbox_core::search::search_all_with_threads(
-            cfg, keyword, 60, 8000, threads,
+            cfg, keyword, 200, 15_000, threads,
         ));
     }
     let Some(site_key) = site.filter(|s| !s.trim().is_empty()) else {
@@ -845,6 +870,21 @@ fn slice_page<T: Clone>(items: &[T], page: usize, page_size: usize) -> (Vec<T>, 
     }
     let end = (start + page_size).min(items.len());
     (items[start..end].to_vec(), end < items.len())
+}
+
+/// 预热 JVM 宿主：App 启动后在后台调一次，把 10–15s 的宿主冷启动藏到用户导航
+/// 之前，第一次搜索就不再吃这笔开销（宿主留在池里，空闲 TTL 内复用）。
+///
+/// 失败静默（没有 JVM 站点、jar 取不到等都不打扰用户）；返回预热的站点 key。
+#[tauri::command]
+pub async fn jvm_prewarm(state: tauri::State<'_, AppState>) -> Result<Vec<String>, String> {
+    let cfg = config_snapshot(&state)?;
+    run_blocking("JVM 预热", move || {
+        vbox_core::spider::catvod::jvm::prewarm(&cfg)
+            // CatvodError 没实现 Display，用 Debug 带上错误分类与详情就够了。
+            .map_err(|e| format!("{e:?}"))
+    })
+    .await
 }
 
 /// 搜索：scope = "current" | "all"
@@ -1069,6 +1109,14 @@ pub fn network_clear() {
 }
 
 /* ---------------- 本地媒体（Range 流式，供 mpv seek） ---------------- */
+
+/// 返回本机 HTTP 服务基址（例如 `http://127.0.0.1:12345`），供前端拼图片代理等 URL。
+///
+/// 前端拿不到 `AppState`，而封面代理（`/img?url=`）需要这个基址；返回 None 时前端退化为直连。
+#[tauri::command]
+pub fn local_base(state: tauri::State<'_, AppState>) -> Option<String> {
+    state.local_base.lock().ok().and_then(|base| base.clone())
+}
 
 /// 把本地绝对路径转换成 `http://127.0.0.1:{port}/file/...`。
 ///
@@ -1359,6 +1407,45 @@ pub fn jvm_clear_cache() -> Result<u64, String> {
         std::fs::remove_file(&path).map_err(|e| format!("删除 {} 失败：{e}", path.display()))?;
     }
     Ok(freed)
+}
+
+/// `jvm_open_logs`：在系统文件管理器里打开 JVM 宿主日志目录（`<jvm-cache>/logs`）。
+///
+/// 每个宿主进程的 stderr 都落在 `logs/host-<pid>-<jar sha 前 8 位>.log`，前端错误提示里
+/// 「stderr 末尾 …」只是最后几十行；要排查完整栈/载荷初始化过程就来这里看整份文件。
+#[tauri::command]
+pub fn jvm_open_logs() -> Result<String, String> {
+    let dir = vbox_jvm::DexOptions::default_cache().join("logs");
+    if !dir.exists() {
+        return Err(format!(
+            "日志目录还不存在：{}（还没启动过 JVM 宿主）",
+            dir.display()
+        ));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut command = std::process::Command::new("explorer");
+        command.raw_arg(format!("\"{}\"", dir.display()));
+        command
+            .spawn()
+            .map_err(|e| format!("打开日志目录失败：{e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("打开日志目录失败：{e}"))?;
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("打开日志目录失败：{e}"))?;
+    }
+    Ok(dir.display().to_string())
 }
 
 /// 兼容性遥测（L1）现状：只在本机 spool，默认不上传。

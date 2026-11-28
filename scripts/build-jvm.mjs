@@ -103,6 +103,8 @@ const MAVEN_LIBS = [
   { name: 'slf4j-api-2.0.16.jar', path: 'org/slf4j/slf4j-api/2.0.16/slf4j-api-2.0.16.jar', sha256: 'a12578dde1ba00bd9b816d388a0b879928d00bab3c83c240f7013bf4196c579a', bytes: 69435 },
   { name: 'slf4j-simple-2.0.16.jar', path: 'org/slf4j/slf4j-simple/2.0.16/slf4j-simple-2.0.16.jar', sha256: 'effc32018658bea09d1e08c7d1060ccad46c086960f583d07dd7ffe9c1172a47', bytes: 15704 },
   { name: 'sqlite-jdbc-3.46.1.0.jar', path: 'org/xerial/sqlite-jdbc/3.46.1.0/sqlite-jdbc-3.46.1.0.jar', sha256: '6dc7464e3803648d3ff18a7359bab6adf079fcd8495b18991f6f5edcb8ac6e3b', bytes: 14123618 },
+  // 二维码：catvod 配置中心/扫码登录的蜘蛛会用 MultiFormatWriter + EncodeHintType 生成二维码。
+  { name: 'core-3.5.3.jar', path: 'com/google/zxing/core/3.5.3/core-3.5.3.jar', sha256: '8d8064c1636fdaef7189dd9055c7d59950a8940a12f2293956446ec3c109fd82', bytes: 607650 },
 ]
 
 
@@ -320,6 +322,14 @@ if (existsSync(bridgeSrcDir)) {
     : ''
   const bridgeClasses = path.join(BUILD, 'native-bridge-classes')
   mkdirSync(bridgeClasses, { recursive: true })
+  // unidbg 的 UniThreadDispatcher 打补丁（防嵌套 CME）会用到 org.slf4j；unidbg 的 javac 依赖里没有它，
+  // 这里显式带上 vendor 下的 slf4j-api（运行期在 libs/ 里已有同一版本）。
+  const slf4jApi = path.join(root, 'jvm', 'vendor', 'slf4j-api-2.0.16.jar')
+  const bridgeJavacCp = [
+    unidbgCp,
+    asmJar,
+    existsSync(slf4jApi) ? slf4jApi : '',
+  ].filter(Boolean).join(path.delimiter)
   const bridgeFiles = [
     ...walk(bridgeSrcDir, (f) => f.endsWith('.java')),
     ...(existsSync(bridgeCompatDir) ? walk(bridgeCompatDir, (f) => f.endsWith('.java')) : []),
@@ -327,7 +337,7 @@ if (existsSync(bridgeSrcDir)) {
   run(
     jdk.javac,
     ['--release', RELEASE, '-encoding', 'UTF-8', '-nowarn', '-Xlint:none',
-     '-cp', [unidbgCp, asmJar].filter(Boolean).join(path.delimiter), '-d', bridgeClasses,
+     '-cp', bridgeJavacCp, '-d', bridgeClasses,
      '@' + compileArgfile(bridgeFiles, path.join(BUILD, 'bridge-files.txt'))],
     'javac (native-bridge)',
   )

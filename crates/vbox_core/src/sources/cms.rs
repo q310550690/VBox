@@ -353,6 +353,9 @@ fn to_items(list: Vec<CmsVideo>) -> Vec<VideoItem> {
                 name,
                 cover: cover_of(&v),
                 remark: v.vod_remarks,
+            
+                action: None,
+                tag: None,
             })
         })
         .collect()

@@ -379,6 +379,9 @@ fn to_video_item(obj: &Map<String, Value>) -> Option<VideoItem> {
             obj,
             &["vod_remarks", "remarks", "note", "vod_note", "vod_state"],
         ),
+    
+        action: None,
+        tag: None,
     })
 }
 

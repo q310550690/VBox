@@ -64,4 +64,15 @@ public class PackageManager {
     public boolean hasSystemFeature(String name) { return false; }
 
     public String[] getPackagesForUid(int uid) { return new String[0]; }
+
+    public ProviderInfo resolveContentProvider(String name, int flags) {
+        ProviderInfo info = new ProviderInfo();
+        info.name = name;
+        return info;
+    }
+
+    public android.content.pm.ResolveInfo resolveActivity(android.content.Intent intent, int flags) {
+        return null;
+    }
+
 }

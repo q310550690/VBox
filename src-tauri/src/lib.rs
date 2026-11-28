@@ -9,6 +9,7 @@ mod embedded_tools;
 mod enhance;
 mod favorites;
 mod ffmpeg_prefs;
+mod go_service;
 mod history;
 mod hls_proxy;
 mod hls_util;
@@ -24,6 +25,7 @@ mod player_prefs;
 mod plugins;
 mod progress;
 mod search_prefs;
+mod site_ui;
 mod source_health;
 mod subtitle_online;
 mod vod_cache;
@@ -76,6 +78,8 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .manage(player_hub)
+        // 站点配置中心（JVM UI 桥）会话表：站点 → 常驻宿主会话
+        .manage(site_ui::SiteUiState::default())
         .setup(|app| {
             let data_dir = app
                 .path()
@@ -159,6 +163,13 @@ pub fn run() {
             // 缺失或损坏时回退默认值（8 线程）。
             app.manage(search_prefs::SearchPrefsStore::new(&data_dir));
 
+            // Go 兼容服务：<app_data_dir>/go-service.json（启用开关 / 端口），
+            // 启动时把配置应用到 vbox_jvm 的进程内 proxyurl 服务（替代 aowu jar 内的
+            // GoManager/MyProxy；无需安装 Go 工具链）。
+            let go_service_store = go_service::GoServiceStore::new(&data_dir);
+            go_service_store.init();
+            app.manage(go_service_store);
+
             // 源健康度：<app_data_dir>/source_health.db（站点/线路连续失败计数，
             // 供前端变灰、禁用与自动切源）。
             app.manage(source_health::SourceHealthStore::new(&data_dir));
@@ -237,9 +248,13 @@ pub fn run() {
             commands::list_categories_cached,
             commands::list_videos,
             commands::get_detail,
+            // 列表按钮条目的动作执行（TVBox action 语义，仅 type3 / jar 蜘蛛源）
+            commands::run_action,
             commands::search,
             commands::search_page,
+            commands::jvm_prewarm,
             commands::local_media_url,
+            commands::local_base,
             commands::resolve,
             commands::list_parses,
             commands::set_default_parse,
@@ -247,6 +262,11 @@ pub fn run() {
             commands::jvm_status,
             commands::jvm_clear_cache,
             commands::jvm_convert_progress,
+            // Go 兼容服务（桌面替代 jar 内 GoManager/MyProxy 的本地 proxyurl 服务）
+            go_service::go_service_status,
+            go_service::go_service_set_enabled,
+            go_service::go_service_set_port,
+            go_service::go_service_restart,
             commands::telemetry_status,
             commands::telemetry_export,
             commands::telemetry_issue_url,
@@ -380,6 +400,15 @@ pub fn run() {
             commands_pan::credentials_verify,
             commands_pan::login_providers,
             commands_pan::open_web_login,
+            // 站点配置中心（JVM UI 桥）：把 jar 蜘蛛的 Android 弹窗搬到桌面
+            site_ui::site_ui_open,
+            site_ui::site_ui_action,
+            site_ui::site_ui_events,
+            site_ui::site_ui_click,
+            site_ui::site_ui_fill,
+            site_ui::site_ui_submit,
+            site_ui::site_ui_close,
+    site_ui::site_ui_dismiss,
         ])
         .build(tauri::generate_context!())
         .expect("启动 VBox 失败")
@@ -390,6 +419,8 @@ pub fn run() {
                 player::remember_volume(app);
                 // 退出前把 JVM 宿主池全部关掉，否则池里被 Arc 持有的 java 子进程会残留。
                 vbox_core::spider::catvod::jvm::shutdown_all();
+                // 站点配置中心的会话宿主也要一起关。
+                site_ui::shutdown_all(app);
             }
         });
 }

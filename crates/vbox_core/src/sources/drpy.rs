@@ -148,6 +148,9 @@ fn parse_video_list(value: &Value) -> Vec<VideoItem> {
                 name,
                 cover: str_field(item, "vod_pic"),
                 remark: str_field(item, "vod_remarks"),
+            
+                action: None,
+                tag: None,
             })
         })
         .collect()

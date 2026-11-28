@@ -278,9 +278,9 @@ onMounted(() => {
   gap: var(--space-3);
   margin-top: var(--space-3);
   padding: var(--space-3);
-  border: 0;
-  border-radius: var(--radius-md);
-  background: var(--surface-inset);
+  border-radius: 0;
+  background: transparent;
+  border-top: 1px solid var(--border-lighter);
 }
 
 .usage-main {

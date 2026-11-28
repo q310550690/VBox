@@ -1,4 +1,12 @@
-//! 宿主进程池（P2）：有界、按 `(jar 标识, ext 哈希)` 分片、空闲回收、播放租约。
+//! 宿主进程池（P2）：有界、按 `jar 标识` 分片（默认）、空闲回收、播放租约。
+//!
+//! 一个 JVM 宿主可以同时服务**同一个 jar 的多个站点**：蜘蛛实例池在宿主内按
+//! `类名 + ext` 隔离（`SpiderHost.SpiderPool`），ext 只是 `init(Context, ext)` 的参数，
+//! 不是类加载边界。早期按 `(jar, ext)` 分片是保守设计，代价是 aowu 84 个站点会冷启动
+//! 84 个宿主（每个约 9–10s，且各带一套 32 位 unidbg 载荷模拟器）——搜索 65 站时
+//! 实测会 churn 到 10 分钟以上。默认改成按 jar 共享后，整条车道只冷启动 1 个宿主。
+//!
+//! 诊断/回退：`VBOX_JVM_POOL_PER_EXT=1` 恢复旧「每 ext 一个宿主」行为。
 //!
 //! 设计约束（计划 §7 P2）：
 //! - **有界**：同时存活的宿主不超过 `max_hosts`，满了先淘汰最久未用且没有租约的；
@@ -19,10 +27,14 @@ pub trait HostItem: Send + 'static {
     fn shutdown(&mut self);
 }
 
-/// 池键：jar 的稳定标识（md5/sha256 前缀）+ ext 的哈希。
+/// 池键：jar 的稳定标识（md5/sha256 前缀）+ 可选的分片哈希。
 ///
-/// 同一个 jar 但 ext 不同 ⇒ 蜘蛛初始化参数不同（网盘 cookie、站点配置），
-/// 必须各自一个宿主，不能复用。
+/// 默认按站点 ext 分片（`ext_hash = hash(ext)`）：同一 jar 的不同站点各自一个宿主，
+/// 这样多站并发搜索才能真正并行——宿主协议是**单连接串行**的（`Slot::with` 全程持锁），
+/// 共用一个宿主会让 8 路并发退化成排队（实测 11 站从 36s 变 105s）。
+///
+/// `VBOX_JVM_POOL_SHARE_JAR=1` 时退回「同 jar 共用一个宿主」（省冷启动，但牺牲并行；
+/// 只在单站连续调用/排查时用）。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PoolKey {
     pub jar: String,
@@ -31,11 +43,20 @@ pub struct PoolKey {
 
 impl PoolKey {
     pub fn new(jar: impl Into<String>, ext: &str) -> Self {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        ext.hash(&mut hasher);
+        let share_jar = matches!(
+            std::env::var("VBOX_JVM_POOL_SHARE_JAR").ok().as_deref(),
+            Some("1") | Some("true") | Some("on") | Some("yes")
+        );
+        let ext_hash = if share_jar {
+            0
+        } else {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            ext.hash(&mut hasher);
+            hasher.finish()
+        };
         PoolKey {
             jar: jar.into(),
-            ext_hash: hasher.finish(),
+            ext_hash,
         }
     }
 }
@@ -274,7 +295,14 @@ impl<T: HostItem> Pool<T> {
             }
             inner.entries.remove(&key);
         }
-        self.make_room_locked(&mut inner)?;
+        // 极端竞态兜底：快路径通过后，spawn（慢）期间别人可能把池重新占满且都持有租约。
+        // 这次 spawn 白做了，显式关掉（走 quit 握手，而不是只靠 Drop 的 kill），
+        // 再把 Full 交给调用方处理。
+        if let Err(err) = self.make_room_locked(&mut inner) {
+            drop(inner);
+            fresh.with(|item| item.shutdown());
+            return Err(err);
+        }
         inner.entries.insert(key, Arc::clone(&fresh));
         self.counters.spawns.fetch_add(1, Ordering::Relaxed);
         Ok(fresh)

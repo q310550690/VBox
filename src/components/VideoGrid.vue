@@ -12,8 +12,10 @@ withDefaults(
     loading?: boolean
     /** 加载态骨架数量，默认 12 */
     skeletonCount?: number
+    /** 本机图片代理前缀（见 utils/image.ts proxyImage） */
+    imageProxy?: string | null
   }>(),
-  { loading: false, skeletonCount: 12 },
+  { loading: false, skeletonCount: 12, imageProxy: null },
 )
 
 const emit = defineEmits<{
@@ -32,7 +34,13 @@ function handleOpen(item: VideoItem) {
 
     <!-- 有数据：自适应网格 -->
     <div v-else-if="items.length > 0" class="video-grid">
-      <VideoCard v-for="item in items" :key="item.id" :item="item" @open="handleOpen" />
+      <VideoCard
+        v-for="item in items"
+        :key="item.id"
+        :item="item"
+        :image-proxy="imageProxy"
+        @open="handleOpen"
+      />
     </div>
 
     <!-- 空数组：仅保留空容器，空态文案与操作由页面负责 -->

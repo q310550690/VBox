@@ -166,8 +166,17 @@ public class Bitmap {
     }
 
     public boolean compress(CompressFormat format, int quality, java.io.OutputStream stream) {
-        // P1：真实编码（PNG/JPEG）尚未实现；调用方通常只关心返回值。
-        return false;
+        // 真正编码 PNG/JPEG：桌面配置中心把 ImageView 位图序列化给前端（二维码等）。
+        try {
+            if (pixels == null || width <= 0 || height <= 0 || stream == null) return false;
+            java.awt.image.BufferedImage image = new java.awt.image.BufferedImage(
+                    width, height, java.awt.image.BufferedImage.TYPE_INT_ARGB);
+            image.setRGB(0, 0, width, height, pixels, 0, width);
+            String fmt = format == CompressFormat.PNG ? "png" : "jpg";
+            return javax.imageio.ImageIO.write(image, fmt, stream);
+        } catch (Throwable t) {
+            return false;
+        }
     }
 
     public boolean hasAlpha() {

@@ -424,6 +424,10 @@ public class Intent implements Parcelable {
         return null;
     }
 
+    public ComponentName resolveActivity(android.content.pm.PackageManager pm) {
+        return null;
+    }
+
     public String toString() {
         StringBuilder sb = new StringBuilder("Intent{");
         if (action != null) sb.append(" act=").append(action);

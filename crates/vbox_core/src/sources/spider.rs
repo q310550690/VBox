@@ -295,3 +295,11 @@ pub fn player_content(
 ) -> Result<serde_json::Value> {
     player_content_dispatch(cfg, site, flag, id, vip_flags).map_err(|e| map_source_error(site, e))
 }
+
+/// 列表项按钮动作（TVBox `video.action`）。目前只有 type3（jar spider）有该语义。
+pub fn action(cfg: &TvConfig, site: &Site, action: &str) -> Result<Option<String>> {
+    if crate::spider::catvod::jvm::can_handle(site) {
+        return crate::spider::catvod::jvm::action(cfg, site, action).map_err(|e| e.into_core());
+    }
+    Err(crate::spider::catvod::site_error(site))
+}

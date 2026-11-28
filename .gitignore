@@ -73,3 +73,9 @@ _rea/
 .preview/
 .probe-out/
 nohup.out
+
+# 构建产物清理器的时间戳（scripts/clean-artifacts.mjs）与本地性能探针
+.clean-artifacts.stamp
+.probe-startup/
+.probe-ep/
+.probe-mini/

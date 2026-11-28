@@ -644,7 +644,7 @@ fn collect_items_json(
             continue;
         }
         let (Some(id), Some(name)) = (id, name) else { continue };
-        out.push(VideoItem { id, name, cover, remark });
+        out.push(VideoItem { id, name, cover, remark, action: None, tag: None });
     }
     out
 }
@@ -683,7 +683,7 @@ fn collect_items_html(
             continue;
         }
         let (Some(id), Some(name)) = (id, name) else { continue };
-        out.push(VideoItem { id, name, cover, remark });
+        out.push(VideoItem { id, name, cover, remark, action: None, tag: None });
     }
     out
 }

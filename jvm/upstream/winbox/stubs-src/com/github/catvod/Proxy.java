@@ -311,14 +311,74 @@ public final class Proxy {
                 m = c.getMethod("proxy", Map.class);
                 handler = m;
             }
+            boolean trace = Boolean.getBoolean("tvbox.proxy.trace");
+            if (trace) traceLine("dispatch params=" + new java.util.TreeMap<>(params));
             Object r = m.invoke(null, params);
+            if (trace) traceLine("dispatch raw=" + (r == null ? "null" : "Object[](" + ((Object[]) r).length + ")"));
+            if (r == null) {
+                Object[] fb = desktopSiteProxy(params);
+                if (fb != null) r = fb;
+            }
+            if (trace) {
+                Object[] ra = r instanceof Object[] ? (Object[]) r : null;
+                traceLine("dispatch result=" + (ra == null ? String.valueOf(r)
+                        : ("status=" + ra[0] + " ctype=" + ra[1] + " body=" + (ra.length > 2 ? String.valueOf(ra[2]) : "null"))));
+            }
             return r instanceof Object[] ? (Object[]) r : null;
         } catch (Throwable t) {
             Throwable root = t;
             while (root.getCause() != null && root.getCause() != root) root = root.getCause();
             System.err.println("[host-proxy] 处理器调用失败: " + root);
+            if (Boolean.getBoolean("tvbox.proxy.trace")) dumpProxyTrace(root);
             return new Object[]{500, "text/plain; charset=utf-8", new java.io.ByteArrayInputStream(
                     ("proxy handler failed: " + root).getBytes(UTF8))};
+        }
+    }
+
+    /** 诊断：`-Dtvbox.proxy.trace=true` 时把一行追加写 `%TEMP%/tvbox-proxy-trace.log`（宿主 stderr 在 play 模式不回传）。 */
+    private static void traceLine(String line) {
+        System.err.println("[host-proxy] " + line);
+        try {
+            java.io.File f = new java.io.File(System.getProperty("java.io.tmpdir", "."), "tvbox-proxy-trace.log");
+            java.io.FileWriter fw = new java.io.FileWriter(f, true);
+            fw.write(line + "\n");
+            fw.close();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * 桌面回退：安卓 `/proxy?do=<siteKey>` 在 type3 站点上依次走
+     * `spider.proxy()` → `jarLoader.proxyInvoke()`（jar 内 `com.github.catvod.spider.Proxy.proxy`）→ `proxyDirect()`。
+     * 壳 jar 的 `spider.Proxy.proxy` 会调壳 native `DexNative.proxyInvoke`，桌面 unidbg 下实测对站点级
+     * `do` 返回 null（CME 已另修，见 NativeBridge / UniThreadDispatcher 注释）。安卓 native 最终做的是
+     * 「按 do 找到 jar 内真实蜘蛛类，调它的静态 proxy(Map)」——真实蜘蛛实例就在本 JVM（SpiderHost 登记表），
+     * 于是这里直接走该等价实现，避免依赖不可用的壳 native。
+     * 逃生开关：`-Dtvbox.proxy.desktopSiteProxy=false`。
+     */
+    private static Object[] desktopSiteProxy(Map<String, String> params) {
+        if (!Boolean.parseBoolean(System.getProperty("tvbox.proxy.desktopSiteProxy", "true"))) return null;
+        try {
+            Class<?> host = Class.forName("SpiderHost");
+            Object r = host.getMethod("siteProxy", Map.class).invoke(null, params);
+            return r instanceof Object[] ? (Object[]) r : null;
+        } catch (Throwable t) {
+            if (Boolean.getBoolean("tvbox.proxy.trace")) traceLine("desktopSiteProxy error=" + t);
+            return null;
+        }
+    }
+
+    /** 诊断：`-Dtvbox.proxy.trace=true` 时把处理器失败堆栈追加写 `%TEMP%/tvbox-proxy-trace.log`。 */
+    private static void dumpProxyTrace(Throwable root) {
+        try {
+            java.io.File f = new java.io.File(System.getProperty("java.io.tmpdir", "."), "tvbox-proxy-trace.log");
+            java.io.FileWriter fw = new java.io.FileWriter(f, true);
+            java.io.PrintWriter pw = new java.io.PrintWriter(fw);
+            pw.println("---- " + new java.util.Date() + " " + root);
+            root.printStackTrace(pw);
+            pw.flush();
+            pw.close();
+        } catch (Throwable ignored) {
         }
     }
 

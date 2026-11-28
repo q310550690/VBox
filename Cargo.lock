@@ -2632,6 +2632,7 @@ dependencies = [
 name = "vbox_jvm"
 version = "0.1.2"
 dependencies = [
+ "base64 0.22.1",
  "flate2",
  "serde",
  "serde_json",

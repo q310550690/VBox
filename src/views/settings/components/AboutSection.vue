@@ -207,9 +207,9 @@ async function onInstall() {
 .update-box {
   margin-top: var(--space-4);
   padding: var(--space-3);
-  border: 0;
-  border-radius: var(--radius-md);
-  background: var(--surface-inset);
+  border-radius: 0;
+  background: transparent;
+  border-top: 1px solid var(--border-lighter);
 }
 
 .update-head {
@@ -266,8 +266,9 @@ async function onInstall() {
   padding: var(--space-2);
   width: 100%;
   box-sizing: border-box;
+  border: 1px solid var(--border-lighter);
   border-radius: var(--radius-sm);
-  background: var(--surface-3);
+  background: transparent;
   color: var(--text-muted);
   font-family: inherit;
   font-size: 12px;

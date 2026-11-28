@@ -21,6 +21,9 @@ public class Toast {
     public void setText(CharSequence text) { this.text = text == null ? "" : text; }
     public void setDuration(int duration) { this.duration = duration; }
     public int getDuration() { return duration; }
-    public void show() { System.err.println("[android.Toast] " + text); }
+    public void show() {
+        System.err.println("[android.Toast] " + text);
+        try { android.app.UiEvents.recordToast(text == null ? "" : text.toString()); } catch (Throwable ignored) { }
+    }
     public void cancel() { /* No desktop Android window to dismiss. */ }
 }

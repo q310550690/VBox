@@ -52,4 +52,38 @@ public class Activity extends android.content.Context {
      */
     public void requestPermissions(String[] permissions, int requestCode) {
     }
+
+    /**
+     * 配置中心（嗷呜 AAConfig）的弹窗前置检查：DialogX 风格的自绘弹窗在 show 前会判断
+     * {@code activity.isFinishing() || activity.isDestroyed()}，两者缺一即
+     * {@code NoSuchMethodError}，而载荷把它 catch 成一行 Toast 后静默返回 →
+     * 表现为「配置中心点了没反应、没有任何弹窗」。
+     *
+     * 桌面没有 Activity 生命周期，永远处于"可用"状态：返回 false。
+     */
+    public boolean isFinishing() {
+        return false;
+    }
+
+    /** 同上；桌面 Activity 永不销毁。 */
+    public boolean isDestroyed() {
+        return false;
+    }
+
+    /**
+     * 弹窗框架会先 findViewById 找宿主视图（用于定位/取背景）；桌面桩没有真实视图树，
+     * 返回 null（框架内部对 null 有分支，等价"找不到"）。
+     */
+    public android.view.View findViewById(int id) {
+        return null;
+    }
+
+    /** 部分蜘蛛会 startActivity 拉系统页面（如网盘授权）；桌面无 Activity 栈，no-op。 */
+    public void startActivity(android.content.Intent intent) {
+    }
+
+    /** 运行时权限查询：桌面等价"全部已授予"（PackageManager.PERMISSION_GRANTED = 0）。 */
+    public int checkSelfPermission(String permission) {
+        return 0;
+    }
 }

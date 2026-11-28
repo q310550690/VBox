@@ -8,7 +8,7 @@ import type { SearchPrefs } from '@/types'
 const ui = useUiStore()
 
 /** 当前设置（后端归一化后回填） */
-const prefs = ref<SearchPrefs>({ threads: 8 })
+const prefs = ref<SearchPrefs>({ threads: 12 })
 const loading = ref(false)
 const saving = ref(false)
 

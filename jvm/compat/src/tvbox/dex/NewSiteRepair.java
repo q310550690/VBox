@@ -83,7 +83,8 @@ public final class NewSiteRepair {
             // 缺构造器才走 ASM 往返。历史教训（2026-11-23，嗷呜 awdatabase.db）：
             // 早期用 ASM 往返去掉 abstract，会让加固壳混淆类在解释器里跑坏
             // （EXCEPTION_ACCESS_VIOLATION；d2j 原始产物不崩）。
-            String mode = System.getProperty("tvbox.newrepair.mode", "both");
+            String mode = System.getProperty("tvbox.newrepair.mode",
+                    System.getenv("TVBOX_NEWREPAIR_MODE") == null ? "both" : System.getenv("TVBOX_NEWREPAIR_MODE"));
             if (mode == null || mode.isEmpty()) {
                 mode = "both";
             }
@@ -138,7 +139,11 @@ public final class NewSiteRepair {
                     mv.visitInsn(Opcodes.RETURN);
                     mv.visitMaxs(1, 1);
                     mv.visitEnd();
-                    ClassWriter cw = new ClassWriter(new ClassReader(next), 0);
+                    // 注意：不能把 ClassReader 传给 ClassWriter（copy 模式会把原有方法
+                    // 的 StackMapTable 与「新增方法」混写，产出 frame 损坏的类：-noverify
+                    // 下直接 JIT 崩 EXCEPTION_ACCESS_VIOLATION）。这里用干净 writer，
+                    // 原方法 frame 由 ClassNode 原样带出。
+                    ClassWriter cw = new ClassWriter(0);
                     fresh.accept(cw);
                     next = cw.toByteArray();
                     System.err.println("[new-fix] 补 <init>()V: " + cn.name);

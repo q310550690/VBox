@@ -1,23 +1,28 @@
 {
-  "rev": "2ee21f791730",
-  "builtAt": "2026-11-23T15:08:56.929Z",
+  "rev": "fd54e03f9ad9",
+  "builtAt": "2026-11-28T16:42:41.414Z",
   "release": 17,
   "javac": "javac 21.0.13",
   "stubs": {
-    "bytes": 308578,
-    "sha256": "7b97e782bfb28f34952ba6c1b1a48dc0826cc972af4f3198bd82be537696fe11",
-    "classes": 267
+    "bytes": 405647,
+    "sha256": "fdafc497004aa71362c2cc03364278927ce2730885ffb8c7f8f756a7d62c6165",
+    "classes": 348
   },
   "host": {
-    "bytes": 18849,
-    "sha256": "5f978b3b88c2b751dce5215a6b26bb1c22a230f806220bae9f786791ddaf20d8",
-    "classes": 8
+    "bytes": 25832,
+    "sha256": "f282dd98fe7ba78a8f041bf78b85235251bab0914aafd2f8847b94b9e5b54acf",
+    "classes": 9
   },
   "libs": [
     {
       "name": "bcprov-jdk18on-1.78.1.jar",
       "bytes": 8324412,
       "sha256": "add5915e6acfc6ab5836e1fd8a5e21c6488536a8c1f21f386eeb3bf280b702d7"
+    },
+    {
+      "name": "core-3.5.3.jar",
+      "bytes": 607650,
+      "sha256": "8d8064c1636fdaef7189dd9055c7d59950a8940a12f2293956446ec3c109fd82"
     },
     {
       "name": "gson-2.10.1.jar",
@@ -87,13 +92,13 @@
   ],
   "tools": {
     "bytes": 20731,
-    "sha256": "00acc790479bc7bc735868a6d5612eb466838d132749fbebf4ef19b70f945254",
+    "sha256": "556c45219ee36163f649389ae38cdf8ec8cec08df88253527318899a12a3cd86",
     "classes": 13
   },
   "nativeBridge": {
-    "bytes": 85530,
-    "sha256": "293a3705dcad363fc8dfe3b77e35742a138d2b74042b54af47470e02cdf26c22",
-    "classes": 38,
+    "bytes": 101142,
+    "sha256": "1a11b8172ac2440ae2b6b79ba91f68936562ad2c3f93f58a0ae155be383cfed0",
+    "classes": 42,
     "unidbg": [
       {
         "name": "apk-parser-2.6.10.jar",
@@ -159,7 +164,7 @@
   },
   "shellShim": {
     "bytes": 6340,
-    "sha256": "dbb9a99189d85ac04061832c5e859b9e4a5bd7cc617a4769abddc5b251284c80",
+    "sha256": "f41e95bc67161b15f2ac0fe1b1c7f3447b755fbb23aec39340fdcf1e9895fb74",
     "classes": 1
   }
 }

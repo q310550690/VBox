@@ -589,6 +589,9 @@ fn to_video_item(raw: &RawVideo) -> Option<VideoItem> {
         name,
         cover: raw.opt_field("pic"),
         remark: raw.opt_field("note"),
+    
+        action: None,
+        tag: None,
     })
 }
 

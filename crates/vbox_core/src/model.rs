@@ -532,6 +532,12 @@ pub struct VideoItem {
     pub cover: Option<String>,
     #[serde(default)]
     pub remark: Option<String>,
+    /// 列表项按钮动作（TVBox `video.action`）：点击后调用 `spider.action`，不进入详情。
+    #[serde(default)]
+    pub action: Option<String>,
+    /// 列表项导航标签（TVBox `video.tag`）：`folder`/`cover` 表示用 `id` 重新拉分类。
+    #[serde(default)]
+    pub tag: Option<String>,
 }
 
 /// 搜索命中：带上来源站点，前端才能正确进入详情

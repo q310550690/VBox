@@ -155,6 +155,11 @@ function addressesOf(sub: Subscription): ConfigLine[] {
   return store.addressGroups[sub.url]?.lines ?? []
 }
 
+/** 单仓订阅唯一线路的地址（用于在标题行内联展示源能力统计） */
+function subLineUrl(sub: Subscription): string {
+  return addressesOf(sub)[0]?.url || sub.url
+}
+
 /** 订阅形态说明：单仓 / 多仓 + 线路数 */
 function kindLabel(sub: Subscription): string {
   const group = store.addressGroups[sub.url]
@@ -328,55 +333,65 @@ onMounted(() => {
         v-for="sub in store.subscriptions"
         :key="sub.url"
         class="sub-item"
+        :class="{ 'is-active': isSubActive(sub) }"
       >
         <div class="sub-head">
           <div class="sub-main">
             <div class="sub-title-line">
               <span class="sub-name ellipsis-1">{{ sub.name }}</span>
-              <el-tag
-                size="small"
-                type="info"
-                effect="plain"
-              >{{ kindLabel(sub) }}</el-tag>
-              <el-tag
+              <span class="sub-kind">{{ kindLabel(sub) }}</span>
+              <span
                 v-if="isSubActive(sub)"
-                size="small"
-                type="success"
-                effect="dark"
-              >
-                当前启用
-              </el-tag>
+                class="sub-active"
+              >当前启用</span>
             </div>
-            <span
-              class="sub-url ellipsis-1"
-              :title="sub.url"
-            >{{ sub.url }}</span>
+            <div class="sub-meta-line">
+              <span
+                class="sub-url ellipsis-1"
+                :title="sub.url"
+              >{{ sub.url }}</span>
+              <span
+                v-if="!isMulti(sub)"
+                class="sub-stats"
+                :class="{ 'sub-stats--warn': lineNoLocal(subLineUrl(sub)) }"
+              >{{ statsTextOf(subLineUrl(sub)) }}</span>
+            </div>
+            <p
+              v-if="!isMulti(sub) && activeLineNoLocal && isSubActive(sub)"
+              class="line-warn line-warn--inline"
+            >
+              该线路暂无本机可用源，请切换线路
+            </p>
           </div>
-          <el-button
-            text
-            :aria-label="`编辑订阅 ${sub.name}`"
-            @click="onEdit(sub)"
-          >
-            <template #icon>
-              <SolarIcon name="file-pen" />
-            </template>
-            编辑
-          </el-button>
-          <el-button
-            type="danger"
-            text
-            :aria-label="`删除订阅 ${sub.name}`"
-            @click="onRemove(sub)"
-          >
-            <template #icon>
-              <SolarIcon name="trash-bin-minimalistic" />
-            </template>
-            删除
-          </el-button>
+          <div class="sub-actions">
+            <el-button
+              text
+              size="small"
+              :aria-label="`编辑订阅 ${sub.name}`"
+              @click="onEdit(sub)"
+            >
+              <template #icon>
+                <SolarIcon name="file-pen" />
+              </template>
+              编辑
+            </el-button>
+            <el-button
+              type="danger"
+              text
+              size="small"
+              :aria-label="`删除订阅 ${sub.name}`"
+              @click="onRemove(sub)"
+            >
+              <template #icon>
+                <SolarIcon name="trash-bin-minimalistic" />
+              </template>
+              删除
+            </el-button>
+          </div>
         </div>
 
         <div
-          v-if="isExpanded(sub)"
+          v-if="isMulti(sub) && isExpanded(sub)"
           class="address-box"
         >
           <!-- 当前线路全是 jar 时给出明确切换提示 -->
@@ -648,27 +663,45 @@ onMounted(() => {
   color: var(--text-faint);
 }
 
+/* 订阅列表：不用整块底色，只用细分隔线分行 + 悬停浅底（与线路列表同一套规则） */
 .sub-list {
   margin: var(--space-3) 0 0;
   padding: 0;
   list-style: none;
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-3);
+  border-top: 1px solid var(--border-lighter);
 }
 
 .sub-item {
+  position: relative;
   border: 0;
-  border-radius: var(--radius-md);
-  background: var(--surface-inset);
+  border-bottom: 1px solid var(--border-lighter);
+  border-radius: 0;
+  background: transparent;
   overflow: hidden;
+  transition: background-color 0.16s ease;
+}
+
+.sub-item:hover {
+  background: var(--fill-1);
+}
+
+/* 当前启用项：左侧 2px 强调条（唯一的重色，其余保持中性） */
+.sub-item.is-active::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 10px;
+  bottom: 10px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--accent, var(--el-color-primary));
 }
 
 .sub-head {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
-  padding: var(--space-3);
+  gap: var(--space-3);
+  padding: 10px 10px 10px 14px;
 }
 
 .sub-main {
@@ -676,7 +709,7 @@ onMounted(() => {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: var(--space-2);
+  gap: 3px;
 }
 
 /* 底部展开 / 收起条：与下载页剧集卡片底部同一套（整行居中、带上箭头旋转） */
@@ -725,21 +758,95 @@ onMounted(() => {
 
 .sub-name {
   min-width: 0;
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 600;
+  line-height: 1.35;
   color: var(--text);
 }
 
+.sub-meta-line {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
 .sub-url {
-  font-size: 12px;
+  min-width: 0;
+  font-size: 11.5px;
+  line-height: 1.4;
   color: var(--text-faint);
+}
+
+/* 单仓源能力统计：跟在链接后面，弱化处理 */
+.sub-stats {
+  flex-shrink: 0;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
+.sub-stats--warn {
+  color: var(--warning);
+}
+
+.line-warn--inline {
+  margin: var(--space-1) 0 0;
+  padding: 2px 8px;
+  font-size: 11.5px;
+}
+
+/* 订阅类型（单仓/多仓）小 pill：低对比填充，不抢标题 */
+.sub-kind {
+  flex-shrink: 0;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: var(--fill-1);
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 18px;
+}
+
+/* 当前启用：文字 + 小圆点，替代原来的实心绿色 tag */
+.sub-active {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  color: var(--accent, var(--el-color-primary));
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.sub-active::before {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+/* 行尾操作：默认半透明，悬停/键盘聚焦时变实 */
+.sub-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  opacity: 0.68;
+  transition: opacity 0.16s ease;
+}
+
+.sub-item:hover .sub-actions,
+.sub-item:focus-within .sub-actions {
+  opacity: 1;
 }
 
 /* 展开的线路列表：参考下载页的剧集列表——不用整块底色，
    靠细分隔线 + 行 hover 区分，视觉上更干净 */
 .address-box {
-  padding: var(--space-3);
+  padding: var(--space-1) var(--space-3) var(--space-2) 14px;
   border-top: 1px solid var(--border-lighter);
+  background: transparent;
 }
 
 .address-empty {
@@ -801,11 +908,12 @@ onMounted(() => {
 
 /* 当前选中线路 */
 .address-item.is-checked {
-  background: var(--accent-weak);
+  background: transparent;
+  box-shadow: inset 2px 0 0 var(--accent);
 }
 
 .address-item.is-checked:hover {
-  background: var(--accent-weak-hover);
+  background: var(--fill-1);
 }
 
 .address-item.is-checked .address-name {
@@ -867,16 +975,16 @@ onMounted(() => {
   line-height: 1.5;
 }
 
+/* 当前线路摘要：一行小字 + 顶部细线，不再用整块底色 */
 .enabled-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
-  margin-top: var(--space-3);
-  padding: var(--space-3);
+  padding: var(--space-2) 2px 0;
   border: 0;
-  border-radius: var(--radius-md);
-  background: var(--surface-inset);
+  border-radius: 0;
+  background: transparent;
 }
 
 .enabled-info {

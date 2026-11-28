@@ -17,4 +17,37 @@ public final class ViewTreeObserver {
     public void dispatchOnGlobalLayout() {
         for (OnGlobalLayoutListener listener : globalLayoutListeners) listener.onGlobalLayout();
     }
+
+    public interface OnScrollChangedListener {
+        void onScrollChanged();
+    }
+
+    private final CopyOnWriteArrayList<OnScrollChangedListener> scrollChangedListeners = new CopyOnWriteArrayList<>();
+
+    public void addOnScrollChangedListener(OnScrollChangedListener listener) {
+        if (listener != null) scrollChangedListeners.add(listener);
+    }
+
+    public void removeOnScrollChangedListener(OnScrollChangedListener listener) {
+        scrollChangedListeners.remove(listener);
+    }
+
+    public void dispatchOnScrollChanged() {
+        for (OnScrollChangedListener listener : scrollChangedListeners) listener.onScrollChanged();
+    }
+
+    public interface OnPreDrawListener {
+        boolean onPreDraw();
+    }
+
+    private final CopyOnWriteArrayList<OnPreDrawListener> preDrawListeners = new CopyOnWriteArrayList<>();
+
+    public void addOnPreDrawListener(OnPreDrawListener listener) {
+        if (listener != null) preDrawListeners.add(listener);
+    }
+
+    public void removeOnPreDrawListener(OnPreDrawListener listener) {
+        preDrawListeners.remove(listener);
+    }
+
 }

@@ -115,9 +115,9 @@ function onResetAppearance() {
   flex-direction: column;
   gap: var(--space-2);
   padding: var(--space-2);
-  border: 0;
-  border-radius: var(--radius-md);
-  background: var(--surface-inset);
+  border: 1px solid var(--border-lighter);
+  border-radius: 0;
+  background: transparent;
   color: var(--text-regular);
   text-align: left;
   cursor: pointer;

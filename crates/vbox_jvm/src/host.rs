@@ -43,13 +43,19 @@ pub struct HostOptions {
 
 impl HostOptions {
     pub fn new(jars: Vec<PathBuf>) -> Self {
+        // 冷启动（首次解密 / dex 转换 / 补资源）可能远慢于常规 10s：
+        // 用环境变量放宽等待，避免 Rust 侧在 shell 转换阶段把宿主 kill 掉（表现为 exit -1 截断）。
+        let start_timeout = match std::env::var("VBOX_JVM_START_TIMEOUT_SECS") {
+            Ok(v) => v.trim().parse::<u64>().ok().map(Duration::from_secs).unwrap_or(Duration::from_secs(300)),
+            Err(_) => Duration::from_secs(300),
+        };
         HostOptions {
             jars,
             shims: Vec::new(),
             heap_mb: crate::runtime::DEFAULT_HEAP_MB,
             extra_jvm_args: Vec::new(),
             call_timeout: Duration::from_secs(30),
-            start_timeout: Duration::from_secs(15),
+            start_timeout: Duration::from_secs(300),
             dex: None,
             work_dir: None,
         }
@@ -113,6 +119,14 @@ impl Call {
         Call::new(class, "searchContent", vec![ext.to_string(), keyword.to_string(), quick.to_string()])
     }
 
+    /// 列表项按钮动作（TVBox `GridFragment`：`video.action != null` → `spider.action(action)`）。
+    ///
+    /// dispatchMethod 先丢掉 `rest[0]`（ext），`action` 分支读 `r[0]`；
+    /// 所以这里传 `[ext, action]`。
+    pub fn action(class: impl Into<String>, ext: &str, action: &str) -> Self {
+        Call::new(class, "action", vec![ext.to_string(), action.to_string()])
+    }
+
     pub fn player_content(
         class: impl Into<String>,
         ext: &str,
@@ -120,11 +134,19 @@ impl Call {
         id: &str,
         vip_flags: &[String],
     ) -> Self {
-        // dispatchMethod 里 r[0]=vodId、r[1]=flag（见 SpiderHost.dispatchMethod）。
+        // dispatchMethod 先丢掉 rest[0]（ext），之后 r[0]=flag、r[1]=id、r[2]=vipFlags
+        // （见 SpiderRunner.dispatchMethod 的 playerContent 分支）。
+        // 顺序反了会把「线路名」当播放 id、把「播放 id」当线路名传给蜘蛛，
+        // 典型表现是 playerContent 里 split/数组下标越界（AIOOBE）或 JSON 解析异常。
         Call::new(
             class,
             "playerContent",
-            vec![ext.to_string(), id.to_string(), flag.to_string(), vip_flags.join(",")],
+            vec![
+                ext.to_string(),
+                flag.to_string(),
+                id.to_string(),
+                vip_flags.join(","),
+            ],
         )
     }
 }
@@ -171,14 +193,29 @@ pub struct HostProcess {
     next_id: u64,
     dead: bool,
     pp: Option<u16>,
-    /// 宿主工作目录：加固壳首次解密后 Java 侧把内层载荷导出到这里。
-    work: PathBuf,
     /// jar 内容 sha256（payloads/<sha>/ 的键；空表示取不到，不做自动安装）。
     jar_sha: String,
     /// dex/payload 缓存根目录（安装载荷用）。
     cache_dir: PathBuf,
     /// 本宿主是否已启用 shell-shim（启用时不会再产出内层载荷）。
     shim_enabled: bool,
+    /// 本次宿主专属的内层载荷导出路径（`<work>/inner-payload-<token>.jar`）。
+    ///
+    /// 以前固定用 `<work>/inner-payload.jar`，同目录下另一个 jar/上一次运行的旧产物会让
+    /// Java 侧 `renameTo` 在 Windows 上失败，Rust 侧又把旧文件当成新载荷安装 —— 必须唯一化。
+    payload_out: Option<PathBuf>,
+}
+
+/// 本次运行的唯一后缀：内层载荷导出文件名必须跨宿主/跨进程唯一。
+fn payload_run_token() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("{}-{}-{}", std::process::id(), millis, seq)
 }
 
 /// 把 jar 列表拼成宿主 `--serve` 的单个参数（`;` 分隔）。
@@ -276,11 +313,16 @@ impl HostProcess {
         let mut shim_classes: Option<String> = std::env::var("VBOX_SHELL_SHIM_CLASSES")
             .ok()
             .filter(|v| !v.trim().is_empty());
+        // 已安装载荷的路径（`payloads/<jar_sha>/inner.jar`）：既用于纯 Java shim 的类，也作为
+        // 「导出产物的可信来源」传给宿主 JVM（`-Dtvbox.payload.trusted`），避免每次启动重新解密
+        // 出的载荷变体漂移（2026-11-28 实测同 jar 的两个变体中有一个会让 JVM 硬崩）。
+        let mut trusted_payload: Option<PathBuf> = None;
         if shim_classes.is_none() && !shim_off {
             // 自动发现：`<cache>/payloads/<jar_sha>/inner.jar` 存在就用它（见 shell::install_payload）。
             if !jar_sha.is_empty() {
                 if let Some(payload) = crate::shell::resolve(&dex_opts.cache_dir, &jar_sha, None) {
                     if let Some(first) = payload.paths.into_iter().next() {
+                        trusted_payload = Some(first.clone());
                         // 载荷自带 native 库时纯 Java shim 绑定不了 native 方法
                         // （实测 aowu 内层 assets/awenc-*.so → UnsatisfiedLinkError: MyCrypto.extDe），
                         // 继续走原生桥（P0.5 原生载荷桥接补齐后再启用快路径）。
@@ -309,6 +351,20 @@ impl HostProcess {
         args.push("--serve".into());
         args.push(jars_arg_for(&jars));
 
+        // 「Go 兼容服务」：aowu 这类 jar 的载荷会生成 http://127.0.0.1:2626/proxyurl/<token>，
+        // Android 上由 jar 内 Go 管理器还原成真实 CDN 地址；桌面在 Rust 进程内起等价服务，
+        // 把端口注入宿主，供 stubs 的 com.github.catvod.spider.Proxy 拼出可播放地址。
+        // 关闭方式：VBOX_PROXYURL_SERVICE=0（或设置页关闭）。
+        if crate::proxyurl::is_enabled() {
+            let wanted = crate::proxyurl::default_port();
+            match crate::proxyurl::ensure(wanted) {
+                Some(port) => args.insert(0, format!("-Dtvbox.proxyurl.port={port}")),
+                None => eprintln!(
+                    "[jvm] proxyurl 服务未就绪（端口 {wanted} 不可用或已关闭），proxyurl 地址将无法播放"
+                ),
+            }
+        }
+
         // 蜘蛛（Push/PikPak 一类）会往 CWD 和 Context 目录写 cookie/缓存；给每个运行时
         // 一个固定工作目录，既不污染安装目录，也避免只读目录在 init 阶段直接失败。
         let (work, spider_cache) = match opts.work_dir.clone() {
@@ -332,6 +388,23 @@ impl HostProcess {
                 ))
             })?,
         };
+        // 自动清理历史宿主在 work 目录累积的 native 库（.awenso*/.pvideo-load*）与内层载荷 jar。
+        // 每宿主启动最多跑一次；规则/环境变量见 `crate::cleanup`。best-effort：任何失败都只提示
+        // 一行，绝不阻断宿主启动。
+        let prune = crate::cleanup::prune_work_dir(&work);
+        if !prune.is_noop() {
+            eprintln!(
+                "[jvm-cleanup] {}：清理 {} 个文件 / {} B{}",
+                work.display(),
+                prune.removed_files,
+                prune.removed_bytes,
+                if prune.errors > 0 {
+                    format!("；{} 个条目读取/删除失败已跳过", prune.errors)
+                } else {
+                    String::new()
+                }
+            );
+        }
         args.insert(
             0,
             format!("-Dtvbox.spiderCacheDir={}", spider_cache.to_string_lossy()),
@@ -393,13 +466,23 @@ impl HostProcess {
         // 加固壳首次解密成功后：Java 侧（BaseDexClassLoader）把内层 jar 导出到
         // `<work>/inner-payload.jar`，Rust 侧 `harvest_payload()` 自动安装成
         // `payloads/<sha>/inner.jar`；此后同一只 jar 的宿主改走纯 Java shim，不再重复解密。
-        if !shim_enabled {
+        let payload_out = if shim_enabled {
+            None
+        } else {
+            let path = work.join(format!("inner-payload-{}.jar", payload_run_token()));
+            let _ = std::fs::remove_file(&path);
+            Some(path)
+        };
+        if let Some(out) = payload_out.as_ref() {
             args.insert(
                 0,
-                format!(
-                    "-Dtvbox.payload.out={}",
-                    work.join("inner-payload.jar").to_string_lossy()
-                ),
+                format!("-Dtvbox.payload.out={}", out.to_string_lossy()),
+            );
+        }
+        if let Some(trusted) = trusted_payload.as_ref() {
+            args.insert(
+                0,
+                format!("-Dtvbox.payload.trusted={}", trusted.to_string_lossy()),
             );
         }
         // 模拟后端：默认 dynarmic（JIT，随包分发 unidbg-dynarmic.jar）；架包/平台不支持时桥内自动回退 Unicorn2。
@@ -489,10 +572,10 @@ impl HostProcess {
             next_id: 1,
             dead: false,
             pp: None,
-            work: work.clone(),
             jar_sha,
             cache_dir: dex_opts.cache_dir.clone(),
             shim_enabled,
+            payload_out,
         };
         host.handshake(opts.start_timeout)?;
         Ok(host)
@@ -575,17 +658,29 @@ impl HostProcess {
         if self.shim_enabled || self.jar_sha.is_empty() {
             return None;
         }
-        // 同 jar 已有载荷时不再重复拷贝（载荷内容按 jar sha 命名，稳定复用）。
+        // 同 jar 已有载荷时不再重复拷贝（载荷内容按 jar sha 命名，稳定复用），
+        // 但本次宿主导出的临时载荷仍要删掉：加固壳每个宿主进程都会重新解密并写一份
+        // `inner-payload-*.jar`（约 4.9MB），不清理会无限累积（曾攒到 1.2GB）。
         if crate::shell::resolve(&self.cache_dir, &self.jar_sha, None).is_some() {
+            if let Some(out) = self.payload_out.as_ref() {
+                let _ = std::fs::remove_file(out);
+            }
             return None;
         }
-        let src = self.work.join("inner-payload.jar");
-        let meta = std::fs::metadata(&src).ok()?;
+        let src = self.payload_out.clone()?;
+        let meta = match std::fs::metadata(&src) {
+            Ok(meta) => meta,
+            Err(_) => return None,
+        };
         if !meta.is_file() || meta.len() < 1024 {
+            // 空文件/半截文件（导出失败）同样不留垃圾。
+            let _ = std::fs::remove_file(&src);
             return None;
         }
         match crate::shell::install_payload(&self.cache_dir, &self.jar_sha, &src) {
             Ok(inner) => {
+                // 已装进 payloads/<sha>/inner.jar，宿主专属导出文件不再需要。
+                let _ = std::fs::remove_file(&src);
                 if crate::shell::payload_needs_native(&inner) {
                     eprintln!(
                         "[payload] 已自动安装内层载荷（{} B）→ {}；载荷含 native 库，后续仍走原生桥",
@@ -603,6 +698,7 @@ impl HostProcess {
             }
             Err(err) => {
                 eprintln!("[payload] 自动安装载荷失败: {err}");
+                let _ = std::fs::remove_file(&src);
                 None
             }
         }

@@ -3,7 +3,7 @@
    - 亮色：html.theme-xxx  /  暗色：html.dark.theme-xxx
    - 所有业务颜色/字体只允许引用这里的 --el-* / --font-* 变量
    ============================================================ */
-* { box-sizing: border-box; }
+* { box-sizing: border-box; transition: all 0.1s; }
 /* 鼠标点击不画焦点框，键盘 Tab 一定画（不要写成全局 outline:none，否则控件全部丢焦点） */
 *:focus:not(:focus-visible) { outline: none; }
 html, body, #app {
@@ -107,10 +107,11 @@ html.dark { color-scheme: dark; }
 
 // ── 亮色主题共用布局变量 ──
 @mixin layout-light {
-  /* 接触影（近）+ 环境影（远）：有偏移才有离地感 */
-  --el-box-shadow-lighter: 0 1px 2px rgba(23,31,18,.05), 0 4px 10px -2px rgba(23,31,18,.07), 0 18px 40px -18px rgba(23,31,18,.18);
-  --el-box-shadow-light: 0 2px 6px rgba(23,31,18,.07), 0 16px 36px -12px rgba(23,31,18,.20);
-  --el-box-shadow: 0 6px 16px rgba(23,31,18,.06), 0 24px 64px -16px rgba(23,31,18,.24);
+  /* 接触影（近）+ 环境影（远）：有偏移才有离地感。
+     2026-11-28 整体调轻：亮色主题原本的环境影在大面积面板上偏重，压得页面发闷 */
+  --el-box-shadow-lighter: 0 0px 10px rgba(23, 31, 18, .05);
+  --el-box-shadow-light: 0 1px 3px rgba(23,31,18,.05), 0 10px 24px -12px rgba(23,31,18,.14);
+  --el-box-shadow: 0 4px 12px rgba(23,31,18,.05), 0 18px 44px -18px rgba(23,31,18,.18);
   --el-box-shadow-dark: 0px 16px 48px 16px rgba(0,0,0,0.08), 0px 12px 32px rgba(0,0,0,0.1), 0px 8px 16px -8px rgba(0,0,0,0.1);
   /* 实心按钮底色 = 主题主色本身，不混色；字色与悬停方向由每套主题按对比度指定 */
   --accent-solid: var(--el-color-primary);
@@ -128,8 +129,9 @@ html.dark { color-scheme: dark; }
      两种形态的悬停底色逐像素相同，落差也不因 type 而变。 */
   /* 注意：近中性色的 oklch 相对色会把 hue 解析成 none（Chrome 实测），
      混出来是偏红的中性灰 —— 所以这两级用 oklab 与黑/白混，a/b 原样保留。 */
-  --fill-1: color-mix(in oklab, var(--el-fill-color) 96%, #000);   /* ≈ -4 L* */
-  --fill-2: color-mix(in oklab, var(--el-fill-color) 92%, #000);   /* ≈ -8 L* */
+  /* 掺主题色相而不是纯压黑：纯压黑在亚克力/浅色底上会发灰，按钮和悬停面色相被抽干 */
+  --fill-1: color-mix(in oklab, var(--el-fill-color) 92%, var(--accent-ink) 8%);   /* ≈ -4 L* + 主题色相 */
+  --fill-2: color-mix(in oklab, var(--el-fill-color) 86%, var(--accent-ink) 14%);  /* ≈ -8 L* + 主题色相 */
   --ink-dir: -1;                   /* 文字色落差方向：亮色压深 */
   --ink-l: 0.48;                   /* 语义字色固定亮度：跨主题对比度一致（探针实测最差 4.87:1） */
   --accent-solid-hover: oklch(from var(--accent-solid) calc(l - 0.032) c h);
@@ -151,10 +153,11 @@ html.dark { color-scheme: dark; }
 
 // ── 暗色主题共用布局变量 ──
 @mixin layout-dark {
-  /* 暗色投影几乎不可见，必须补"顶部内高光"当抬升信号 */
-  --el-box-shadow-lighter: inset 0 1px 0 rgba(255,255,255,.06), 0 2px 6px rgba(0,0,0,.5), 0 6px 14px -6px rgba(0,0,0,.45), 0 20px 44px -20px rgba(0,0,0,.7);
-  --el-box-shadow-light: inset 0 1px 0 rgba(255,255,255,.06), 0 10px 30px rgba(0,0,0,.55);
-  --el-box-shadow: inset 0 1px 0 rgba(255,255,255,.07), 0 26px 70px rgba(0,0,0,.7);
+  /* 暗色投影几乎不可见，必须补"顶部内高光"当抬升信号。
+     2026-11-28 与亮色同步调轻：原来三层叠加（.5/.45/.7）在深色底上过于厚重 */
+  --el-box-shadow-lighter: inset 0 1px 0 rgba(255,255,255,.04), 0 0 12px rgba(0,0,0,.28);
+  --el-box-shadow-light: inset 0 1px 0 rgba(255,255,255,.05), 0 8px 24px rgba(0,0,0,.34);
+  --el-box-shadow: inset 0 1px 0 rgba(255,255,255,.06), 0 20px 56px rgba(0,0,0,.46);
   --el-box-shadow-dark: 0px 16px 48px 16px #000000b8, 0px 12px 32px #000, 0px 8px 16px -8px #000;
   /* 暗色主色本身够亮：实心底 = 主色本身，字用深色（白字只有 2.16–3.22:1） */
   --accent-solid: var(--el-color-primary);
@@ -165,8 +168,9 @@ html.dark { color-scheme: dark; }
   --accent-ink-hover: oklch(from var(--accent-ink) calc(l + 0.045) c h);
   --accent-ink-active: oklch(from var(--accent-ink) calc(l + 0.09) c h);
   /* 状态阶梯：暗色底上"压暗"看不见，所以两级一律提亮，落差与亮色同样是 4.3 L* */
-  --fill-1: color-mix(in oklab, var(--el-fill-color) 95%, #FFF);   /* ≈ +4 L* */
-  --fill-2: color-mix(in oklab, var(--el-fill-color) 90%, #FFF);   /* ≈ +8 L* */
+  /* 暗色同样掺主题色相（accent-ink 在暗色下就是主色本身），别只提亮成灰 */
+  --fill-1: color-mix(in oklab, var(--el-fill-color) 88%, var(--accent-ink) 12%);  /* ≈ +4 L* + 主题色相 */
+  --fill-2: color-mix(in oklab, var(--el-fill-color) 80%, var(--accent-ink) 20%);  /* ≈ +8 L* + 主题色相 */
   --ink-dir: 1;                    /* 文字色落差方向：暗色提亮 */
   --ink-l: 0.78;                   /* 语义字色固定亮度：探针实测最差 4.89:1 */
   --accent-solid-hover: oklch(from var(--accent-solid) calc(l + 0.032) c h);
@@ -208,9 +212,9 @@ html.theme-coral-rose {
   --el-bg-color-overlay: #FCF5F3;
   --el-border-color: #E0D0C8;
   --el-fill-color-blank: #FFFFFF;
-  --el-fill-color: #F5EBE8;
-  --el-fill-color-light: #F0E3DE;
-  --el-fill-color-lighter: #F2E8E5;
+  --el-fill-color: #DDD4D2;
+  --el-fill-color-light: #D8CDC8;
+  --el-fill-color-lighter: #DAD2CF;
   @include border-fill-derivatives;
   /* 浅主色：白字 2.43–3.57:1 不达标 → 深字 5.22–7.66:1，悬停提亮 */
   --accent-on: #141914;
@@ -229,9 +233,9 @@ html.theme-autumn-field {
   --el-bg-color-overlay: #FCF8F3;
   --el-border-color: #E0D8CC;
   --el-fill-color-blank: #FFFFFF;
-  --el-fill-color: #F2ECE4;
-  --el-fill-color-light: #EDE6DC;
-  --el-fill-color-lighter: #F0EAE2;
+  --el-fill-color: #DAD4CE;
+  --el-fill-color-light: #D5D0C7;
+  --el-fill-color-lighter: #D8D3CC;
   @include border-fill-derivatives;
   /* 浅主色：白字 2.43–3.57:1 不达标 → 深字 5.22–7.66:1，悬停提亮 */
   --accent-on: #141914;
@@ -250,9 +254,9 @@ html.theme-sandalwood {
   --el-bg-color-overlay: #FAF8F2;
   --el-border-color: #E0D8CA;
   --el-fill-color-blank: #FFFFFF;
-  --el-fill-color: #F0EBE0;
-  --el-fill-color-light: #EBE4D8;
-  --el-fill-color-lighter: #EEE9DE;
+  --el-fill-color: #D8D4CA;
+  --el-fill-color-light: #D4CEC3;
+  --el-fill-color-lighter: #D6D2C8;
   @include border-fill-derivatives;
   /* 浅主色：白字 2.43–3.57:1 不达标 → 深字 5.22–7.66:1，悬停提亮 */
   --accent-on: #141914;
@@ -271,9 +275,9 @@ html.theme-ink-green {
   --el-bg-color-overlay: #FAFBF8;
   --el-border-color: #E2E6DA;
   --el-fill-color-blank: #FFFFFF;
-  --el-fill-color: #F0F4ED;
-  --el-fill-color-light: #EBF3ED;
-  --el-fill-color-lighter: #F0F4F8;
+  --el-fill-color: #D8DCD5;
+  --el-fill-color-light: #D4DBD5;
+  --el-fill-color-lighter: #D8DCE0;
   @include border-fill-derivatives;
 }
 
@@ -286,9 +290,9 @@ html.theme-frost-moon {
   --el-bg-color-overlay: #FCFCFD;
   --el-border-color: #DCE0E5;
   --el-fill-color-blank: #FFFFFF;
-  --el-fill-color: #F0F2F4;
-  --el-fill-color-light: #E8ECF0;
-  --el-fill-color-lighter: #F0F2F5;
+  --el-fill-color: #D8DADC;
+  --el-fill-color-light: #D2D4D8;
+  --el-fill-color-lighter: #D8DADD;
   @include border-fill-derivatives;
 }
 
@@ -301,9 +305,9 @@ html.theme-ocean-blue {
   --el-bg-color-overlay: #F4F7FA;
   --el-border-color: #D0D8E0;
   --el-fill-color-blank: #FFFFFF;
-  --el-fill-color: #EDF0F5;
-  --el-fill-color-light: #E5EAF0;
-  --el-fill-color-lighter: #EDF0F5;
+  --el-fill-color: #D5D8DD;
+  --el-fill-color-light: #CFD3D8;
+  --el-fill-color-lighter: #D5D8DD;
   @include border-fill-derivatives;
 }
 
@@ -316,9 +320,9 @@ html.theme-lavender-mist {
   --el-bg-color-overlay: #FAF8FC;
   --el-border-color: #D8D4E0;
   --el-fill-color-blank: #FFFFFF;
-  --el-fill-color: #F0EEF4;
-  --el-fill-color-light: #EAE6F0;
-  --el-fill-color-lighter: #F0EEF4;
+  --el-fill-color: #D8D6DC;
+  --el-fill-color-light: #D3D0D8;
+  --el-fill-color-lighter: #D8D6DC;
   @include border-fill-derivatives;
 }
 
@@ -525,18 +529,19 @@ html.dark.theme-twilight-purple {
   --el-button-active-bg-color: var(--accent-solid-active);
   --el-button-active-text-color: var(--accent-on);
   --el-button-active-border-color: transparent;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, .12);
+  /* 正常态只要主色背景（2026-11-28 用户要求）：不加任何投影/接触影 */
+  box-shadow: none;
 }
-.el-button--primary:focus-visible { box-shadow: var(--ring), 0 1px 2px rgba(0, 0, 0, .12); }
-/* 悬停：颜色变深一档 + 阴影抬一层（双通道，色差小时也能感知） */
+.el-button--primary:focus-visible { box-shadow: var(--ring); }
+/* 悬停：只靠颜色变深一档反馈，不加阴影（2026-11-28 用户要求；hover 抬影在亚克力/浅底上显得脏） */
 .el-button--primary:hover {
-  box-shadow: 0 2px 6px -1px rgba(23, 31, 18, .22), 0 8px 20px -10px rgba(23, 31, 18, .30);
+  box-shadow: none;
 }
 html.dark .el-button--primary:hover {
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .14), 0 2px 8px rgba(0, 0, 0, .48);
+  box-shadow: none;
 }
 .el-button--primary:active {
-  box-shadow: inset 0 1px 3px rgba(0, 0, 0, .28);
+  box-shadow: none;
 }
 
 /* 阴影只属于实心档：plain / text / link 是"贴在底上"的形态，带接触影会像浮起的卡片。
@@ -797,12 +802,11 @@ html.dark .el-button--danger.is-solid { --el-button-text-color: var(--accent-on)
   inset: -4px;
   border-radius: inherit;
 }
-/* 圆形实心按钮的颜色全部来自 .el-button--primary 的变量，这里只补一层接触影 */
-.el-button.is-circle.el-button--primary {
-  box-shadow: 0 1px 2px rgba(20, 30, 15, .18);
-}
-.el-button.is-circle.el-button--primary:hover {
-  box-shadow: 0 2px 6px -1px rgba(23, 31, 18, .22), 0 8px 20px -10px rgba(23, 31, 18, .30);
+/* 圆形实心按钮的颜色全部来自 .el-button--primary 的变量；不加任何阴影（与普通 primary 一致） */
+.el-button.is-circle.el-button--primary,
+.el-button.is-circle.el-button--primary:hover,
+.el-button.is-circle.el-button--primary:active {
+  box-shadow: none;
 }
 
 /* 禁用态一票否决：任何 type / 形态（默认、primary、danger、circle、is-quiet、文字）

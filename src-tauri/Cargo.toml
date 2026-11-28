@@ -96,6 +96,11 @@ objc2-quartz-core = { version = "0.3", features = ["CALayer", "CAMetalLayer"] }
 default = []
 
 # 发布构建优化（Tauri 官方推荐）：减小体积、提升性能
+# dev 只保留行号级调试信息（backtrace 有文件:行号，够定位 panic）。
+# 默认 debug=2 会把类型/变量信息全部写进 rlib/pdb，dev target 轻松涨到 20GB+。
+[profile.dev]
+debug = 1
+
 [profile.release]
 codegen-units = 1
 lto = true

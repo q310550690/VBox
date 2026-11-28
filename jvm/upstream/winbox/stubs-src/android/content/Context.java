@@ -301,4 +301,21 @@ public class Context {
     public static File getBaseDir() {
         return BASE;
     }
+
+    // ---------------- 资源主题（自绘 UI 常用） ----------------
+
+    private static final android.content.res.Resources.Theme THEME =
+            new android.content.res.Resources().newTheme();
+
+    public android.graphics.drawable.Drawable getDrawable(int id) {
+        return null;
+    }
+
+    public android.content.res.Resources.Theme getTheme() {
+        return THEME;
+    }
+
+    public void setTheme(int resid) {
+    }
+
 }

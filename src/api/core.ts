@@ -21,6 +21,7 @@ import type {
   EpgProgramRaw,
   FavoriteItem,
   FfmpegStatus,
+  GoServiceStatus,
   HistoryItem,
   HistorySettings,
   LiveGroup,
@@ -149,6 +150,11 @@ export function listCategoriesCached(site: string) {
 export function listVideos(site: string, category: string, page: number) {
   return invoke<VideoItem[]>('list_videos', { site, category, page })
 }
+// 执行列表「按钮」条目的动作（TVBox action 语义，仅 type3 / jar 蜘蛛源）
+// 返回 spider 回执的原始 JSON 文本（可能为 null），前端解析 msg 后刷新列表
+export function runAction(siteKey: string, action: string) {
+  return invoke<string | null>('run_action', { siteKey, action })
+}
 // 获取影视详情（含多线路选集）
 export function getDetail(site: string, id: string) {
   return invoke<VideoDetail>('get_detail', { site, id })
@@ -179,6 +185,12 @@ export function searchPage(params: SearchParams & { page?: number; pageSize?: nu
     page: params.page,
     pageSize: params.pageSize,
   })
+}
+
+// 预热 JVM 宿主：把 10–15s 的宿主冷启动藏到 App 启动阶段，第一次搜索直接走热路径。
+// 返回预热成功的站点 key 列表（按配置顺序，最多 VBOX_JVM_PREWARM_HOSTS 个）。
+export function jvmPrewarm() {
+  return invoke<string[]>('jvm_prewarm')
 }
 // 搜索设置（跨源搜索线程数）
 export function searchPrefs() {
@@ -681,6 +693,30 @@ export function jvmClearCache() {
   return invoke<number>('jvm_clear_cache')
 }
 
+/** 打开 JVM 宿主日志目录（logs/host-*.log 整份 stderr）。 */
+export function jvmOpenLogs() {
+  return invoke<string>('jvm_open_logs')
+}
+
+/* ---------------- Go 兼容服务（桌面替代 jar 内 GoManager/MyProxy） ---------------- */
+
+// 当前状态：是否启用/运行、端口、请求计数、已知限制
+export function goServiceStatus() {
+  return invoke<GoServiceStatus>('go_service_status')
+}
+// 启用/停用内置 Go 兼容服务（启用后监听 127.0.0.1:<port>）
+export function goServiceSetEnabled(enabled: boolean) {
+  return invoke<GoServiceStatus>('go_service_set_enabled', { enabled })
+}
+// 修改监听端口（1024-65535），保存后服务自动重启
+export function goServiceSetPort(port: number) {
+  return invoke<GoServiceStatus>('go_service_set_port', { port })
+}
+// 重启服务（端口被占用后刷新状态用）
+export function goServiceRestart() {
+  return invoke<GoServiceStatus>('go_service_restart')
+}
+
 /* ---------------- 兼容性遥测（L1，本机 spool，默认不上传）---------------- */
 
 export function telemetryStatus() {
@@ -726,6 +762,10 @@ export function windowBackdrop() {
 // 本地媒体 HTTP 地址（支持 Range，供 mpv 按需读取）
 export function localMediaUrl(path: string) {
   return invoke<string>('local_media_url', { path })
+}
+// 本机 HTTP 服务基址（封面代理 / 文件读取等 URL 拼接用；未启动时为 null）
+export function localBase() {
+  return invoke<string | null>('local_base')
 }
 
 /* ---------------- 独立播放器窗口 ---------------- */

@@ -104,6 +104,10 @@ pub fn videos(value: &Value) -> Vec<VideoItem> {
                 name,
                 cover: as_str(item.get("vod_pic")),
                 remark: as_str(item.get("vod_remarks")),
+                // TVBox 列表项语义：`action` 是按钮（点击调 spider.action），
+                // `vod_tag`（folder/cover）表示子分类导航。Android 侧见 GridFragment.onItemClick。
+                action: as_str(item.get("action")),
+                tag: as_str(item.get("vod_tag")),
             })
         })
         .collect()
@@ -325,6 +329,26 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, "7");
         assert_eq!(items[0].remark.as_deref(), Some("更新至3集"));
+    }
+
+    #[test]
+    fn normalizes_action_and_folder_tags() {
+        // TVBox 列表项语义：`action` 是按钮（点按调 spider.action），`vod_tag`
+        // 为 folder/cover 时是子分类导航（用 id 重新拉分类，不进入详情）。
+        let v: Value = serde_json::from_str(
+            r#"{"list":[
+                {"vod_id":"domains","vod_name":"选择域名","action":"切换域名"},
+                {"vod_id":"top_8888","vod_name":"排行榜","vod_tag":"folder"},
+                {"vod_id":"1","vod_name":"普通视频"}
+            ]}"#,
+        )
+        .unwrap();
+        let items = videos(&v);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].action.as_deref(), Some("切换域名"));
+        assert!(items[0].tag.is_none());
+        assert_eq!(items[1].tag.as_deref(), Some("folder"));
+        assert!(items[2].action.is_none() && items[2].tag.is_none());
     }
 
     #[test]

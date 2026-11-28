@@ -11,7 +11,6 @@ import { emit, listen } from '@tauri-apps/api/event'
 import { ElMessageBox } from 'element-plus'
 import * as api from '@/api'
 import SolarIcon from '@/components/SolarIcon.vue'
-import BlurBackdrop from '@/components/BlurBackdrop.vue'
 import PlayerPane from '@/components/PlayerPane.vue'
 import DetailHero from './components/DetailHero.vue'
 import DownloadDialog from './components/DownloadDialog.vue'
@@ -1265,7 +1264,6 @@ function goList() {
 
 <template>
   <!-- 整页模糊封面背景：铺满内容区，滚动内容浮在其上（无封面时露出页面底色） -->
-  <BlurBackdrop :cover="detail?.cover ?? null" />
   <PageScroll>
     <div class="page detail-page">
     <!-- 顶部操作条：36px 面包屑式标题（不再用白卡，避免与右侧信息栏的剧名重复） -->

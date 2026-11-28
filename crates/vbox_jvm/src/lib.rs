@@ -6,6 +6,7 @@
 //! - P0 只实现 `--probe`：验证运行时装配（java 版本、class 版本、stubs/libs 可见性）；
 //! - P1 再加 `--serve` 长驻进程、请求信封与五入口分派。
 
+pub mod cleanup;
 mod dex;
 pub mod diag;
 mod errors;
@@ -14,6 +15,8 @@ mod pool;
 pub mod shell;
 pub mod telemetry;
 pub mod shell_family;
+/// 桌面「Go 兼容服务」：把 jar 载荷生成的 /proxyurl/<token> 还原成 302 CDN 地址。
+pub mod proxyurl;
 mod proto;
 mod runtime;
 

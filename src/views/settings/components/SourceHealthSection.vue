@@ -1,6 +1,6 @@
 <!-- 设置页 · 源健康：站点/线路连续失败记录（变灰禁用来源、可手动重置） -->
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref } from 'vue'
 import SolarIcon from '@/components/SolarIcon.vue'
 import HintBar from '@/components/HintBar.vue'
 import * as api from '@/api'
@@ -22,6 +22,32 @@ const error = ref('')
 
 const disabledCount = computed(() => items.value.filter((item) => item.disabled).length)
 
+/** 失败原因默认折叠 4 行（栈/长 URL 很占高度），只有实际被截断的行才显示「展开全部」 */
+const expandedErrors = ref<Set<string>>(new Set())
+const errorOverflow = ref<Set<string>>(new Set())
+function toggleError(item: SourceHealth) {
+  const key = itemKey(item)
+  const next = new Set(expandedErrors.value)
+  if (next.has(key)) next.delete(key)
+  else next.add(key)
+  expandedErrors.value = next
+}
+function isErrorExpandable(item: SourceHealth) {
+  return errorOverflow.value.has(itemKey(item))
+}
+/** 布局后实测哪些错误文案被 4 行截断（CSS line-clamp 不提供 overflow 信号） */
+async function measureErrorOverflow() {
+  await nextTick()
+  const next = new Set<string>()
+  for (const row of Array.from(document.querySelectorAll<HTMLElement>('.health-row'))) {
+    const key = row.dataset.key || ''
+    if (!key || expandedErrors.value.has(key)) continue
+    const err = row.querySelector<HTMLElement>('.health-error')
+    if (err && err.scrollHeight > err.clientHeight + 1) next.add(key)
+  }
+  errorOverflow.value = next
+}
+
 async function load() {
   if (api.demoMode) return
   loading.value = true
@@ -37,6 +63,7 @@ async function load() {
     codeStats.value = nextStats
     recentEvents.value = nextEvents
     dailyStats.value = nextDaily
+    void measureErrorOverflow()
   } catch (e) {
     error.value = api.formatError(e)
   } finally {
@@ -97,7 +124,8 @@ onMounted(() => {
 </script>
 
 <template>
-  <section class="settings-section" aria-labelledby="settings-source-health">
+  <section class="settings-cards" aria-labelledby="settings-source-health">
+    <div class="settings-card panel">
     <header class="section-head">
       <div class="section-head-text">
         <h2 id="settings-source-health" class="section-title">源健康</h2>
@@ -120,9 +148,9 @@ onMounted(() => {
       暂无失败记录。源请求失败会自动记录，连续失败达到阈值后会在点播页变灰并自动切换。
     </p>
 
-    <el-scrollbar v-else-if="items.length" class="health-scroll" max-height="360px">
+    <el-scrollbar v-else-if="items.length" class="health-scroll" max-height="520px">
       <ul class="health-list" aria-label="源健康记录">
-        <li v-for="item in items" :key="itemKey(item)" class="health-row">
+        <li v-for="item in items" :key="itemKey(item)" :data-key="itemKey(item)" class="health-row">
           <div class="health-main">
             <div class="health-title-line">
               <span class="health-kind">{{ kindLabel(item) }}</span>
@@ -138,18 +166,34 @@ onMounted(() => {
               连续失败 <strong>{{ item.failures }}</strong> 次 · 累计 {{ item.totalFailures }} 次 ·
               {{ formatRelativeTime(item.updatedAt) }}
             </p>
-            <p v-if="item.lastError" class="health-error ellipsis-1" :title="item.lastError">
-              最近错误：{{ errorText(item.lastError) }}
-            </p>
+            <div v-if="item.lastError" class="health-error-wrap">
+              <p
+                class="health-error"
+                :class="{ 'is-expanded': expandedErrors.has(itemKey(item)) }"
+              >
+                <span class="health-error-label">最近错误</span>{{ errorText(item.lastError) }}
+              </p>
+              <button
+                v-if="isErrorExpandable(item)"
+                type="button"
+                class="health-error-toggle"
+                @click="toggleError(item)"
+              >
+                {{ expandedErrors.has(itemKey(item)) ? '收起' : '展开全部' }}
+              </button>
+            </div>
           </div>
-          <el-button
-            :loading="resettingKey === itemKey(item)"
-            :disabled="api.demoMode || item.failures === 0"
-            @click="resetOne(item)"
-          >
-            <template #icon><SolarIcon name="restart" /></template>
-            重置
-          </el-button>
+          <div class="health-actions">
+            <el-button
+              size="small"
+              :loading="resettingKey === itemKey(item)"
+              :disabled="api.demoMode || item.failures === 0"
+              @click="resetOne(item)"
+            >
+              <template #icon><SolarIcon name="restart" /></template>
+              重置
+            </el-button>
+          </div>
         </li>
       </ul>
     </el-scrollbar>
@@ -157,10 +201,14 @@ onMounted(() => {
     <p v-if="disabledCount > 0" class="health-note">
       当前有 {{ disabledCount }} 个源因连续失败被禁用；点播页会自动跳过它们。
     </p>
+    </div>
 
-    <div v-if="dailyStats.length" class="health-daily">
-      <p class="health-codes-title">近 7 天成败</p>
-      <ul class="health-daily-list">
+    <div class="health-stats-grid">
+
+      <div v-if="dailyStats.length" class="settings-card panel">
+        <header class="health-stat-head"><SolarIcon name="chart-2" :size="15" /><span>近 7 天成败</span></header>
+        <el-scrollbar class="health-stat-scroll" max-height="200px">
+        <ul class="health-daily-list">
         <li v-for="item in dailyStats" :key="item.day" class="health-daily-row">
           <span class="health-daily-day">{{ dayLabel(item.day) }}</span>
           <span class="health-daily-track" :style="{ width: dailyBarWidth(item) }">
@@ -170,32 +218,38 @@ onMounted(() => {
           <span class="health-daily-meta">成功 {{ item.ok }} · 失败 {{ item.fail }}</span>
         </li>
       </ul>
+      </el-scrollbar>
     </div>
 
-    <div v-if="recentEvents.length" class="health-events">
-      <p class="health-codes-title">最近失败事件</p>
-      <ul class="health-event-list">
+      <div v-if="recentEvents.length" class="settings-card panel">
+        <header class="health-stat-head"><SolarIcon name="danger-triangle" :size="15" /><span>最近失败事件</span></header>
+        <el-scrollbar class="health-stat-scroll" max-height="200px">
+        <ul class="health-event-list">
         <li v-for="(event, index) in recentEvents.slice(0, 6)" :key="`${event.createdAt}-${index}`" class="health-event-row">
           <span class="health-event-time">{{ formatRelativeTime(event.createdAt) }}</span>
           <span class="health-event-name ellipsis-1" :title="event.key">{{ event.label || event.key }}</span>
           <span class="health-event-code" :title="event.message ? errorText(event.message) : (event.code ?? '')">{{ event.code ? codeLabel(event.code) : '未识别' }}</span>
         </li>
       </ul>
+      </el-scrollbar>
     </div>
 
-    <div v-if="codeStats.length" class="health-codes">
-      <p class="health-codes-title">错误码分布（最近一次失败）</p>
-      <ul class="health-code-list">
+      <div v-if="codeStats.length" class="settings-card panel health-codes-card">
+        <header class="health-stat-head"><SolarIcon name="code-square" :size="15" /><span>错误码分布</span><span class="health-stat-hint">最近一次失败</span></header>
+        <el-scrollbar class="health-stat-scroll" max-height="152px">
+        <ul class="health-code-list">
         <li v-for="stat in codeStats" :key="stat.code" class="health-code-row">
           <span class="health-code-name" :title="codeAction(stat.code)">{{ codeLabel(stat.code) }}</span>
           <span class="health-code-meta">{{ stat.sources }} 个源 · 累计 {{ stat.failures }} 次</span>
         </li>
       </ul>
+      </el-scrollbar>
     </div>
 
-    <div v-if="apiFailures.length" class="health-api">
-      <p class="health-codes-title">Top 失败来源（按 api）</p>
-      <ul class="health-api-list">
+      <div v-if="apiFailures.length" class="settings-card panel health-api-card">
+        <header class="health-stat-head"><SolarIcon name="ranking" :size="15" /><span>Top 失败来源</span><span class="health-stat-hint">按 api</span></header>
+        <el-scrollbar class="health-stat-scroll" max-height="224px">
+        <ul class="health-api-list">
         <li v-for="stat in apiFailures" :key="stat.api" class="health-api-row">
           <span class="health-api-name ellipsis-1" :title="stat.api">{{ stat.api }}</span>
           <span class="health-api-meta">
@@ -208,6 +262,8 @@ onMounted(() => {
           >{{ codeLabel(stat.lastCode) }}</span>
         </li>
       </ul>
+      </el-scrollbar>
+    </div>
     </div>
   </section>
 </template>
@@ -219,10 +275,45 @@ onMounted(() => {
   color: var(--text-muted);
 }
 
-.health-daily {
-  margin-top: var(--space-3);
-  padding-top: var(--space-2);
-  border-top: 1px dashed var(--border-lighter);
+.health-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+
+@media (max-width: 1100px) {
+  .health-stats-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.health-codes-card,
+.health-api-card {
+  grid-column: 1 / -1;
+}
+
+.health-stat-scroll {
+  width: 100%;
+}
+
+.health-stat-scroll :deep(.el-scrollbar__wrap) {
+  padding-right: 2px;
+}
+
+.health-stat-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0 0 var(--space-2);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.health-stat-hint {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-faint);
 }
 
 .health-daily-list {
@@ -338,8 +429,9 @@ onMounted(() => {
   align-items: center;
   gap: var(--space-2);
   padding: 2px var(--space-2);
+  border: 1px solid var(--border-lighter);
   border-radius: var(--radius-sm);
-  background: var(--surface-3);
+  background: transparent;
   font-size: 12px;
 }
 
@@ -359,21 +451,26 @@ onMounted(() => {
 .health-list {
   display: flex;
   flex-direction: column;
-  gap: var(--space-2);
   margin: 0;
   padding: 0;
   list-style: none;
+  border-top: 1px solid var(--border-lighter);
 }
 
 .health-row {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: var(--space-3);
-  padding: var(--space-2) var(--space-3);
+  padding: 10px 10px 10px 2px;
   border: 0;
-  border-radius: var(--radius-md);
-  background: var(--surface-inset);
+  border-bottom: 1px solid var(--border-lighter);
+  border-radius: 0;
+  background: transparent;
+}
+
+.health-row:hover {
+  background: var(--fill-1);
 }
 
 .health-main {
@@ -392,11 +489,8 @@ onMounted(() => {
 
 .health-kind {
   flex-shrink: 0;
-  padding: 0 var(--space-1);
-  border-radius: var(--radius-sm);
-  background: var(--surface-3);
   font-size: 11px;
-  color: var(--text-muted);
+  color: var(--text-faint);
 }
 
 .health-name {
@@ -406,20 +500,18 @@ onMounted(() => {
 }
 
 .health-badge {
-  padding: 3px;
-  border-radius: var(--radius-sm);
+  flex-shrink: 0;
+  padding: 0;
   font-size: 11px;
-  line-height: 1;
+  line-height: 1.4;
 }
 
 .health-badge.is-disabled {
   color: var(--danger);
-  background: color-mix(in srgb, var(--danger) 12%, transparent);
 }
 
 .health-badge.is-ok {
-  color: var(--success);
-  background: color-mix(in srgb, var(--success) 12%, transparent);
+  color: var(--text-muted);
 }
 
 .health-meta {
@@ -428,10 +520,54 @@ onMounted(() => {
   color: var(--text-muted);
 }
 
+.health-actions {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  padding-top: 2px;
+}
+
+.health-error-wrap {
+  min-width: 0;
+  margin-top: 2px;
+}
+
 .health-error {
   margin: 0;
   font-size: 11.5px;
+  line-height: 1.55;
   color: var(--danger);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  overflow: hidden;
+}
+
+.health-error.is-expanded {
+  display: block;
+  -webkit-line-clamp: unset;
+  overflow: visible;
+}
+
+.health-error-label {
+  margin-right: 4px;
+  color: var(--text-muted);
+}
+
+.health-error-toggle {
+  margin-top: 2px;
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: 11.5px;
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.health-error-toggle:hover {
+  text-decoration: underline;
 }
 
 .health-note {
@@ -447,12 +583,18 @@ onMounted(() => {
 }
 
 .health-api-list {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 2px var(--space-4);
   margin: 0;
   padding: 0;
   list-style: none;
+}
+
+@media (max-width: 1080px) {
+  .health-api-list {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .health-api-row {
@@ -471,13 +613,15 @@ onMounted(() => {
 }
 
 .health-api-meta {
-  flex-shrink: 0;
+  flex: 0 0 150px;
   color: var(--text-muted);
+  text-align: right;
 }
 
 .health-api-code {
-  flex-shrink: 0;
+  flex: 0 0 132px;
   padding: 1px 5px;
+  text-align: center;
   border-radius: var(--radius-sm);
   color: var(--warning, #f59e0b);
   background: color-mix(in srgb, var(--warning, #f59e0b) 12%, transparent);

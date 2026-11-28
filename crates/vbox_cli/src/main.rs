@@ -198,6 +198,22 @@ enum Cmd {
         #[arg(long)]
         warm: bool,
     },
+    /// 在同一个常驻宿主里按脚本顺序多次调用（配置中心等「action → 弹窗 → 回填」交互验证）
+    #[command(name = "jvm-script")]
+    JvmScript {
+        /// 蜘蛛 jar（可重复；多个 jar 由同一宿主加载）
+        #[arg(long = "jar", required = true)]
+        jars: Vec<String>,
+        /// 蜘蛛类全名（脚本里所有行共用）
+        #[arg(long)]
+        class: String,
+        /// 脚本文件：每行 `ext<TAB>method<TAB>arg0<TAB>arg1...`；空行与 # 开头跳过
+        #[arg(long)]
+        file: String,
+        /// 单次调用超时（秒）
+        #[arg(long, default_value_t = 30)]
+        timeout: u64,
+    },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -310,6 +326,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Cmd::JvmCall { jars, class, method, ext, filter, page, extend, ids, keyword, flag, vid, vip_flags, timeout, warm } => {
             jvm_call(jvm_call_args(jars, class, method, ext, filter, page, extend, ids, keyword, flag, vid, vip_flags, timeout, warm))?;
+        }
+        Cmd::JvmScript { jars, class, file, timeout } => {
+            jvm_script(&jars, &class, &file, timeout)?;
         }
     }
     Ok(())
@@ -738,6 +757,29 @@ fn jvm_call(a: JvmCallArgs) -> Result<(), Box<dyn std::error::Error>> {
         "searchContent" => vbox_jvm::Call::search_content(a.class.clone(), &a.ext, &a.keyword, "1"),
         "playerContent" => vbox_jvm::Call::player_content(a.class.clone(), &a.ext, &a.flag, &a.vid, &vips),
         "liveContent" => vbox_jvm::Call::new(a.class.clone(), "liveContent", vec![a.ext.clone(), a.vid.clone()]),
+        // action(String)：配置中心/网盘登录等交互入口（args = [ext, action]）
+        "action" => vbox_jvm::Call::new(a.class.clone(), "action", vec![a.ext.clone(), a.vid.clone()]),
+        // 桌面 UI 事件桥（android.app.UiEvents）：同一宿主内先 action 再取事件再回填；跨进程不保留
+        "__ui__" => vbox_jvm::Call::new(a.class.clone(), "__ui__", vec![a.ext.clone()]),
+        "__uiClear__" => vbox_jvm::Call::new(a.class.clone(), "__uiClear__", vec![a.ext.clone()]),
+        // 点击自绘弹窗节点：args = [ext, id, index]（--vid=id、--flag=节点下标）
+        "__uiClick__" => vbox_jvm::Call::new(
+            a.class.clone(),
+            "__uiClick__",
+            vec![a.ext.clone(), a.vid.clone(), a.flag.clone()],
+        ),
+        // 给自绘弹窗输入框填值：args = [ext, id, index, text]
+        "__uiFill__" => vbox_jvm::Call::new(
+            a.class.clone(),
+            "__uiFill__",
+            vec![a.ext.clone(), a.vid.clone(), a.flag.clone(), a.page.clone()],
+        ),
+        // args = [ext, id, text, which]：--vid=id、--flag=文本、--page=which
+        "__uiInput__" => vbox_jvm::Call::new(
+            a.class.clone(),
+            "__uiInput__",
+            vec![a.ext.clone(), a.vid.clone(), a.flag.clone(), a.page.clone()],
+        ),
         other => return Err(format!("不支持的方法：{other}").into()),
     };
     let reply = host.call(&call, Duration::from_secs(a.timeout))?;
@@ -764,3 +806,78 @@ fn jvm_call(a: JvmCallArgs) -> Result<(), Box<dyn std::error::Error>> {
     host.shutdown(Duration::from_secs(5));
     Ok(())
 }
+
+/// `jvm-script`：一个常驻宿主内按脚本顺序多次调用。
+///
+/// 用于验证「配置中心」这类有状态的交互：蜘蛛 action("login") 弹出 AlertDialog（stub 记录事件），
+/// 宿主侧 __ui__ 取事件、__uiInput__ 回填输入并回调 listener，配置真正写盘后可继续下一个 action。
+/// 每行格式：`ext<TAB>method<TAB>arg0<TAB>arg1...`；空行和 # 开头跳过。
+fn jvm_script(
+    jars: &[String],
+    class: &str,
+    file: &str,
+    timeout: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::time::Duration;
+
+    let rt = vbox_jvm::Runtime::locate().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "找不到 JVM 运行时：先跑 `node scripts/build-jvm.mjs` 与 `scripts/fetch-jre.ps1`",
+        )
+    })?;
+    let jar_paths: Vec<std::path::PathBuf> = jars.iter().map(std::path::PathBuf::from).collect();
+    let mut opts = vbox_jvm::HostOptions::new(jar_paths).with_timeout(Duration::from_secs(timeout));
+    if let Ok(v) = std::env::var("VBOX_JVM_ARGS") {
+        opts.extra_jvm_args.extend(v.split_whitespace().map(|s| s.to_string()));
+    }
+    if let Ok(v) = std::env::var("VBOX_JVM_HEAP_MB") {
+        if let Ok(mb) = v.trim().parse::<u32>() {
+            opts.heap_mb = mb;
+        }
+    }
+    let script = std::fs::read_to_string(file)?;
+    let started = std::time::Instant::now();
+    let mut host = vbox_jvm::HostProcess::spawn(&rt, &opts)?;
+    println!(
+        "宿主启动: {} ms（pp={:?}）",
+        started.elapsed().as_millis(),
+        host.pp()
+    );
+
+    let mut i = 0usize;
+    for raw in script.lines() {
+        let line = raw.trim_end_matches(['\r', '\n']);
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split('\t');
+        let ext = parts.next().unwrap_or("");
+        let method = parts.next().unwrap_or("");
+        let mut args: Vec<String> = vec![ext.to_string()];
+        for a in parts {
+            args.push(a.to_string());
+        }
+        let call = vbox_jvm::Call::new(class, method, args);
+        let reply = host.call(&call, Duration::from_secs(timeout))?;
+        let data: serde_json::Value = serde_json::from_str(&reply.data)
+            .unwrap_or_else(|_| serde_json::Value::String(reply.data.clone()));
+        let out = serde_json::json!({
+            "i": i,
+            "ext": ext,
+            "method": method,
+            "ok": reply.ok,
+            "ms": reply.elapsed.as_millis() as u64,
+            "code": reply.code,
+            "data": data,
+        });
+        println!("{}", serde_json::to_string(&out)?);
+        i += 1;
+    }
+    if let Some(inner) = host.harvest_payload() {
+        println!("已自动安装内层载荷：{}", inner.display());
+    }
+    host.shutdown(Duration::from_secs(5));
+    Ok(())
+}
+
