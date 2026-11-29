@@ -249,7 +249,7 @@ onUnmounted(() => {
           <template #icon><SolarIcon name="download" /></template>
           {{ provisioning ? '正在集成…' : '一键下载并集成' }}
         </el-button>
-        <el-button :loading="loading" :disabled="api.demoMode" @click="refresh">
+        <el-button text :loading="loading" :disabled="api.demoMode" @click="refresh">
           <template #icon><SolarIcon name="refresh" /></template>
           重新检测
         </el-button>
@@ -277,7 +277,7 @@ onUnmounted(() => {
         <template #icon><SolarIcon name="check-circle" /></template>
         保存并检测
       </el-button>
-      <el-button :disabled="saving || api.demoMode" @click="resetAuto">
+      <el-button text :disabled="saving || api.demoMode" @click="resetAuto">
         <template #icon><SolarIcon name="restart" /></template>
         自动
       </el-button>

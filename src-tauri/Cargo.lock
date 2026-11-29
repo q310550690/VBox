@@ -5659,6 +5659,8 @@ dependencies = [
  "vbox_core",
  "vbox_jvm",
  "vbox_player",
+ "vbox_session",
+ "vbox_video",
  "webview2-com",
  "window-vibrancy 0.6.0",
  "windows-core",
@@ -5721,6 +5723,14 @@ dependencies = [
  "serde",
  "thiserror 1.0.69",
 ]
+
+[[package]]
+name = "vbox_session"
+version = "0.1.2"
+
+[[package]]
+name = "vbox_video"
+version = "0.1.2"
 
 [[package]]
 name = "vcpkg"

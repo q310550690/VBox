@@ -33,6 +33,7 @@ import type {
   HistorySettings,
   FfmpegProvisionProgress,
   FfmpegStatus,
+  JvmPrepareReport,
   LiveGroup,
   LiveSource,
   LoadedConfig,
@@ -1249,6 +1250,23 @@ export const jvmClearCache = core.jvmClearCache
 export const jvmOpenLogs = core.jvmOpenLogs
 export const jvmConvertProgress = core.jvmConvertProgress
 
+/** 订阅准备进度（准备期间轮询；没有任务时返回上次结果） */
+export const jvmPrepareProgress = core.jvmPrepareProgress
+
+/**
+ * 手动触发「订阅准备」：下载/转换 jar、安装加固壳载荷、把宿主拉进池。
+ *
+ * 与配置加载/切换线路后的后台任务是同一个流程（核心侧幂等）；失败返回 null（不打扰用户）。
+ */
+export async function jvmPrepare(): Promise<JvmPrepareReport | null> {
+  if (!isTauri) return null
+  try {
+    return await core.jvmPrepare()
+  } catch {
+    return null
+  }
+}
+
 /* ---------------- Go 兼容服务（桌面替代 jar 内 GoManager/MyProxy）---------------- */
 
 export const goServiceStatus = core.goServiceStatus
@@ -1317,12 +1335,46 @@ export interface PlayerWindowRequest {
   cover?: string
   /** 单片「播放时自动保存」开关当前状态 */
   autoSave?: boolean
+  /** 冷启动入场矩形（屏幕物理像素） */
+  originRect?: { x: number; y: number; width: number; height: number }
+  /** 打开后落到哪个形态：window / pip / fullscreen */
+  stageMode?: 'window' | 'pip' | 'fullscreen'
 }
 
 /** 在独立窗口播放视频（Rust 负责建窗/切换渲染目标；浏览器预览 no-op） */
 export async function playerWindowOpen(request: PlayerWindowRequest): Promise<void> {
   if (!isTauri) return
   await core.playerWindowOpen(request)
+}
+
+/** 独立窗口形态：普通 / PiP / 全屏（同一个窗口，只改几何，不重建播放器） */
+export type StageMode = core.StageMode
+
+export interface StageState {
+  mode: StageMode
+  retention: string
+  hasWindow: boolean
+}
+
+export async function playerWindowSetMode(mode: StageMode): Promise<StageMode | null> {
+  if (!isTauri) return null
+  return core.playerWindowSetMode(mode)
+}
+
+export async function playerWindowSettle(): Promise<void> {
+  if (!isTauri) return
+  await core.playerWindowSettle()
+}
+
+export async function playerStageState(): Promise<StageState | null> {
+  if (!isTauri) return null
+  return core.playerStageState()
+}
+
+/** 页面完成卸载后的确认（后端据此才销毁独立窗口） */
+export async function playerStageReleaseAck(): Promise<void> {
+  if (!isTauri) return
+  await core.playerStageReleaseAck()
 }
 
 /** 独立播放器窗口页面加载后取走待播请求 */

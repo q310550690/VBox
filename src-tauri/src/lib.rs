@@ -21,6 +21,7 @@ mod menu;
 mod pan_credentials;
 mod playback_cache;
 mod player;
+mod player_host;
 mod player_prefs;
 mod plugins;
 mod progress;
@@ -253,6 +254,7 @@ pub fn run() {
             commands::search,
             commands::search_page,
             commands::jvm_prewarm,
+            commands::jvm_prepare,
             commands::local_media_url,
             commands::local_base,
             commands::resolve,
@@ -262,6 +264,7 @@ pub fn run() {
             commands::jvm_status,
             commands::jvm_clear_cache,
             commands::jvm_convert_progress,
+            commands::jvm_prepare_progress,
             // Go 兼容服务（桌面替代 jar 内 GoManager/MyProxy 的本地 proxyurl 服务）
             go_service::go_service_status,
             go_service::go_service_set_enabled,
@@ -354,6 +357,10 @@ pub fn run() {
             player::player_set_rect,
             player::player_set_visible,
             player::player_state,
+            player_host::player_stage_state,
+            player_host::player_window_set_mode,
+            player_host::player_window_settle,
+            player_host::player_stage_release_ack,
             player_prefs::player_prefs,
             player_prefs::player_set_prefs,
             playback_cache::playback_cache_prefs,

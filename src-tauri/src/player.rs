@@ -19,7 +19,7 @@
 //! - 事件线程 5Hz 轮询属性 → `player-state` 事件。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tauri::{AppHandle, Emitter, Manager};
@@ -27,6 +27,8 @@ use vbox_player::{Player, PlayerOptions, PlayerSnapshot, RenderTarget, StateCall
 
 /// 「保存本集」任务是否在跑 / 是否被用户暂停
 static SAVE_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// 独立播放器窗口隐藏代际号：每次弹出 +1，用于取消「保留 5 分钟后释放」计时器。
+static STAGE_HIDE_GEN: AtomicU64 = AtomicU64::new(0);
 static SAVE_CONTROL: std::sync::OnceLock<crate::hls_proxy::ExportControl> =
     std::sync::OnceLock::new();
 
@@ -86,7 +88,8 @@ pub struct PlayerHub {
     /// 挂起的 mpv 实例及其渲染目标：切换渲染目标时旧实例的目标窗口仍存活，
     /// `terminate_destroy` 会一直等该窗口释放 VO（实测「切集命令永不返回」），
     /// 只能停用挂起、切回该窗口时复用，绝不能同步销毁（会卡死调用方/事件循环）。
-    parked: Mutex<Option<(Arc<Player>, String)>>,
+    /// 按目标窗口分别挂起（主窗内嵌 / 独立播放器窗各一份），两边来回切时都能直接复用。
+    parked: Mutex<HashMap<String, Arc<Player>>>,
 }
 
 impl Default for PlayerHub {
@@ -103,7 +106,7 @@ impl Default for PlayerHub {
             created_target: Mutex::new(None),
             window_pending: Mutex::new(None),
             window_build_lock: Mutex::new(()),
-            parked: Mutex::new(None),
+            parked: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -176,27 +179,23 @@ impl PlayerHub {
     }
 
     /// 挂起实例（停用不销毁）：其渲染目标窗口仍存活时 `terminate_destroy` 会卡死，
-    /// 只能等回到该窗口时复用。挂起位非空时返回 Err(该实例) 由调用方后台处置——
-    /// 不顶替已有挂起实例（它可能是下一个目标等待复用的唯一副本）。
+    /// 只能等回到该窗口时复用。同一目标已有挂起实例时返回 Err(该实例) 由调用方处置。
     fn park_player(&self, player: Arc<Player>, target: String) -> Result<(), Arc<Player>> {
         let mut guard = self.parked.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_some() {
+        if guard.contains_key(&target) {
             Err(player)
         } else {
-            *guard = Some((player, target));
+            guard.insert(target, player);
             Ok(())
         }
     }
 
     /// 取出与指定渲染目标匹配的挂起实例（不匹配则保留原样）。
     fn take_parked(&self, target: &str) -> Option<Arc<Player>> {
-        let mut guard = self.parked.lock().unwrap_or_else(|e| e.into_inner());
-        let matches = guard.as_ref().map_or(false, |(_, t)| t == target);
-        if matches {
-            guard.take().map(|(player, _)| player)
-        } else {
-            None
-        }
+        self.parked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(target)
     }
 
     /// 记录当前 HLS 代理会话（供 player_close / 换集时清理）。
@@ -423,14 +422,21 @@ fn apply_margins(app: &AppHandle, hub: &PlayerHub) {
     let Ok(size) = window.inner_size() else {
         return;
     };
-    let width = size.width.max(1) as f64;
-    let height = size.height.max(1) as f64;
+    let width = size.width.max(1);
+    let height = size.height.max(1);
     let (x, y, w, h) = hub.current_rect();
-    let left = (x as f64 / width).clamp(0.0, 1.0);
-    let top = (y as f64 / height).clamp(0.0, 1.0);
-    let right = (1.0 - (x as f64 + w as f64) / width).clamp(0.0, 1.0);
-    let bottom = (1.0 - (y as f64 + h as f64) / height).clamp(0.0, 1.0);
-    player.set_video_margins(left, top, right, bottom);
+    // 几何换算统一收敛到 vbox_video::rect（含越界裁剪与除零保护），平台无关、可单测。
+    let margins = vbox_video::rect::margins_for(
+        vbox_video::rect::RectPx {
+            x,
+            y,
+            w: w.max(1) as u32,
+            h: h.max(1) as u32,
+        },
+        width,
+        height,
+    );
+    player.set_video_margins(margins.left, margins.top, margins.right, margins.bottom);
 }
 
 /* ---------------- Tauri 命令 ---------------- */
@@ -472,7 +478,11 @@ pub async fn player_open(
                     .created_target()
                     .unwrap_or_else(|| target_label.clone());
                 let _taken = hub_state.take_player();
-                let _ = old.stop();
+                // 只暂停 + 静音，不 stop：保留解码器与最后一帧，
+                // 切回该窗口时可以直接复用（再次 loadfile 也不会先黑一帧）。
+                // 同时避免两个会话同时出声。
+                let _ = old.pause();
+                let _ = old.set_mute(true);
                 if let Err(doomed) = hub_state.park_player(old, old_target) {
                     std::thread::spawn(move || {
                         let _ = doomed.stop();
@@ -483,6 +493,8 @@ pub async fn player_open(
             // 该目标此前挂起的实例（如独立窗口关闭后回主窗内嵌）直接复用
             if let Some(parked) = hub_state.take_parked(&target_label) {
                 hub_state.set_player(Arc::clone(&parked));
+                // 挂起时被静音；回到该窗口后恢复出声（音量在下方统一重新应用）
+                let _ = parked.set_mute(false);
                 parked
             } else {
             let callback = app.state::<PlayerHub>().state_callback(app.clone());
@@ -612,6 +624,12 @@ pub async fn player_open(
     .map_err(|e| format!("打开媒体任务失败: {e}"))?
     .map_err(|e| e.to_string())?;
 
+    // 关键：复用的挂起实例（收回内嵌 / 从隐藏状态重新弹出）pause 属性仍是上一轮的 true，
+    // loadfile 不会自动解除暂停，表现就是「回来了但停在暂停」。这里显式恢复播放。
+    if let Err(err) = player.play() {
+        crate::logs::push("warn", format!("打开媒体后恢复播放失败：{err}"));
+    }
+
     // 起播后再应用上次音量/倍速，保证不被 open() 内部的重置覆盖。
     // 失败记录到运行日志，避免「音量记忆丢失」这类问题无迹可查（#8）。
     if let Err(err) = player.set_volume(prefs.volume) {
@@ -665,6 +683,23 @@ pub struct PlayerWindowRequest {
     pub cover: Option<String>,
     /// 单片「播放时自动保存」开关当前状态
     pub auto_save: Option<bool>,
+    /// 冷启动入场矩形（屏幕物理像素）：由详情页按内嵌孔位计算。
+    /// 有值时窗口先出现在这个位置，前端首帧就绪后调用 `player_window_settle` 动画到目标形态，
+    /// 把建窗 + 建会话的 300–800ms 藏在「窗口从视频位置长出来」的过程里。
+    pub origin_rect: Option<StageOrigin>,
+    /// 打开后落到哪个形态：window（默认）/ pip / fullscreen。
+    /// 详情页的「小窗播放」直接传 pip，窗口不再先放大再缩小。
+    pub stage_mode: Option<String>,
+}
+
+/// stage 窗口入场矩形（屏幕物理像素）。
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StageOrigin {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// 在独立窗口里打开视频：创建/复用播放器窗口，并把 mpv 渲染目标切到该窗口。
@@ -677,6 +712,20 @@ pub async fn player_window_open(
         return Err("播放地址为空".to_string());
     }
     let hub = app.state::<PlayerHub>();
+    // 每次弹出都推进代际号：取消「保留 5 分钟」计时器与延迟销毁，避免误伤新窗口。
+    STAGE_HIDE_GEN.fetch_add(1, Ordering::SeqCst);
+    // 期望形态：详情页的「小窗播放」直接 pip；缺省时首次打开用普通窗口，
+    // 之后切集 / 重新请求保持当前形态（pending=None）。
+    let requested = request
+        .stage_mode
+        .as_deref()
+        .and_then(crate::player_host::StageMode::parse);
+    let window_exists = app.get_webview_window(PLAYER_WINDOW_LABEL).is_some();
+    crate::player_host::remember_pending_mode(match requested {
+        Some(mode) => Some(mode),
+        None if !window_exists => Some(crate::player_host::StageMode::Window),
+        None => None,
+    });
     // 注意：这里不再无条件 stop + drop 旧 mpv 实例。
     // 旧实现会在「窗口已存在（切集）」路径上销毁 Player，而 mpv 的 terminate_destroy 在
     // 该窗口仍持有 VO 时可能阻塞，导致整个命令永远不返回（表现为切集没反应、IPC 卡死）。
@@ -694,54 +743,89 @@ pub async fn player_window_open(
         *guard = Some(request.clone());
     }
     if app.get_webview_window(PLAYER_WINDOW_LABEL).is_none() {
-        let window = tauri::WebviewWindowBuilder::new(
+        // 冷启动：优先从详情页上报的内嵌孔位「长出来」，避免先闪一个居中的空窗口。
+        let scale = app
+            .get_webview_window("main")
+            .and_then(|window| window.scale_factor().ok())
+            .unwrap_or(1.0);
+        let mut builder = tauri::WebviewWindowBuilder::new(
             &app,
             PLAYER_WINDOW_LABEL,
             tauri::WebviewUrl::App("index.html#/player-window".into()),
         )
         .title("VBox 播放器")
-        .inner_size(1280.0, 720.0)
-        .min_inner_size(640.0, 360.0)
         .transparent(true)
-        .center()
-        .build()
-        .map_err(|e| format!("创建播放器窗口失败: {e}"))?;
+        .min_inner_size(320.0, 180.0);
+        match request.origin_rect {
+            Some(rect) if rect.width > 0 && rect.height > 0 => {
+                crate::player_host::remember_origin(Some(crate::player_host::Frame {
+                    x: rect.x,
+                    y: rect.y,
+                    w: rect.width,
+                    h: rect.height,
+                }));
+                builder = builder
+                    .inner_size(
+                        (rect.width as f64 / scale).max(160.0),
+                        (rect.height as f64 / scale).max(90.0),
+                    )
+                    .position(rect.x as f64 / scale, rect.y as f64 / scale);
+            }
+            _ => {
+                crate::player_host::remember_origin(None);
+                builder = builder.inner_size(1280.0, 720.0).center();
+            }
+        }
+        // 小窗：创建时就不要标题栏/置顶/隐藏任务栏，避免先闪一下带边框的大窗再缩。
+        if requested == Some(crate::player_host::StageMode::Pip) {
+            builder = builder
+                .decorations(false)
+                .resizable(false)
+                .always_on_top(true)
+                .skip_taskbar(true);
+        }
+        let window = builder
+            .build()
+            .map_err(|e| format!("创建播放器窗口失败: {e}"))?;
         let _ = window.set_focus();
         let handle = app.clone();
         window.on_window_event(move |event| {
-            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
-                // CloseRequested 同步跑在事件循环线程上，而窗口销毁要等本 handler 返回。
-                // mpv 的 stop / terminate_destroy 在窗口仍持有 VO 时会阻塞（见上方注释），
-                // 同步销毁会「窗口等 handler、mpv 等窗口」互锁：点关闭卡死整个应用、窗口关不掉。
-                // 因此这里只做不会阻塞的簿记（摘槽 / 复位标签 / 复位状态——都不触发 Player::drop），
-                // 把 stop 与销毁丢到后台线程：handler 立即返回 → 窗口先销毁 → VO 释放 → mpv 才退出。
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                // 不销毁窗口：保留 WebView 和 mpv 的渲染目标（HWND），下次弹窗直接复用，
+                // 切换内嵌/弹窗不再重建 mpv。隐藏 + 挂起当前实例即可。
+                api.prevent_close();
                 let hub = handle.state::<PlayerHub>();
-                // take_player：锁内只摘引用、不触发 Player::drop（terminate_destroy
-                // 会等窗口 VO 释放）；stop + Arc 归零交给后台线程。
-                // 仅回收挂在本窗口上的实例：若窗口还没起播（槽里是主窗内嵌实例），
-                // 留着复用，避免在主窗仍存活时丢后台销毁（线程永久阻塞）。
+                let position = hub.snapshot().position_sec;
                 let retiring = if hub.created_target().as_deref() == Some(PLAYER_WINDOW_LABEL) {
                     hub.take_player()
                 } else {
                     None
                 };
                 hub.set_target_label("main");
+                if let Some(id) = hub.take_hls_session() {
+                    finalize_hls_session(&handle, id);
+                }
                 let _ = hub.take_autosave();
                 hub.apply_state(&handle, PlayerSnapshot::default());
-                if let Some(player) = retiring {
-                    std::thread::spawn(move || {
-                        let _ = player.stop();
-                        // Arc 在此归零 → Player::drop → join 事件线程 + terminate_destroy
-                        // （后台线程，不再挡事件循环）
-                    });
-                }
-                // 通知主窗：独立窗口已关，详情页复位「已弹出」标记，后续切集回到内嵌播放
-                let _ = handle.emit("player-window-closed", ());
+                finish_stage_hide(&handle, &hub, retiring, position);
             }
         });
     } else {
-        // 窗口已存在（例如切集）：先把可能被最小化/遮挡的窗口拉回前台，
-        // 再把新请求广播给播放器窗口页面。
+        // 窗口已存在（例如切集 / 从隐藏状态重新弹出）：请求走事件广播。
+        // 同时清掉首次挂载用的 pending，避免隐藏窗口被 HMR/重载后重放旧请求。
+        if let Ok(mut guard) = hub.window_pending.lock() {
+            *guard = None;
+        }
+        // 重新弹出：取消可能的「保留 5 分钟后释放」计时（代际号已在函数入口推进）。
+        crate::player_host::remember_origin(request.origin_rect.map(|rect| {
+            crate::player_host::Frame {
+                x: rect.x,
+                y: rect.y,
+                w: rect.width,
+                h: rect.height,
+            }
+        }));
+        // 先把可能被最小化/遮挡的窗口拉回前台，再把新请求广播给播放器窗口页面。
         if let Some(window) = app.get_webview_window(PLAYER_WINDOW_LABEL) {
             let _ = window.unminimize();
             let _ = window.show();
@@ -762,36 +846,159 @@ pub fn player_window_take(app: AppHandle) -> Option<PlayerWindowRequest> {
         .and_then(|mut guard| guard.take())
 }
 
-/// 关闭独立播放器窗口并把渲染目标切回主窗口。
+/// 收起独立播放器窗口并把渲染目标切回主窗口。
+///
+/// 不再销毁窗口/播放器：隐藏窗口、暂停并把实例挂到 `player-window` 目标下，
+/// 下次弹窗直接 `show` + 复用实例，避免重新创建 mpv 造成 1 秒左右的卡顿。
 #[tauri::command]
 pub async fn player_window_close(app: AppHandle) -> Result<(), String> {
-    // async 命令在运行时线程执行：player_close 内部的 stop / 导出不能占住主线程，
-    // 否则窗口事件与 IPC 会互相等待（实测同步版会卡死整个应用）。
-    let close_app = app.clone();
-    player_close(close_app)?;
+    remember_volume(&app);
     let hub = app.state::<PlayerHub>();
-    // 同 CloseRequested：先摘槽（锁内不触发 Player::drop），销毁窗口，
-    // 再把 stop + 销毁丢到后台线程——否则旧实例抱着已销毁窗口的 wid 留在槽里，
-    // 下次打开会走复用分支，视频画到死 HWND 上（黑屏）。
-    // 仅回收挂在独立窗口上的实例：窗口没起播时槽里是主窗内嵌实例，留着复用。
+    let position = hub.snapshot().position_sec;
+    // 仅回收挂在独立窗口上的实例；窗口没起播时槽里是主窗内嵌实例，留着复用。
     let retiring = if hub.created_target().as_deref() == Some(PLAYER_WINDOW_LABEL) {
         hub.take_player()
     } else {
         None
     };
     hub.set_target_label("main");
-    if let Some(window) = app.get_webview_window(PLAYER_WINDOW_LABEL) {
-        let _ = window.destroy();
+    if let Some(id) = hub.take_hls_session() {
+        finalize_hls_session(&app, id);
     }
-    // 通知主窗：独立窗口已关，详情页复位「已弹出」标记，后续切集回到内嵌播放
-    let _ = app.emit("player-window-closed", ());
-    if let Some(player) = retiring {
-        std::thread::spawn(move || {
-            let _ = player.stop();
-            // Arc 归零 → Player::drop → terminate_destroy（可能等窗口 VO 释放，后台等）
-        });
-    }
+    let _ = hub.take_autosave();
+    hub.apply_state(&app, PlayerSnapshot::default());
+    finish_stage_hide(&app, &hub, retiring, position);
     Ok(())
+}
+
+/// 独立窗口收起后的统一收尾：按设置里的保留策略决定「立即释放」还是「隐藏 + 挂起」。
+///
+/// 释放路径必须先把窗口销毁、再销毁 mpv：`terminate_destroy` 在该窗口仍持有 VO 时会阻塞，
+/// 所以 mpv 的 drop 一律丢到后台线程，UI 线程永不等待。
+fn finish_stage_hide(
+    app: &AppHandle,
+    hub: &PlayerHub,
+    retiring: Option<Arc<Player>>,
+    position: f64,
+) {
+    let policy = crate::player_host::retention(app);
+    let retention = vbox_session::RetentionPolicy::parse(&policy)
+        .unwrap_or(vbox_session::RetentionPolicy::ReleaseOnHide);
+    let released = retention == vbox_session::RetentionPolicy::ReleaseOnHide;
+
+    if released {
+        if let Some(player) = retiring {
+            let _ = player.stop();
+            std::thread::spawn(move || drop(player));
+        }
+        if let Some(player) = hub.take_parked(PLAYER_WINDOW_LABEL) {
+            let _ = player.stop();
+            std::thread::spawn(move || drop(player));
+        }
+        if let Some(window) = app.get_webview_window(PLAYER_WINDOW_LABEL) {
+            let _ = window.hide();
+        }
+        // 窗口销毁放到后台线程：本函数可能从 CloseRequested 回调里调用，
+        // 在事件回调内同步 destroy 有和 WebView 拆除互等的风险（表现为点关闭后卡住）。
+        let teardown = app.clone();
+        let generation = STAGE_HIDE_GEN.load(Ordering::SeqCst);
+        std::thread::spawn(move || {
+            // 先让页面卸载（撤下原生视频、停掉 rect 同步），等它 ack 后再拆 WebView2：
+            // 直接 destroy 会让 WebView2 在 HWND 消失后继续 PostMessage（日志里的
+            // “PostMessage failed ... 无效的窗口句柄”）。
+            let acked = crate::player_host::request_stage_unload(&teardown);
+            crate::logs::push(
+                "info",
+                format!("[stage] 释放前页面卸载确认：acked={acked}"),
+            );
+            // 让 WebView2 把剩余 IPC 排空；实测 120ms 仍有零星 PostMessage 告警，
+            // 这里放宽到 600ms（只在关闭窗口时发生一次，不影响交互）。
+            std::thread::sleep(std::time::Duration::from_millis(if acked { 600 } else { 120 }));
+            // 期间又被重新弹出（窗口已重建）：放弃销毁，避免误杀新窗口。
+            if STAGE_HIDE_GEN.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            if let Some(window) = teardown.get_webview_window(PLAYER_WINDOW_LABEL) {
+                let _ = window.destroy();
+            }
+            crate::player_host::reset_mode();
+        });
+    } else {
+        let cache_mb = app
+            .try_state::<crate::player_prefs::PlayerPrefsStore>()
+            .map(|store| store.load())
+            .unwrap_or_default()
+            .normalized()
+            .stage_hidden_cache_mb;
+        if let Some(player) = retiring {
+            let _ = player.pause();
+            let _ = player.set_mute(true);
+            player.set_cache_limits(cache_mb);
+            if let Err(doomed) = hub.park_player(player, PLAYER_WINDOW_LABEL.to_string()) {
+                std::thread::spawn(move || {
+                    let _ = doomed.stop();
+                });
+            }
+        }
+        if let Some(window) = app.get_webview_window(PLAYER_WINDOW_LABEL) {
+            let _ = window.hide();
+        }
+        schedule_stage_release(app, &policy);
+    }
+
+    if let Ok(mut guard) = hub.window_pending.lock() {
+        *guard = None;
+    }
+    // 通知主窗：独立窗口已收起，详情页恢复内嵌播放（带上收起时的进度）
+    let _ = app.emit(
+        "player-window-closed",
+        serde_json::json!({ "positionSec": position, "released": released }),
+    );
+}
+
+/// 「保留 5 分钟」：隐藏后启动一次性计时器；期间重新弹出会通过代际号取消本次释放。
+fn schedule_stage_release(app: &AppHandle, policy: &str) {
+    if policy != "keep5m" {
+        return;
+    }
+    let generation = STAGE_HIDE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(5 * 60));
+        if STAGE_HIDE_GEN.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        let callback_handle = handle.clone();
+        let _ = handle.run_on_main_thread(move || {
+            if STAGE_HIDE_GEN.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            release_stage_after_idle(&callback_handle);
+        });
+    });
+}
+
+/// 空闲到期：释放挂起的 stage 会话与窗口（回到单会话基线）。
+fn release_stage_after_idle(app: &AppHandle) {
+    let hub = app.state::<PlayerHub>();
+    if let Some(player) = hub.take_parked(PLAYER_WINDOW_LABEL) {
+        let _ = player.stop();
+        std::thread::spawn(move || drop(player));
+    }
+    if let Some(window) = app.get_webview_window(PLAYER_WINDOW_LABEL) {
+        let _ = window.hide();
+    }
+    let teardown = app.clone();
+    std::thread::spawn(move || {
+        // 与「立即释放」相同：先让页面卸载并 ack，再拆窗口。
+        let acked = crate::player_host::request_stage_unload(&teardown);
+        std::thread::sleep(std::time::Duration::from_millis(if acked { 120 } else { 60 }));
+        if let Some(window) = teardown.get_webview_window(PLAYER_WINDOW_LABEL) {
+            let _ = window.destroy();
+        }
+        crate::player_host::reset_mode();
+    });
+    let _ = app.emit("player-window-released", serde_json::json!({ "reason": "idle" }));
 }
 
 /// 关闭当前播放：停止、状态回到 idle（保留 mpv 实例，便于下次快速起播）。

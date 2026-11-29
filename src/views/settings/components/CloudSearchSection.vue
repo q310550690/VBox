@@ -259,6 +259,7 @@ onMounted(() => {
         测试连接
       </el-button>
       <el-button
+        text
         v-if="pansou?.ready"
         :disabled="saving"
         @click="disablePansou"
@@ -311,18 +312,21 @@ onMounted(() => {
       </div>
       <div class="cloud-source-actions">
         <el-button
+          text
           :loading="detectingEnv"
           @click="loadEnv"
         >
           重新检测
         </el-button>
         <el-button
+          text
           v-if="!pansouEnv.dockerInstalled"
           @click="openInstall"
         >
           安装说明
         </el-button>
         <el-button
+          link
           v-else-if="!pansouEnv.imagePresent"
           @click="api.pluginOpenUrl(pansouEnv.upstream)"
         >

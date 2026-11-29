@@ -1,0 +1,7 @@
+[package]
+name = "vbox_session"
+version = "0.1.2"
+edition = "2021"
+description = "VBox 播放会话与跨窗口交接状态机（不依赖 Tauri / 平台 API，可用 vo=null 单测）"
+
+[dependencies]

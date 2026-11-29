@@ -248,7 +248,7 @@ onMounted(() => {
           placeholder="读取中…"
           aria-label="插件目录"
         />
-        <el-button :disabled="loading || !!busy" @click="openDir">
+        <el-button text :disabled="loading || !!busy" @click="openDir">
           <template #icon><SolarIcon name="folder-open" /></template>
           打开目录
         </el-button>
@@ -277,7 +277,7 @@ onMounted(() => {
       description="还没有插件。把含 plugin.json 的插件文件夹放进上面的目录，再点「重新扫描」。"
       :image-size="72"
     >
-      <el-button @click="openDir">
+      <el-button type="primary" @click="openDir">
         <template #icon><SolarIcon name="folder-open" /></template>
         打开插件目录
       </el-button>

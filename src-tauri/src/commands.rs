@@ -402,7 +402,10 @@ pub async fn export_subscriptions(app: tauri::AppHandle) -> Result<Option<String
 
 /// 从 JSON 文件导入订阅（按 URL 去重，已存在的跳过；取消返回 None）。
 #[tauri::command]
-pub async fn import_subscriptions(app: tauri::AppHandle) -> Result<Option<ImportResult>, String> {
+pub async fn import_subscriptions(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<Option<ImportResult>, String> {
     let picked = tauri::async_runtime::spawn_blocking(|| {
         rfd::FileDialog::new()
             .set_title("导入订阅")
@@ -440,6 +443,15 @@ pub async fn import_subscriptions(app: tauri::AppHandle) -> Result<Option<Import
         }
     }
     write_store(&app, &store)?;
+    // 导入完成：当前线路若已加载，顺手跑一次准备（同一只 jar 会命中缓存，不会重复转换）。
+    let loaded_cfg = state
+        .loaded
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|loaded| loaded.config.clone()));
+    if let Some(cfg) = loaded_cfg {
+        kick_jvm_prepare(cfg);
+    }
     Ok(Some(ImportResult {
         imported,
         skipped,
@@ -506,6 +518,8 @@ pub async fn add_subscription(
                 .loaded
                 .lock()
                 .map_err(|_| "配置状态锁损坏".to_string())? = Some(result.clone());
+            // 首个订阅生效：不等用户搜索，先在后台把 jar 备好。
+            kick_jvm_prepare(result.config.clone());
             loaded = Some(result);
         }
     }
@@ -628,6 +642,8 @@ pub async fn set_enabled(
         .loaded
         .lock()
         .map_err(|_| "配置状态锁损坏".to_string())? = Some(result.clone());
+    // 订阅准备（后台）：下载/转换 jar、安装加固壳载荷、把宿主拉进池。
+    kick_jvm_prepare(result.config.clone());
     Ok(result)
 }
 
@@ -669,6 +685,8 @@ pub async fn restore_enabled(
         .loaded
         .lock()
         .map_err(|_| "配置状态锁损坏".to_string())? = Some(result.clone());
+    // 订阅准备（后台）：下载/转换 jar、安装加固壳载荷、把宿主拉进池。
+    kick_jvm_prepare(result.config.clone());
     Ok(result)
 }
 
@@ -870,6 +888,40 @@ fn slice_page<T: Clone>(items: &[T], page: usize, page_size: usize) -> (Vec<T>, 
     }
     let end = (start + page_size).min(items.len());
     (items[start..end].to_vec(), end < items.len())
+}
+
+/// 配置就绪后在后台跑一次「订阅准备」：下载/转换所有 jar、安装加固壳载荷、把宿主拉进池。
+///
+/// 幂等（核心侧 `PREPARE_BUSY` 闸门 + 池按 jar 复用），失败静默：JVM 车道不可用不该打扰用户。
+fn kick_jvm_prepare(cfg: TvConfig) {
+    if !vbox_core::spider::catvod::jvm::available() {
+        return;
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let report = vbox_core::spider::catvod::jvm::prepare(&cfg);
+        if !report.skipped && !report.jars.is_empty() {
+            eprintln!(
+                "[jvm-prepare] 订阅准备完成：{} 个 jar，失败 {}，耗时 {} ms",
+                report.jars.len(),
+                report.jars.iter().filter(|j| !j.ok).count(),
+                report.elapsed_ms
+            );
+        }
+    });
+}
+
+/// 手动触发「订阅准备」（设置页按钮；与配置加载后的后台任务是同一个流程）。
+///
+/// 返回每个 jar 的下载/转换/载荷安装结果，便于设置页展示「已准备 N 个 jar」。
+#[tauri::command]
+pub async fn jvm_prepare(
+    state: tauri::State<'_, AppState>,
+) -> Result<vbox_core::spider::catvod::jvm::PrepareReport, String> {
+    let cfg = config_snapshot(&state)?;
+    run_blocking("JVM 订阅准备", move || {
+        Ok(vbox_core::spider::catvod::jvm::prepare(&cfg))
+    })
+    .await
 }
 
 /// 预热 JVM 宿主：App 启动后在后台调一次，把 10–15s 的宿主冷启动藏到用户导航
@@ -1382,6 +1434,12 @@ pub fn jvm_convert_progress() -> serde_json::Value {
         "active": vbox_jvm::active_conversions(),
         "items": vbox_jvm::convert_progress().into_iter().take(8).collect::<Vec<_>>(),
     })
+}
+
+/// `jvm_prepare_progress`：订阅准备进度（设置页在准备期间 500–800ms 轮询，开销只有一次锁读）。
+#[tauri::command]
+pub fn jvm_prepare_progress() -> vbox_core::spider::catvod::jvm::PrepareSnapshot {
+    vbox_core::spider::catvod::jvm::prepare_progress()
 }
 
 /// `jvm_clear_cache`：清掉 dex 转换产物（不含加固壳载荷目录），返回释放的字节数。

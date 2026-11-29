@@ -1,15 +1,17 @@
 <!-- 设置页 · 订阅管理分区（frontend-design.md §6.8）：迁移旧 Settings.vue 的全部订阅行为 -->
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessageBox } from 'element-plus'
 import SolarIcon from '@/components/SolarIcon.vue'
 import HintBar from '@/components/HintBar.vue'
 import * as api from '@/api'
 import { useConfigStore } from '@/store/config'
+import { useUiStore } from '@/store/ui'
 import { describeSiteStats } from '@/utils/siteSupport'
-import type { ConfigLine, SiteStats, Subscription } from '@/types'
+import type { ConfigLine, JvmPrepareSnapshot, SiteStats, Subscription } from '@/types'
 
 const store = useConfigStore()
+const ui = useUiStore()
 
 /** 当前线路的源能力统计（本机 / jar / Python / 未适配） */
 const activeStats = computed<SiteStats>(() => store.siteStats)
@@ -218,9 +220,126 @@ async function onReload() {
   }
 }
 
+/* ---------------- 当前线路的 jar 准备（按 jar 去重，转换缓存复用） ---------------- */
+
+const prepareSnapshot = ref<JvmPrepareSnapshot | null>(null)
+const preparing = ref(false)
+let prepareTimer: number | undefined
+
+/** 当前配置里的 jar 站点（type=3 且带 jar 字段） */
+const jarSites = computed(() =>
+  store.sites.filter((site) => site.type === 3 && (site.jar ?? '').trim() !== ''),
+)
+/** 按 jar 字段去重后的数量（后端用 JarSpec 缓存键去重，这里用于未准备时先给出预期值） */
+const distinctJarCount = computed(
+  () => new Set(jarSites.value.map((site) => (site.jar ?? '').trim())).size,
+)
+
+const prepareSites = computed(() => prepareSnapshot.value?.sites || jarSites.value.length)
+const prepareTotal = computed(() => prepareSnapshot.value?.total || distinctJarCount.value)
+
+const preparePercent = computed(() => {
+  const snap = prepareSnapshot.value
+  if (!snap || !snap.total) return 0
+  return Math.min(100, Math.round((snap.finished / snap.total) * 100))
+})
+
+function formatMs(ms: number): string {
+  if (!ms) return '0 ms'
+  return ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`
+}
+
+function stageText(it: JvmPrepareSnapshot['jars'][number]): string {
+  if (it.done) {
+    if (!it.ok) return '准备失败'
+    return it.cached ? '已就绪（转换缓存复用）' : '已转换并预热'
+  }
+  switch (it.stage) {
+    case 'pending':
+      return '排队中'
+    case 'download':
+      return '下载 jar'
+    case 'convert':
+      return '转换 class（dex → jar）'
+    case 'convert-cached':
+      return '转换缓存命中'
+    case 'warm':
+      return '预热宿主（首次解密较慢）'
+    case 'payload':
+      return '安装加固壳载荷'
+    default:
+      return it.stage
+  }
+}
+
+function stageIconName(it: JvmPrepareSnapshot['jars'][number]) {
+  if (it.done) return it.ok ? 'check-circle' : 'close-circle'
+  switch (it.stage) {
+    case 'download':
+      return 'download-minimalistic'
+    case 'convert':
+    case 'convert-cached':
+      return 'settings'
+    case 'warm':
+      return 'play'
+    case 'payload':
+      return 'box'
+    default:
+      return 'clock-circle'
+  }
+}
+
+function rowState(it: JvmPrepareSnapshot['jars'][number]): string {
+  if (it.done) return it.ok ? 'is-ok' : 'is-error'
+  return prepareSnapshot.value?.running ? 'is-running' : 'is-pending'
+}
+
+async function loadPrepareProgress() {
+  if (api.demoMode || !store.enabled) return
+  try {
+    prepareSnapshot.value = await api.jvmPrepareProgress()
+  } catch {
+    // 进度是增强信息，失败不影响订阅管理
+  }
+}
+
+/** 手动准备当前线路的 jar（与配置加载后的自动准备同一流程，幂等）。 */
+async function onPrepare() {
+  if (preparing.value || !store.enabled) return
+  preparing.value = true
+  try {
+    await api.jvmPrepare()
+    await loadPrepareProgress()
+    const snap = prepareSnapshot.value
+    const total = snap?.total ?? 0
+    const ok = snap?.jars.filter((it) => it.ok).length ?? 0
+    ui.notify(`jar 准备完成：${ok}/${total} 只（转换 ${snap?.converted ?? 0} · 复用 ${snap?.reused ?? 0}）`, 'success')
+  } catch (e) {
+    ui.notify('jar 准备失败：' + api.formatError(e), 'error')
+  } finally {
+    preparing.value = false
+  }
+}
+
+/** 切换线路后：先清掉上一条线路的结果，等新线路的后台准备推进。 */
+watch(
+  () => store.activeLine,
+  () => {
+    prepareSnapshot.value = null
+    void loadPrepareProgress()
+  },
+)
+
 /** 直达设置页时由本组件兜底初始化（store.init 内部有 loading/initialized 幂等保护） */
 onMounted(() => {
   if (!store.initialized && !store.loading) void store.init()
+  void loadPrepareProgress()
+  // 准备任务通常 10~60s：800ms 轮询能看清「下载 → 转换 → 预热 → 载荷」的推进。
+  prepareTimer = window.setInterval(() => void loadPrepareProgress(), 800)
+})
+
+onUnmounted(() => {
+  if (prepareTimer) window.clearInterval(prepareTimer)
 })
 </script>
 
@@ -279,37 +398,54 @@ onMounted(() => {
       class="form-tip"
     >名称与链接均为必填，填写完整后才可添加。</p>
 
-    <div class="sub-toolbar">
-      <el-button :loading="importing" :disabled="api.demoMode" @click="onImport">
-        <template #icon><SolarIcon name="cloud-upload" /></template>
-        导入订阅
-      </el-button>
-      <el-button
-        :loading="exporting"
-        :disabled="api.demoMode || !store.subscriptions.length"
-        @click="onExport"
-      >
-        <template #icon><SolarIcon name="download" /></template>
-        导出订阅
-      </el-button>
-      <span class="refresh-control">
-        <SolarIcon name="refresh" :size="14" aria-hidden="true" />
-        <span class="switch-label">定时刷新</span>
-        <el-select
-          :model-value="store.refreshMinutes"
-          :disabled="api.demoMode || savingRefresh"
-          style="width: 128px"
-          aria-label="定时刷新间隔"
-          @change="onRefreshChange"
-        >
-          <el-option
-            v-for="option in REFRESH_OPTIONS"
-            :key="option.value"
-            :label="option.label"
-            :value="option.value"
-          />
-        </el-select>
+    <div class="list-toolbar">
+      <span class="list-title">
+        订阅列表
+        <span class="list-count">{{ store.subscriptions.length }}</span>
       </span>
+      <div class="list-actions">
+        <el-tooltip content="从 JSON 文件导入订阅" placement="top">
+          <el-button
+            text
+            :loading="importing"
+            :disabled="api.demoMode"
+            @click="onImport"
+          >
+            <template #icon><SolarIcon name="cloud-upload" /></template>
+            导入
+          </el-button>
+        </el-tooltip>
+        <el-tooltip content="导出全部订阅到 JSON 文件" placement="top">
+          <el-button
+            text
+            :loading="exporting"
+            :disabled="api.demoMode || !store.subscriptions.length"
+            @click="onExport"
+          >
+            <template #icon><SolarIcon name="download" /></template>
+            导出
+          </el-button>
+        </el-tooltip>
+        <span class="toolbar-sep" />
+        <span class="refresh-control">
+          <SolarIcon name="refresh" :size="14" aria-hidden="true" />
+          <span class="switch-label">定时刷新</span>
+          <el-select
+            :model-value="store.refreshMinutes"
+            :disabled="api.demoMode || savingRefresh"
+            style="width: 118px"
+            aria-label="定时刷新间隔"
+            @change="onRefreshChange"
+          >
+            <el-option
+              v-for="option in REFRESH_OPTIONS"
+              :key="option.value"
+              :label="option.label"
+              :value="option.value"
+            />
+          </el-select>
+        </span>
+      </div>
     </div>
 
     <div
@@ -364,29 +500,37 @@ onMounted(() => {
             </p>
           </div>
           <div class="sub-actions">
-            <el-button
-              text
-              size="small"
-              :aria-label="`编辑订阅 ${sub.name}`"
-              @click="onEdit(sub)"
+            <el-tooltip
+              content="编辑订阅"
+              placement="top"
             >
-              <template #icon>
-                <SolarIcon name="file-pen" />
-              </template>
-              编辑
-            </el-button>
-            <el-button
-              type="danger"
-              text
-              size="small"
-              :aria-label="`删除订阅 ${sub.name}`"
-              @click="onRemove(sub)"
+              <el-button
+                text
+                circle
+                :aria-label="`编辑订阅 ${sub.name}`"
+                @click="onEdit(sub)"
+              >
+                <template #icon>
+                  <SolarIcon name="file-pen" />
+                </template>
+              </el-button>
+            </el-tooltip>
+            <el-tooltip
+              content="删除订阅"
+              placement="top"
             >
-              <template #icon>
-                <SolarIcon name="trash-bin-minimalistic" />
-              </template>
-              删除
-            </el-button>
+              <el-button
+                text
+                circle
+                class="sub-action-danger"
+                :aria-label="`删除订阅 ${sub.name}`"
+                @click="onRemove(sub)"
+              >
+                <template #icon>
+                  <SolarIcon name="trash-bin-minimalistic" />
+                </template>
+              </el-button>
+            </el-tooltip>
           </div>
         </div>
 
@@ -482,8 +626,7 @@ onMounted(() => {
     </ul>
 
     <div class="enabled-bar">
-      <div class="enabled-info">
-        <span class="enabled-label">当前线路</span>
+      <div class="enabled-info">        <span class="enabled-label">当前线路</span>
         <span
           class="enabled-url ellipsis-1"
           :title="store.activeLine || store.enabled"
@@ -534,6 +677,7 @@ onMounted(() => {
         </span>
       </div>
       <el-button
+        text
         :loading="reloading"
         :disabled="!store.enabled || reloading"
         @click="onReload"
@@ -541,10 +685,128 @@ onMounted(() => {
         <template #icon>
           <SolarIcon name="refresh" />
         </template>
-        重新加载启用源
+        重新加载
       </el-button>
     </div>
-  
+
+    <!-- 当前线路的 jar 准备：按 jar 去重，转换缓存复用，进度逐阶段可见 -->
+    <div
+      v-if="store.enabled && (prepareTotal > 0 || (prepareSnapshot?.jars.length ?? 0) > 0)"
+      class="jar-prepare"
+      aria-labelledby="jar-prepare-title"
+    >
+      <div class="jar-prepare-head">
+        <div class="jar-prepare-heading">
+          <h3
+            id="jar-prepare-title"
+            class="jar-prepare-title"
+          >
+            <SolarIcon
+              name="box"
+              :size="16"
+              aria-hidden="true"
+            />
+            当前线路的 jar 准备
+          </h3>
+          <p class="jar-prepare-desc">
+            同一只 jar 的站点共用一个宿主，这里按 <strong>jar 去重</strong>准备。订阅链接更新后，
+            内容相同的 jar 会直接复用转换缓存，不会重复转换。
+          </p>
+        </div>
+        <el-button
+          text
+          :loading="preparing"
+          @click="onPrepare"
+        >
+          <template #icon><SolarIcon name="refresh-circle" /></template>
+          立即准备
+        </el-button>
+      </div>
+
+      <p class="jar-prepare-summary">
+        <span>
+          当前线路 <strong>{{ prepareSites }}</strong> 个 jar 站点 →
+          <strong>{{ prepareTotal }}</strong> 只 jar
+        </span>
+        <span
+          v-if="prepareSnapshot?.running"
+          class="jar-prepare-state"
+        >
+          准备中 {{ prepareSnapshot.finished }}/{{ prepareSnapshot.total }} ·
+          {{ formatMs(prepareSnapshot.elapsedMs) }}
+        </span>
+        <span
+          v-else-if="prepareSnapshot?.total"
+          class="jar-prepare-state"
+        >
+          上次准备转换 {{ prepareSnapshot.converted }} · 复用 {{ prepareSnapshot.reused }} ·
+          {{ formatMs(prepareSnapshot.elapsedMs) }}
+        </span>
+        <span
+          v-else
+          class="jar-prepare-state"
+        >尚未准备</span>
+      </p>
+
+      <el-progress
+        v-if="prepareSnapshot?.running"
+        class="jar-prepare-bar"
+        :percentage="preparePercent"
+        :stroke-width="6"
+        :show-text="false"
+      />
+
+      <ul
+        v-if="prepareSnapshot?.jars.length"
+        class="jar-list"
+      >
+        <li
+          v-for="it in prepareSnapshot.jars"
+          :key="it.jar"
+          class="jar-row"
+        >
+          <span
+            class="jar-row-icon"
+            :class="rowState(it)"
+          >
+            <SolarIcon
+              :name="stageIconName(it)"
+              :size="15"
+              :spin="!!prepareSnapshot.running && !it.done"
+              aria-hidden="true"
+            />
+          </span>
+          <span class="jar-row-body">
+            <span
+              class="jar-row-name ellipsis-1"
+              :title="it.jar"
+            >{{ it.jar }}</span>
+            <span class="jar-row-meta">
+              覆盖 {{ it.sites }} 站 · {{ stageText(it) }}
+              <template v-if="it.elapsedMs"> · {{ formatMs(it.elapsedMs) }}</template>
+              <template v-if="it.error"> · {{ it.error }}</template>
+            </span>
+          </span>
+        </li>
+      </ul>
+      <p
+        v-else-if="!prepareTotal"
+        class="jar-prepare-empty"
+      >
+        当前线路没有 jar 站点；纯 CMS / 规则源不需要 JVM 准备。
+      </p>
+      <p
+        v-else
+        class="jar-prepare-empty"
+      >
+        线路加载完成后会显示准备进度。
+      </p>
+      <p
+        v-if="prepareSnapshot?.error"
+        class="jar-prepare-empty"
+      >{{ prepareSnapshot.error }}</p>
+    </div>
+
     <!-- 编辑订阅名称/链接 -->
     <el-dialog
       :model-value="editing !== null"
@@ -601,19 +863,57 @@ onMounted(() => {
   min-width: 240px;
 }
 
-.sub-toolbar {
+/* 订阅列表标题行：左侧标题 + 右侧轻量操作（导入 / 导出 / 定时刷新） */
+.list-toolbar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: var(--space-2);
-  margin: var(--space-2) 0 var(--space-3);
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
+  margin: var(--space-2) 0 var(--space-1);
+  padding-bottom: var(--space-2);
+  border-bottom: 1px solid var(--border-lighter);
+}
+
+.list-title {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.list-count {
+  min-width: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--fill-2, var(--fill-1));
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 18px;
+  text-align: center;
+  color: var(--text-muted);
+}
+
+.list-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex-wrap: wrap;
+}
+
+.toolbar-sep {
+  width: 1px;
+  height: 16px;
+  margin: 0 var(--space-1);
+  background: var(--border-lighter);
 }
 
 .refresh-control {
   display: inline-flex;
   align-items: center;
-  gap: var(--space-2);
-  margin-left: auto;
+  gap: 6px;
   color: var(--text-muted);
   font-size: 12px;
 }
@@ -830,15 +1130,19 @@ onMounted(() => {
 .sub-actions {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
   flex-shrink: 0;
-  opacity: 0.68;
+  opacity: 0.55;
   transition: opacity 0.16s ease;
 }
 
 .sub-item:hover .sub-actions,
 .sub-item:focus-within .sub-actions {
   opacity: 1;
+}
+
+.sub-action-danger {
+  color: var(--danger);
 }
 
 /* 展开的线路列表：参考下载页的剧集列表——不用整块底色，
@@ -1029,10 +1333,137 @@ onMounted(() => {
   color: var(--warning);
 }
 
+/* 当前线路的 jar 准备 */
+.jar-prepare {
+  margin-top: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--el-border-color-lighter);
+}
+
+.jar-prepare-head {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  justify-content: space-between;
+}
+
+.jar-prepare-heading {
+  flex: 1;
+  min-width: 0;
+}
+
+.jar-prepare-head > .el-button {
+  flex: 0 0 auto;
+}
+
+.jar-prepare-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 4px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.jar-prepare-desc {
+  max-width: 720px;
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-faint);
+}
+
+.jar-prepare-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  align-items: center;
+  margin: 10px 0 6px;
+  font-size: 12px;
+  color: var(--text-faint);
+}
+
+.jar-prepare-summary strong {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.jar-prepare-state {
+  margin-left: auto;
+}
+
+.jar-prepare-bar {
+  margin: 4px 0 8px;
+}
+
+.jar-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.jar-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  padding: 4px 0;
+}
+
+.jar-row-icon {
+  display: inline-flex;
+  flex: 0 0 auto;
+  margin-top: 2px;
+  color: var(--text-faint);
+}
+
+.jar-row-icon.is-running {
+  color: var(--el-color-primary);
+}
+
+.jar-row-icon.is-ok {
+  color: var(--success);
+}
+
+.jar-row-icon.is-error {
+  color: var(--danger);
+}
+
+.jar-row-body {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.jar-row-name {
+  font-size: 12px;
+  color: var(--text);
+}
+
+.jar-row-meta {
+  font-size: 12px;
+  color: var(--text-faint);
+}
+
+.jar-prepare-empty {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: var(--text-faint);
+}
+
 @media (max-width: 860px) {
   .enabled-bar {
     flex-direction: column;
     align-items: stretch;
+  }
+
+  .jar-prepare-head {
+    flex-wrap: wrap;
   }
 }
 </style>

@@ -285,6 +285,7 @@ onMounted(() => {
             选择目录
           </el-button>
           <el-button
+            text
             :loading="opening"
             :disabled="api.demoMode || changing || restoring"
             @click="onOpenDir"
@@ -293,6 +294,7 @@ onMounted(() => {
             打开目录
           </el-button>
           <el-button
+            text
             :loading="restoring"
             :disabled="api.demoMode || isDefault || changing || opening"
             @click="onRestoreDefault"
@@ -419,11 +421,12 @@ onMounted(() => {
         :show-text="false"
       />
       <div class="storage-actions">
-        <el-button :loading="storageLoading" :disabled="api.demoMode" @click="loadStorage">
+        <el-button text :loading="storageLoading" :disabled="api.demoMode" @click="loadStorage">
           <template #icon><SolarIcon name="refresh" /></template>
           刷新
         </el-button>
         <el-button
+          text
           :loading="cleaningParts"
           :disabled="api.demoMode || !storage || storage.partCount === 0"
           @click="openCleanup('parts')"
@@ -433,6 +436,7 @@ onMounted(() => {
         </el-button>
         <el-button
           type="danger"
+          text
           :loading="cleaningCompleted"
           :disabled="api.demoMode || !storage || storage.completedCount === 0"
           @click="openCleanup('completed')"

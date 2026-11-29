@@ -129,6 +129,7 @@ async function onInstall() {
           </p>
         </div>
         <el-button
+          text
           class="update-check"
           :loading="checking"
           :disabled="!updatesSupported || downloading"

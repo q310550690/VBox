@@ -37,6 +37,8 @@ serde_json = "1"
 vbox_core = { path = "../crates/vbox_core" }
 vbox_jvm = { path = "../crates/vbox_jvm" }
 vbox_player = { path = "../crates/vbox_player" }
+vbox_video = { path = "../crates/vbox_video" }
+vbox_session = { path = "../crates/vbox_session" }
 
 # 观看历史持久化：SQLite（bundled 静态编译，不依赖系统 sqlite3.dll）
 rusqlite = { version = "0.41", features = ["bundled"] }

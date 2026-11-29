@@ -132,6 +132,7 @@ onMounted(() => {
         <p class="section-desc">站点/线路连续失败 3 次后自动变灰禁用；成功一次即自动恢复。</p>
       </div>
       <el-button
+        text
         :loading="loading || resettingAll"
         :disabled="api.demoMode || !items.length"
         @click="resetAll"
@@ -185,6 +186,7 @@ onMounted(() => {
           </div>
           <div class="health-actions">
             <el-button
+              text
               size="small"
               :loading="resettingKey === itemKey(item)"
               :disabled="api.demoMode || item.failures === 0"
@@ -469,9 +471,8 @@ onMounted(() => {
   background: transparent;
 }
 
-.health-row:hover {
-  background: var(--fill-1);
-}
+/* 行本身不可点（只有「展开/收起」和「重置」可点）：不做 hover 整行高亮，
+   避免给人「整行可点」的错误暗示。 */
 
 .health-main {
   min-width: 0;

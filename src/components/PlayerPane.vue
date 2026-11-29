@@ -27,6 +27,8 @@ import {
   playerSetAudioTrack,
   playerSetEnhance,
   playerSetSubtitleTrack,
+  playerWindowSetMode,
+  playerStageState,
   pluginOverview,
   pluginSetEnabled,
   pluginSetPreset,
@@ -74,8 +76,13 @@ const props = withDefaults(
     autoSave?: boolean
     /** 当前播放集的站点 / 线路 / 影片 / 集信息；用于「保存本集」计算下载目录 */
     saveInfo?: DownloadFileInfo | null
-    /** 独立播放器窗口模式：窗格铺满整个窗口（无 16:9 / 圆角），并显示关闭按钮与 HDR 标识 */
+    /** 独立播放器窗口模式：窗格铺满整个窗口（无 16:9 / 圆角），并显示 HDR 标识 */
     windowMode?: boolean
+    /**
+     * 视频已切到独立窗口：内嵌窗格不再显示原生画面（只留封面 + 提示），
+     * 避免「同一部片在页面里停着最后一帧」的残留。
+     */
+    detached?: boolean
   }>(),
   {
     title: '',
@@ -96,6 +103,7 @@ const props = withDefaults(
     autoSave: false,
     saveInfo: null,
     windowMode: false,
+    detached: false,
   },
 )
 
@@ -141,6 +149,8 @@ const stageRef = ref<HTMLElement | null>(null)
 const fullscreen = ref(false)
 /** 小窗播放：窗格 fixed 到右下角，原生视频洞跟随（详情页需容忍列高度塌陷） */
 const mini = ref(false)
+/** PiP：独立窗口内的「置顶小窗」形态（同一窗口改几何，不重建播放器） */
+const pip = ref(false)
 
 async function afterLayoutChange() {
   await nextTick()
@@ -220,6 +230,11 @@ async function toggleFullscreen() {
   const next = !fullscreen.value
   try {
     if (next) mini.value = false
+    // 从小窗进全屏：先把窗口几何恢复成普通窗口，否则原生全屏会带着置顶/无边框状态。
+    if (next && pip.value) {
+      await playerWindowSetMode('window').catch(() => null)
+      pip.value = false
+    }
     await setWindowFullscreen(next)
     fullscreen.value = next
     applyFullscreenChrome(next)
@@ -239,6 +254,33 @@ async function toggleMini() {
   if (fullscreen.value || props.windowMode) return
   mini.value = !mini.value
   await afterLayoutChange()
+}
+
+/**
+ * PiP 小窗：独立窗口内把**同一个窗口**缩成右下角置顶小窗。
+ * 只改几何与窗口样式，mpv 与播放进度都不动，所以切换是即时的。
+ */
+async function togglePip() {
+  if (!props.windowMode) return
+  const next = !pip.value
+  try {
+    const mode = await playerWindowSetMode(next ? 'pip' : 'window')
+    pip.value = mode === 'pip'
+    // 小窗下强制显示控制条，否则只剩画面、无法退出
+    if (pip.value) {
+      showControls.value = true
+      scheduleHide()
+    }
+  } catch (e) {
+    ui.notify('切换小窗失败：' + formatError(e), 'error')
+  }
+}
+
+/** 从后端同步当前窗口形态（打开时可能是 pip）；只在独立窗口内有效 */
+async function syncStageMode() {
+  if (!props.windowMode) return
+  const state = await playerStageState().catch(() => null)
+  if (state) pip.value = state.mode === 'pip'
 }
 
 /** 焦点在输入类元素时不要抢按键（搜索框、设置项等） */
@@ -342,6 +384,8 @@ onMounted(() => {
   void setVisible(mediaActive.value)
   void loadEnhance()
   void loadPlugins()
+  // 独立窗口可能是以 PiP 形态打开的：同步一次，控制条才显示「放大窗口」。
+  void syncStageMode()
 })
 
 onBeforeUnmount(() => {
@@ -575,25 +619,31 @@ async function toggleLoop() {
 
 /* ---------------- 弹幕（B 站 → ASS 外挂字幕） ---------------- */
 
-/** 已加载弹幕对应的播放地址（切集 / 重开时用于避免重复加载） */
+/** 已加载弹幕对应的去重键（剧名优先；不能用播放地址，HLS 代理地址每次会话都变） */
 let danmakuLoadedFor = ''
 
-/** 若弹幕开关为开，则为当前播放地址拉取弹幕并加载为外挂字幕 */
+/** 弹幕去重键：有剧名用剧名，否则退回播放地址 */
+function danmakuKey(): string {
+  const title = props.seriesName.trim() || props.title.trim()
+  return title ? `title:${title}` : `url:${playerState.value.url}`
+}
+
+/** 若弹幕开关为开，则为当前播放内容拉取弹幕并加载为外挂字幕 */
 async function loadDanmakuForCurrent() {
   if (!danmaku.value || !isTauri) return
   const url = playerState.value.url
-  if (!url || danmakuLoadedFor === url) return
+  if (!url) return
+  const key = danmakuKey()
+  if (danmakuLoadedFor === key) return
   try {
     const path = await danmakuFetch(url, props.seriesName.trim() || props.title.trim())
-    if (!path) {
-      danmakuLoadedFor = url
-      ui.notify('当前视频未找到弹幕', 'info')
-      return
-    }
-    danmakuLoadedFor = url
+    // 无论成功/未找到都记下键：避免同一部片每次切窗口重复请求、重复弹提示。
+    danmakuLoadedFor = key
+    if (!path) return
     await playerAddSubtitle(path)
-    ui.notify('弹幕已加载', 'success')
   } catch (e) {
+    // 失败同样记为已处理：后端有负缓存（10 分钟），切窗口不会立刻重试。
+    danmakuLoadedFor = key
     console.warn('[VBox] 弹幕加载失败：', e)
     ui.notify(`弹幕加载失败：${formatError(e)}`, 'error')
   }
@@ -724,12 +774,12 @@ watch(
   },
 )
 
-// 切集后自动刷新弹幕（开关为开时才请求）
+// 切集 / 重新打开：只有「剧名」变化才重新拉弹幕；
+// 播放地址在 HLS 下是每次都变的本地代理地址，不能作为触发条件。
 watch(
-  () => playerState.value.url,
-  (url) => {
-    if (!url) return
-    danmakuLoadedFor = ''
+  () => danmakuKey(),
+  (key) => {
+    if (!key || danmakuLoadedFor === key) return
     void loadDanmakuForCurrent()
   },
 )
@@ -1022,10 +1072,12 @@ const hideCursor = computed(() => stageLive.value && !controlsVisible.value)
 /* ---------------- 原生窗口可见性 / 点击 ---------------- */
 
 watch(
-  () => mediaActive.value,
-  (active) => {
-    void setVisible(active)
-    if (active) syncRect(stageRef.value)
+  () => [mediaActive.value, props.detached] as const,
+  ([active, detached]) => {
+    // 画面已切到独立窗口时，内嵌窗口不再显示原生视频（否则页面里会残留最后一帧）。
+    const show = active && !detached
+    void setVisible(show)
+    if (show) syncRect(stageRef.value)
   },
 )
 
@@ -1037,10 +1089,57 @@ watch(fullscreen, () => {
 })
 
 /** 点击视频区域：播放/暂停（idle / error / ended / opening 下不响应） */
+/** 拖动后短时间内屏蔽 surface 的 click，避免「拖完窗口顺手暂停」 */
+let suppressSurfaceClickUntil = 0
+
 function onSurfaceClick() {
+  if (Date.now() < suppressSurfaceClickUntil) return
   if (!props.hasMedia || props.loading) return
   if (['idle', 'error', 'ended', 'opening'].includes(status.value)) return
   void togglePause()
+}
+
+/* ---------------- 小窗拖动（无边框时按住画面即可移动窗口） ---------------- */
+
+let dragPress: { x: number; y: number } | null = null
+let dragStarted = false
+
+function onSurfacePointerDown(event: PointerEvent) {
+  // 只有独立小窗需要：普通窗口有标题栏，全屏不该拖
+  if (!props.windowMode || !pip.value || event.button !== 0) return
+  dragPress = { x: event.clientX, y: event.clientY }
+  dragStarted = false
+  window.addEventListener('pointermove', onSurfacePointerMove)
+  window.addEventListener('pointerup', onSurfacePointerUp, { once: true })
+}
+
+function onSurfacePointerMove(event: PointerEvent) {
+  if (!dragPress || dragStarted) return
+  const dx = event.clientX - dragPress.x
+  const dy = event.clientY - dragPress.y
+  if (Math.hypot(dx, dy) < 4) return
+  dragStarted = true
+  stopSurfaceDragTracking()
+  void (async () => {
+    try {
+      // 交给 Windows 的原生拖动：窗口会跟手移动，直到松开
+      await getCurrentWindow().startDragging()
+    } catch {
+      /* 非 Tauri / 窗口已关闭：忽略 */
+    }
+    suppressSurfaceClickUntil = Date.now() + 400
+    dragStarted = false
+  })()
+}
+
+function onSurfacePointerUp() {
+  stopSurfaceDragTracking()
+}
+
+function stopSurfaceDragTracking() {
+  dragPress = null
+  window.removeEventListener('pointermove', onSurfacePointerMove)
+  window.removeEventListener('pointerup', onSurfacePointerUp)
 }
 
 /* ---------------- Teleport 浮层交互（区分单击 toggle / 双击全屏） ---------------- */
@@ -1101,6 +1200,22 @@ function onSelectEpisode(index: number) {
 
 /* ---------------- 对外 API（详情页通过 ref 调用） ---------------- */
 
+/**
+ * 后端即将销毁独立窗口：先把原生画面撤下、停掉 rect 同步，并等两帧，
+ * 再让页面 ack，避免 WebView2 在 HWND 消失后继续投递消息。
+ */
+async function prepareRelease() {
+  stopRectSync()
+  try {
+    await setVisible(false)
+  } catch {
+    /* 窗口已在关闭途中：忽略 */
+  }
+  await new Promise<void>((resolve) => {
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+  })
+}
+
 defineExpose({
   open,
   close,
@@ -1108,6 +1223,10 @@ defineExpose({
   state: playerState,
   /** 供页面在离开前写回历史进度 */
   getState: (): PlayerState => playerState.value,
+  /** 释放前卸载（撤下原生视频 + 停 rect 同步 + 等两帧） */
+  prepareRelease,
+  /** 从后端同步形态（打开即为小窗时让控制条显示「放大窗口」） */
+  syncStageMode,
 })
 </script>
 
@@ -1118,6 +1237,7 @@ defineExpose({
       'is-fullscreen': fullscreen,
       'is-mini': mini,
       'is-window': windowMode,
+      'is-pip': pip,
       'is-live': stageLive,
       'hide-cursor': hideCursor,
     }"
@@ -1125,18 +1245,13 @@ defineExpose({
     @mousemove="onActivity"
     @mouseleave="onLeave"
   >
-    <!-- 独立播放器窗口：右上角 HDR 标识 + 关闭按钮（悬浮层，鼠标移开随控制条一起淡出） -->
-    <div v-if="windowMode" class="window-chrome" :class="{ 'is-hidden': !controlsVisible }">
-      <span v-if="hdrLabel" class="hdr-badge">{{ hdrLabel }}</span>
-      <button
-        class="window-close"
-        type="button"
-        title="关闭播放器窗口"
-        aria-label="关闭播放器窗口"
-        @click.stop="emit('close-window')"
-      >
-        <SolarIcon name="close" :size="18" />
-      </button>
+    <!-- 独立播放器窗口：右上角只保留 HDR 标识（关闭走 Alt+F4 / 控制条「收回内嵌」） -->
+    <div
+      v-if="windowMode && hdrLabel"
+      class="window-chrome"
+      :class="{ 'is-hidden': !controlsVisible }"
+    >
+      <span class="hdr-badge">{{ hdrLabel }}</span>
     </div>
 
     <div
@@ -1145,7 +1260,16 @@ defineExpose({
       :class="{ 'is-live': stageLive, 'is-fullscreen': fullscreen }"
     >
       <!-- 视频「洞」：播放态完全透明，露出下层原生窗口（洞开启时整个窗格被 clip-path 裁掉） -->
-      <div class="video-hole" @click="onSurfaceClick" />
+      <div class="video-hole" @click="onSurfaceClick" @pointerdown="onSurfacePointerDown" />
+
+      <!-- 画面已切到独立窗口：内嵌窗格只留封面与提示，避免残留最后一帧 -->
+      <div v-if="detached" class="detached-badge">
+        <SolarIcon name="square-arrow-right-up" :size="16" />
+        <span>正在独立窗口播放</span>
+        <button type="button" class="detached-recall" @click="emit('close-window')">
+          收回内嵌
+        </button>
+      </div>
 
       <!-- 以下浮层只在「视频洞未开启」时渲染（洞开启后由下方 Teleport 浮层接管） -->
       <template v-if="!teleportActive">
@@ -1251,6 +1375,9 @@ defineExpose({
           :mini="mini"
           :allow-mini="!windowMode"
           :allow-pop-out="!windowMode"
+          :allow-pop-in="windowMode"
+          :allow-pip="windowMode"
+          :pip="pip"
           :disabled="status === 'error'"
           :loop="loop"
           :danmaku="danmaku"
@@ -1288,6 +1415,8 @@ defineExpose({
           @toggle-mini="toggleMini"
           @fullscreen="toggleFullscreen"
           @pop-out="emit('pop-out')"
+          @pop-in="emit('close-window')"
+          @toggle-pip="togglePip"
           @set-intro="setIntro"
           @set-outro="setOutro"
           @clear-intro="clearIntro"
@@ -1372,6 +1501,9 @@ defineExpose({
         :mini="mini"
           :allow-mini="!windowMode"
           :allow-pop-out="!windowMode"
+          :allow-pop-in="windowMode"
+          :allow-pip="windowMode"
+          :pip="pip"
         :loop="loop"
         :danmaku="danmaku"
         :episodes="episodes"
@@ -1408,6 +1540,8 @@ defineExpose({
         @toggle-mini="toggleMini"
         @fullscreen="toggleFullscreen"
         @pop-out="emit('pop-out')"
+        @pop-in="emit('close-window')"
+        @toggle-pip="togglePip"
         @set-intro="setIntro"
         @set-outro="setOutro"
         @clear-intro="clearIntro"
@@ -1451,6 +1585,36 @@ defineExpose({
   box-shadow: var(--shadow-1);
 }
 
+/* 画面已切到独立窗口：窗格里保留一个明确的去处提示，而不是残留最后一帧 */
+.detached-badge {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  color: rgba(255, 255, 255, 0.86);
+  background: rgba(0, 0, 0, 0.45);
+  font-size: 13px;
+}
+
+.detached-recall {
+  padding: 6px 14px;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  border-radius: 999px;
+  color: inherit;
+  background: rgba(255, 255, 255, 0.08);
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.detached-recall:hover {
+  border-color: rgba(255, 255, 255, 0.5);
+  background: rgba(255, 255, 255, 0.16);
+}
+
 /* 播放态：整块透明（原生窗口在下层），方角 + 细描边 */
 .player-stage.is-live {
   background: transparent;
@@ -1466,8 +1630,22 @@ defineExpose({
   cursor: pointer;
 }
 
+/* 小窗：无标题栏，按住画面即可拖动窗口 */
+.player-pane.is-pip .video-hole {
+  cursor: grab;
+}
+
+.player-pane.is-pip .video-hole:active {
+  cursor: grabbing;
+}
+
 .player-pane.hide-cursor .video-hole {
   cursor: none;
+}
+
+/* 小窗里即使控制条自动隐藏，也保留“可拖动”的手型 */
+.player-pane.is-pip.hide-cursor .video-hole {
+  cursor: grab;
 }
 
 /* ---------------- 全屏（窗格全屏） ---------------- */
@@ -1756,25 +1934,6 @@ defineExpose({
 .window-chrome.is-hidden {
   opacity: 0;
   pointer-events: none;
-}
-
-.window-close {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 30px;
-  height: 30px;
-  padding: 0;
-  border: none;
-  border-radius: 50%;
-  color: #fff;
-  background: rgba(0, 0, 0, 0.45);
-  cursor: pointer;
-  transition: background 0.15s ease;
-}
-
-.window-close:hover {
-  background: rgba(220, 38, 38, 0.85);
 }
 
 .hdr-badge {

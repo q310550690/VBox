@@ -152,6 +152,18 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// `jvm-prepare`：订阅准备（下载 → dex→jar 转换 → 安装加固壳载荷 → 宿主预热）。
+    ///
+    /// 与 App 在配置加载/切换线路后触发的后台任务是同一流程，用来验证「第一次搜索不再付一次性成本」。
+    #[command(name = "jvm-prepare")]
+    JvmPrepare {
+        /// 订阅配置地址或本地 JSON 路径
+        #[arg(long)]
+        config: String,
+        /// 以 JSON 输出
+        #[arg(long)]
+        json: bool,
+    },
     /// 直接调用 jar 蜘蛛的一个方法（P1：验证常驻宿主协议与真实 jar）
     #[command(name = "jvm-call")]
     JvmCall {
@@ -324,6 +336,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Cmd::JvmShell { jar, payload, class, fingerprint, json } => {
             jvm_shell(&jar, payload.as_deref(), class.as_deref(), fingerprint, json)?;
         }
+        Cmd::JvmPrepare { config, json } => {
+            jvm_prepare(&config, json)?;
+        }
         Cmd::JvmCall { jars, class, method, ext, filter, page, extend, ids, keyword, flag, vid, vip_flags, timeout, warm } => {
             jvm_call(jvm_call_args(jars, class, method, ext, filter, page, extend, ids, keyword, flag, vid, vip_flags, timeout, warm))?;
         }
@@ -336,6 +351,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 /// `jvm-pool`：打印宿主池与会话统计（进程内视角；常驻场景由应用进程提供）。
 /// `jvm-convert`：验证 dex → jar 转换链路，并打印进度注册表的最终状态。
+fn jvm_prepare(config: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let cfg = load_config(config)?;
+    let started = std::time::Instant::now();
+    let report = vbox_core::spider::catvod::jvm::prepare(&cfg);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    println!(
+        "准备完成：{} 只 jar（转换 {} · 复用 {}）/ {} 个站点，耗时 {} ms{}",
+        report.jars.len(),
+        report.jars.iter().filter(|j| !j.cached && j.ok).count(),
+        report.jars.iter().filter(|j| j.cached).count(),
+        report.jars.iter().map(|j| j.sites).sum::<usize>(),
+        started.elapsed().as_millis(),
+        if report.skipped { "（已有任务在跑，本次跳过）" } else { "" }
+    );
+    for item in &report.jars {
+        println!(
+            "{} {}（{} 站点，{}，{} ms）{}{}{}",
+            if item.ok { "OK  " } else { "FAIL" },
+            item.jar,
+            item.sites,
+            if item.cached { "转换缓存命中" } else { "已转换" },
+            item.elapsed_ms,
+            if item.payload.is_some() { "  payload=已安装" } else { "" },
+            if item.product.is_empty() { String::new() } else { format!("  product={}", item.product) },
+            item.error.as_ref().map(|e| format!("  error={e}")).unwrap_or_default()
+        );
+    }
+    if let Some(err) = prepare_failure(&report) {
+        return Err(err.into());
+    }
+    vbox_core::spider::catvod::jvm::shutdown_all();
+    Ok(())
+}
+
+fn prepare_failure(report: &vbox_core::spider::catvod::jvm::PrepareReport) -> Option<String> {
+    report.error.clone().or_else(|| {
+        report
+            .jars
+            .iter()
+            .find(|item| !item.ok)
+            .map(|item| item.error.clone().unwrap_or_else(|| format!("{} 准备失败", item.jar)))
+    })
+}
+
 fn jvm_convert(jar: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> {
     let rt = vbox_jvm::Runtime::locate().ok_or("没有找到 JVM 运行时（先 npm run build:jvm && npm run fetch:jre）")?;
     let opts = vbox_jvm::DexOptions {
@@ -741,7 +803,7 @@ fn jvm_call(a: JvmCallArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let started = std::time::Instant::now();
-    let mut host = vbox_jvm::HostProcess::spawn(&rt, &opts)?;
+    let host = vbox_jvm::HostProcess::spawn(&rt, &opts)?;
     let startup_ms = started.elapsed().as_millis();
     if a.warm {
         host.warm(&a.class, &a.ext, Duration::from_secs(a.timeout))?;
@@ -838,7 +900,7 @@ fn jvm_script(
     }
     let script = std::fs::read_to_string(file)?;
     let started = std::time::Instant::now();
-    let mut host = vbox_jvm::HostProcess::spawn(&rt, &opts)?;
+    let host = vbox_jvm::HostProcess::spawn(&rt, &opts)?;
     println!(
         "宿主启动: {} ms（pp={:?}）",
         started.elapsed().as_millis(),

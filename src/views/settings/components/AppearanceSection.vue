@@ -38,7 +38,7 @@ function onResetAppearance() {
         <h2 id="settings-appearance" class="section-title">外观</h2>
         <p class="section-desc">主题模式、配色与亚克力效果，修改后立即生效并保存到本地。</p>
       </div>
-      <el-button class="reset-btn" @click="onResetAppearance">
+      <el-button text class="reset-btn" @click="onResetAppearance">
         <template #icon>
           <SolarIcon name="restart" />
         </template>

@@ -8,14 +8,18 @@
 //!
 //! 约定：蜘蛛 jar 走**命令行参数**（`--serve <jar1;jar2>`），不进 classpath —— 宿主内部用
 //! `URLClassLoader` 隔离加载；`args[0]` 固定是 `ext`（`init(Context, ext)` 消费），真实参数从
-//! `args[1]` 开始。服务端是 24 线程池 + 实例池，但 Rust 侧本 crate 只做**串行**调用：
-//! 阻塞 API 的并发度由上层按站点粒度开多个宿主进程来拿，避免一个 JVM 内互相干扰。
+//! `args[1]` 开始。
+//!
+//! 并发模型（P2 后续改造）：宿主侧本来就是 24 线程池 + 实例池，回信信封按 `id` 对应；
+//! 本 crate 也不再串行化 —— 一个读线程按 `id` 把信封派发给各自的等待者，多个站点可以
+//! **同时**调用同一个常驻宿主（共享 `(jar)` 分片后，冷启动只付一次，并行度不丢）。
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -55,7 +59,7 @@ impl HostOptions {
             heap_mb: crate::runtime::DEFAULT_HEAP_MB,
             extra_jvm_args: Vec::new(),
             call_timeout: Duration::from_secs(30),
-            start_timeout: Duration::from_secs(300),
+            start_timeout,
             dex: None,
             work_dir: None,
         }
@@ -183,16 +187,22 @@ impl Reply {
 }
 
 /// 常驻宿主：一个 JVM 对应一个 jar 集合。
+///
+/// 所有字段都做了内部可变性：`call`/`warm`/`harvest_payload` 只用 `&self`，因此池里的宿主
+/// 可以**同时**服务同一只 jar 的多个站点（协议信封按 `id` 派发，见 `request`）。
 pub struct HostProcess {
-    child: Child,
-    stdin: ChildStdin,
-    rx: Receiver<String>,
+    /// 子进程句柄：`quit`/`Drop` 需要 `kill`/`wait`（只在生命周期操作里短暂持锁）。
+    child: Mutex<Child>,
+    stdin: Mutex<ChildStdin>,
+    /// 等待中的请求：`id → 回信通道`。宿主是线程池，回信顺序与请求顺序无关。
+    pending: Arc<Mutex<HashMap<String, Sender<Envelope>>>>,
     stderr: Arc<Mutex<VecDeque<String>>>,
     /// 本次宿主 stderr 的落盘文件（`<cache>/logs/host-*.log`）；创建失败则为 None。
     log_path: Option<PathBuf>,
-    next_id: u64,
-    dead: bool,
-    pp: Option<u16>,
+    next_id: AtomicU64,
+    dead: Arc<AtomicBool>,
+    /// 宿主自报的本地代理端口（0 表示未知）。
+    pp: AtomicU32,
     /// jar 内容 sha256（payloads/<sha>/ 的键；空表示取不到，不做自动安装）。
     jar_sha: String,
     /// dex/payload 缓存根目录（安装载荷用）。
@@ -464,9 +474,14 @@ impl HostProcess {
             format!("-Dtvbox.native.patch={}", work.join("native-patch").to_string_lossy()),
         );
         // 加固壳首次解密成功后：Java 侧（BaseDexClassLoader）把内层 jar 导出到
-        // `<work>/inner-payload.jar`，Rust 侧 `harvest_payload()` 自动安装成
-        // `payloads/<sha>/inner.jar`；此后同一只 jar 的宿主改走纯 Java shim，不再重复解密。
-        let payload_out = if shim_enabled {
+        // `<work>/inner-payload-*.jar`，Rust 侧 `harvest_payload()` 自动安装成
+        // `payloads/<sha>/inner.jar`；此后同一只 jar 的宿主改走纯 Java shim / 可信载荷，不再重复解密。
+        //
+        // 已安装载荷存在时**不再导出**：每个宿主重新导出 4.9MB 既浪费启动时间，又会在 work
+        // 目录堆积（实测 550 个文件 / 2.6GB，清理规则覆盖不到）。首轮仍导出一次供安装。
+        let payload_installed = !jar_sha.is_empty()
+            && crate::shell::resolve(&dex_opts.cache_dir, &jar_sha, None).is_some();
+        let payload_out = if shim_enabled || payload_installed {
             None
         } else {
             let path = work.join(format!("inner-payload-{}.jar", payload_run_token()));
@@ -519,13 +534,31 @@ impl HostProcess {
         let stdout = child.stdout.take().ok_or_else(|| JvmError::Protocol { line: "stdout 未捕获".into() })?;
         let stderr_pipe = child.stderr.take().ok_or_else(|| JvmError::Protocol { line: "stderr 未捕获".into() })?;
 
-        let (tx, rx) = mpsc::channel::<String>();
+        // 信封派发线程：宿主是 24 线程池，回信乱序；这里按 `id` 找到各自的等待者。
+        // 顺序/串行假设一旦成立，多个站点就能共用同一个常驻宿主（冷启动只付一次）。
+        let pending: Arc<Mutex<HashMap<String, Sender<Envelope>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let pending_reader = Arc::clone(&pending);
+        let dead = Arc::new(AtomicBool::new(false));
+        let dead_reader = Arc::clone(&dead);
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(|l| l.ok()) {
-                if tx.send(line).is_err() {
-                    break;
+                let Some(env) = crate::proto::parse_envelope(&line) else { continue };
+                let Some(id) = env.id.clone() else { continue };
+                let waiter = pending_reader
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+                if let Some(tx) = waiter {
+                    let _ = tx.send(env);
                 }
             }
+            // stdout 关闭 = 子进程退出：标记死亡并唤醒所有等待者（丢弃 sender → recv 立刻失败）。
+            dead_reader.store(true, Ordering::SeqCst);
+            pending_reader
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
         });
         let stderr = Arc::new(Mutex::new(VecDeque::<String>::new()));
         let stderr_writer = Arc::clone(&stderr);
@@ -563,15 +596,15 @@ impl HostProcess {
             }
         });
 
-        let mut host = HostProcess {
-            child,
-            stdin,
-            rx,
+        let host = HostProcess {
+            child: Mutex::new(child),
+            stdin: Mutex::new(stdin),
+            pending,
             stderr,
             log_path,
-            next_id: 1,
-            dead: false,
-            pp: None,
+            next_id: AtomicU64::new(1),
+            dead,
+            pp: AtomicU32::new(0),
             jar_sha,
             cache_dir: dex_opts.cache_dir.clone(),
             shim_enabled,
@@ -582,7 +615,7 @@ impl HostProcess {
     }
 
     /// `__ping__`：确认 `setupEnv` 完成（类加载器等已就绪）。
-    pub fn handshake(&mut self, timeout: Duration) -> Result<()> {
+    pub fn handshake(&self, timeout: Duration) -> Result<()> {
         let id = self.next_id_string();
         let req = serde_json::json!({"id": id, "className": "", "method": "__ping__", "args": []});
         let env = self.request(&id, &req.to_string(), timeout)?;
@@ -590,13 +623,13 @@ impl HostProcess {
             return Err(JvmError::Protocol { line: format!("__ping__ 失败：{}", env.data) });
         }
         if let Some(pp) = env.pp {
-            self.pp = Some(pp);
+            self.pp.store(u32::from(pp), Ordering::Relaxed);
         }
         Ok(())
     }
 
     /// 预热：加载蜘蛛类并预建实例（`args[0]` = ext）。
-    pub fn warm(&mut self, class: &str, ext: &str, timeout: Duration) -> Result<()> {
+    pub fn warm(&self, class: &str, ext: &str, timeout: Duration) -> Result<()> {
         let id = self.next_id_string();
         let req = serde_json::json!({"id": id, "className": class, "method": "__warm__", "args": [ext]});
         let env = self.request(&id, &req.to_string(), timeout)?;
@@ -613,7 +646,8 @@ impl HostProcess {
         Ok(())
     }
 
-    pub fn call(&mut self, call: &Call, timeout: Duration) -> Result<Reply> {
+    /// 一次调用。`&self`：同一个宿主可以并发服务多个站点（信封按 id 派发）。
+    pub fn call(&self, call: &Call, timeout: Duration) -> Result<Reply> {
         let started = Instant::now();
         let id = self.next_id_string();
         let req = serde_json::json!({
@@ -625,7 +659,7 @@ impl HostProcess {
         let env = self.request(&id, &req.to_string(), timeout)?;
         let elapsed = started.elapsed();
         if let Some(pp) = env.pp {
-            self.pp = Some(pp);
+            self.pp.store(u32::from(pp), Ordering::Relaxed);
         }
         let code = env.err.as_ref().map(|e| e.code.clone());
         Ok(Reply {
@@ -638,11 +672,14 @@ impl HostProcess {
     }
 
     pub fn pp(&self) -> Option<u16> {
-        self.pp
+        match self.pp.load(Ordering::Relaxed) {
+            0 => None,
+            port => Some(port as u16),
+        }
     }
 
     pub fn is_dead(&self) -> bool {
-        self.dead
+        self.dead.load(Ordering::SeqCst)
     }
 
     /// 本次宿主的 stderr 落盘路径（诊断用）。
@@ -654,7 +691,7 @@ impl HostProcess {
     ///
     /// 返回安装后的 `payloads/<jar sha>/inner.jar` 路径；没有可导出产物（非壳 / 已启用 shim /
     /// 还没解密）时返回 `None`。只在走原生桥（`shim_enabled == false`）的宿主上生效。
-    pub fn harvest_payload(&mut self) -> Option<PathBuf> {
+    pub fn harvest_payload(&self) -> Option<PathBuf> {
         if self.shim_enabled || self.jar_sha.is_empty() {
             return None;
         }
@@ -710,85 +747,129 @@ impl HostProcess {
         buf.iter().rev().take(n).rev().cloned().collect()
     }
 
-    fn next_id_string(&mut self) -> String {
-        let id = self.next_id;
-        self.next_id += 1;
-        id.to_string()
+    fn next_id_string(&self) -> String {
+        self.next_id.fetch_add(1, Ordering::Relaxed).to_string()
     }
 
-    /// 发一行请求，等 `id` 匹配的信封；日志泄漏行会被跳过。
-    fn request(&mut self, id: &str, line: &str, timeout: Duration) -> Result<Envelope> {
-        if self.dead {
+    /// 发一行请求，等 `id` 匹配的信封。并发安全：每个请求各自注册一个回信通道，
+    /// 读线程按 `id` 派发（宿主是线程池，回信顺序与请求顺序无关）。
+    fn request(&self, id: &str, line: &str, timeout: Duration) -> Result<Envelope> {
+        if self.is_dead() {
             return Err(JvmError::Protocol { line: "宿主已标记死亡".into() });
         }
-        if let Err(err) = writeln!(self.stdin, "{line}").and_then(|_| self.stdin.flush()) {
-            self.dead = true;
+        let (tx, rx) = mpsc::channel();
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string(), tx);
+        let written = {
+            let mut stdin = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
+            writeln!(stdin, "{line}").and_then(|_| stdin.flush())
+        };
+        if let Err(err) = written {
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(id);
+            self.dead.store(true, Ordering::SeqCst);
             return Err(JvmError::Exit { code: -1, stderr: format!("stdin 写入失败：{err}") });
         }
         let deadline = Instant::now() + timeout;
-        loop {
+        let env = loop {
             let now = Instant::now();
             if now >= deadline {
-                self.dead = true;
-                return Err(JvmError::Timeout {
-                    ms: timeout.as_millis() as u64,
-                    stderr: self.stderr_tail(20).join("\n"),
-                });
+                break None;
             }
-            match self.rx.recv_timeout(deadline - now) {
-                Ok(line) => {
-                    let Some(env) = crate::proto::parse_envelope(&line) else {
-                        continue;
-                    };
-                    if env.id.as_deref() == Some(id) {
-                        return Ok(env);
-                    }
-                }
-                Err(_) => {
-                    // 通道断开：进程已退出或 stdout 关了。
-                    let status = self.child.try_wait().ok().flatten().and_then(|s| s.code());
-                    self.dead = true;
+            match rx.recv_timeout(deadline - now) {
+                Ok(env) => break Some(env),
+                Err(RecvTimeoutError::Timeout) => break None,
+                Err(RecvTimeoutError::Disconnected) => {
+                    // 读线程退出（stdout 关闭）或宿主死亡：不再等，按退出处理。
+                    self.pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(id);
+                    let status = self
+                        .child
+                        .lock()
+                        .ok()
+                        .and_then(|mut c| c.try_wait().ok().flatten())
+                        .and_then(|s| s.code());
                     return Err(JvmError::Exit {
                         code: status.unwrap_or(-1),
                         stderr: self.stderr_tail(20).join("\n"),
                     });
                 }
             }
+        };
+        // 无论成功/超时都要摘掉注册表项：超时后迟到的回信由读线程直接丢弃。
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        match env {
+            Some(env) => Ok(env),
+            // 超时：不在这里判死宿主 —— 共享宿主上别的站点可能正正常常。
+            // 是否淘汰由调用方按错误类型决定（超时/退出会走 evict + 重试）。
+            None => Err(JvmError::Timeout {
+                ms: timeout.as_millis() as u64,
+                stderr: self.stderr_tail(20).join("\n"),
+            }),
         }
     }
 
     /// 让宿主退出（可重复调用；`self` 仍保留，供池化句柄使用）。
-    pub fn quit(&mut self, grace: Duration) {
-        if self.dead {
-            return;
+    pub fn quit(&self, grace: Duration) {
+        self.dead.store(true, Ordering::SeqCst);
+        // 已经退出的进程不用再写 quit；`try_wait` 出错时按「还在跑」处理。
+        let running = self
+            .child
+            .lock()
+            .ok()
+            .and_then(|mut child| child.try_wait().ok().flatten())
+            .is_none();
+        if running {
+            if let Ok(mut stdin) = self.stdin.lock() {
+                let _ = stdin.write_all(b"quit\n");
+                let _ = stdin.flush();
+            }
         }
-        self.dead = true;
-        let _ = self.stdin.write_all(b"quit\n");
-        let _ = self.stdin.flush();
         let deadline = Instant::now() + grace;
         loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(40)),
-                _ => {
-                    let _ = self.child.kill();
-                    let _ = self.child.wait();
-                    return;
-                }
+            let exited = self
+                .child
+                .lock()
+                .ok()
+                .and_then(|mut child| child.try_wait().ok().flatten())
+                .is_some();
+            if exited {
+                return;
             }
+            if Instant::now() >= deadline {
+                if let Ok(mut child) = self.child.lock() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(40));
         }
     }
 
-    pub fn shutdown(mut self, grace: Duration) {
+    pub fn shutdown(self, grace: Duration) {
         self.quit(grace);
     }
 }
 
 impl Drop for HostProcess {
     fn drop(&mut self) {
-        if !self.dead {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        // 无论 dead 标记如何（stdin 写失败/读线程 EOF 都会置位），都要确保子进程被回收，
+        // 否则池里淘汰的宿主可能留下一个孤儿 JVM。
+        if let Ok(mut child) = self.child.lock() {
+            if child.try_wait().ok().flatten().is_none() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
     }
 }
@@ -800,6 +881,11 @@ mod tests {
 
     fn ext_of(class: &str) -> String {
         format!("{{\"class\":\"{class}\"}}")
+    }
+
+    /// 真实样本的 ext：部分壳（如 aowu 配置中心）要求 ext 是 JSON 对象 `{}`。
+    fn sample_ext() -> String {
+        std::env::var("VBOX_JVM_SAMPLE_EXT").unwrap_or_else(|_| ext_of(""))
     }
 
     /// 需要真实运行时 + 真实 jar；用环境变量给样本，缺就跳过。
@@ -818,13 +904,47 @@ mod tests {
             return;
         };
         let opts = HostOptions::new(vec![PathBuf::from(jar)]).with_timeout(Duration::from_secs(20));
-        let mut host = HostProcess::spawn(&rt, &opts).expect("拉起宿主失败");
+        let host = HostProcess::spawn(&rt, &opts).expect("拉起宿主失败");
         let reply = host
-            .call(&Call::home_content(class, &ext_of("")), Duration::from_secs(20))
+            .call(&Call::home_content(class, &sample_ext()), Duration::from_secs(20))
             .expect("调用失败");
         assert!(reply.ok, "homeContent 失败：{}；stderr：{:?}", reply.data, host.stderr_tail(10));
         assert!(reply.data_json().is_ok(), "返回不是 JSON：{}", reply.data);
         host.shutdown(Duration::from_secs(5));
+    }
+
+    /// 同一个宿主并发服务多个站点：回信乱序也必须按 id 各归各位（一个 jar 一个宿主的并发前提）。
+    #[test]
+    fn serve_handles_concurrent_calls() {
+        let Ok(jar) = std::env::var("VBOX_JVM_SAMPLE_JAR") else {
+            eprintln!("跳过：未设置 VBOX_JVM_SAMPLE_JAR");
+            return;
+        };
+        let Ok(class) = std::env::var("VBOX_JVM_SAMPLE_CLASS") else {
+            eprintln!("跳过：未设置 VBOX_JVM_SAMPLE_CLASS");
+            return;
+        };
+        let Some(rt) = Runtime::locate() else {
+            eprintln!("跳过：没有找到 JVM 运行时");
+            return;
+        };
+        let opts = HostOptions::new(vec![PathBuf::from(jar)]).with_timeout(Duration::from_secs(30));
+        let host = Arc::new(HostProcess::spawn(&rt, &opts).expect("拉起宿主失败"));
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let h = Arc::clone(&host);
+            let class = class.clone();
+            let ext = sample_ext();
+            handles.push(std::thread::spawn(move || {
+                h.call(&Call::home_content(class, &ext), Duration::from_secs(30))
+                    .map(|r| r.ok)
+            }));
+        }
+        for handle in handles {
+            let ok = handle.join().expect("并发线程 panic").expect("并发调用失败");
+            assert!(ok, "并发 homeContent 返回失败");
+        }
+        host.quit(Duration::from_secs(5));
     }
 }
 
@@ -833,8 +953,8 @@ impl crate::pool::HostItem for HostProcess {
         HostProcess::is_dead(self)
     }
 
-    fn shutdown(&mut self) {
-        let _ = self.quit(Duration::from_secs(2));
+    fn shutdown(&self) {
+        self.quit(Duration::from_secs(2));
     }
 }
 

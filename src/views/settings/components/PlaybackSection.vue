@@ -64,6 +64,15 @@ function onHwdecChange(value: string | number | boolean | undefined) {
   if (typeof value === 'string') void save({ hwdec: value })
 }
 
+function onRetentionChange(value: string | number | boolean | undefined) {
+  if (typeof value === 'string') void save({ stageRetention: value })
+}
+
+function onHiddenCacheChange(value: string | number | boolean | undefined) {
+  const mb = Number(value)
+  if (Number.isFinite(mb) && mb >= 8) void save({ stageHiddenCacheMb: mb })
+}
+
 function onRateChange(value: string | number | boolean | undefined) {
   const rate = Number(value)
   if (Number.isFinite(rate) && rate > 0) void save({ rate })
@@ -122,10 +131,48 @@ onMounted(() => {
           </el-select>
         </span>
       </div>
+
+      <div class="field">
+        <span class="field-label">独立窗口收起后</span>
+        <span class="field-control">
+          <el-select
+            :model-value="prefs.stageRetention ?? 'releaseOnHide'"
+            :disabled="loading || saving"
+            aria-label="独立播放器窗口收起后的保留策略"
+            @change="onRetentionChange"
+          >
+            <el-option label="立即释放（省内存）" value="releaseOnHide" />
+            <el-option label="保留 5 分钟（切换更快）" value="keep5m" />
+            <el-option label="一直保留（最快）" value="always" />
+          </el-select>
+        </span>
+      </div>
+
+      <div class="field">
+        <span class="field-label">隐藏时缓存上限</span>
+        <span class="field-control">
+          <el-select
+            :model-value="prefs.stageHiddenCacheMb ?? 32"
+            :disabled="loading || saving"
+            aria-label="独立窗口隐藏时的播放缓存上限"
+            @change="onHiddenCacheChange"
+          >
+            <el-option label="16 MB（最省）" :value="16" />
+            <el-option label="32 MB（推荐）" :value="32" />
+            <el-option label="64 MB" :value="64" />
+            <el-option label="128 MB" :value="128" />
+          </el-select>
+        </span>
+      </div>
     </div>
 
     <p class="section-note">
       硬解失败会自动回退软解；字幕/音轨在播放控制条切换。
+    </p>
+    <p class="section-note">
+      独立窗口（弹窗播放）与内嵌是同一个播放器的两个宿主：普通窗口 / 小窗 / 全屏之间只改窗口几何，切换是即时的。
+      「立即释放」会在收回内嵌时销毁独立窗口与会话（省内存，下次弹出需重新准备约 0.3–0.8 秒）；
+      「保留 5 分钟 / 一直保留」期间切换更快，但会多占约 150–300 MB（可用上面的缓存上限压一压）。
     </p>
   </section>
 </template>

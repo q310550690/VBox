@@ -120,7 +120,7 @@ onMounted(() => {
         <span v-else-if="!status?.bundled" class="status-label">当前为自动探测（VBOX_NODE → node → node.exe）</span>
         <span v-if="status?.error" class="status-error">{{ status.error }}</span>
       </div>
-      <el-button :loading="loading" @click="refresh">
+      <el-button text :loading="loading" @click="refresh">
         <template #icon><SolarIcon name="refresh" /></template>
         重新检测
       </el-button>
@@ -137,7 +137,7 @@ onMounted(() => {
         <template #icon><SolarIcon name="check-circle" /></template>
         保存并检测
       </el-button>
-      <el-button :disabled="saving" @click="resetAuto">
+      <el-button text :disabled="saving" @click="resetAuto">
         <template #icon><SolarIcon name="restart" /></template>
         自动探测
       </el-button>

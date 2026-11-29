@@ -62,6 +62,16 @@ pub struct PlaybackPrefs {
     /// 画质增强模式：off / lite / standard / strong（播放器页面的「画质」开关）
     #[serde(default = "default_enhance")]
     pub enhance: String,
+    /// 独立播放器窗口收回后的保留策略：
+    /// - `releaseOnHide`：立即释放窗口与会话（省内存，下次弹出需重新准备）
+    /// - `keep5m`：保留 5 分钟（切换更快，期间额外占用内存）
+    /// - `always`：一直保留（切换最快，占用持续存在）
+    #[serde(default = "default_stage_retention")]
+    pub stage_retention: String,
+    /// 独立播放器窗口隐藏后，保留会话的 mpv 解复用缓存上限（MB）。
+    /// 只影响「隐藏但仍保留」的会话，避免看不见的窗口占着几百 MB 缓冲。
+    #[serde(default = "default_stage_hidden_cache_mb")]
+    pub stage_hidden_cache_mb: u32,
     /// 设置文件版本（用于旧版「默认音量 80」的一次性迁移）
     #[serde(default)]
     pub version: u32,
@@ -83,6 +93,33 @@ fn default_enhance() -> String {
     DEFAULT_ENHANCE.to_string()
 }
 
+fn default_stage_retention() -> String {
+    "releaseOnHide".to_string()
+}
+
+fn default_stage_hidden_cache_mb() -> u32 {
+    32
+}
+
+/// 保留策略白名单：非法值回退 releaseOnHide（最省内存）。
+pub const STAGE_RETENTION_OPTIONS: [&str; 3] = ["releaseOnHide", "keep5m", "always"];
+
+fn normalize_stage_retention(value: &str) -> String {
+    let trimmed = value.trim();
+    // 前端可能传小写/连字符写法，这里做一次宽松匹配。
+    let canonical = match trimmed.to_ascii_lowercase().as_str() {
+        "releaseonhide" | "release-on-hide" | "release_on_hide" => "releaseOnHide",
+        "keep5m" | "keep-5m" | "keep_5m" | "keep5minutes" => "keep5m",
+        "always" | "keep" | "never" => "always",
+        _ => return "releaseOnHide".to_string(),
+    };
+    canonical.to_string()
+}
+
+fn normalize_stage_hidden_cache_mb(value: u32) -> u32 {
+    value.clamp(8, 256)
+}
+
 impl Default for PlaybackPrefs {
     fn default() -> Self {
         Self {
@@ -90,6 +127,8 @@ impl Default for PlaybackPrefs {
             volume: DEFAULT_VOLUME,
             rate: DEFAULT_RATE,
             enhance: default_enhance(),
+            stage_retention: default_stage_retention(),
+            stage_hidden_cache_mb: default_stage_hidden_cache_mb(),
             version: PREFS_VERSION,
         }
     }
@@ -103,6 +142,8 @@ impl PlaybackPrefs {
             volume: normalize_volume(self.volume),
             rate: normalize_rate(self.rate),
             enhance: normalize_enhance(&self.enhance),
+            stage_retention: normalize_stage_retention(&self.stage_retention),
+            stage_hidden_cache_mb: normalize_stage_hidden_cache_mb(self.stage_hidden_cache_mb),
             version: self.version,
         }
     }
@@ -274,6 +315,9 @@ pub fn player_set_prefs(
     let mut next = store.load();
     next.hwdec = prefs.hwdec;
     next.rate = prefs.rate;
+    // 独立窗口的保留策略 / 隐藏缓存上限由设置页直接编辑，必须覆盖（音量除外）。
+    next.stage_retention = prefs.stage_retention;
+    next.stage_hidden_cache_mb = prefs.stage_hidden_cache_mb;
     store.save(&next)
 }
 
@@ -328,6 +372,7 @@ mod tests {
                 rate: 1.5,
                 enhance: "standard".to_string(),
                 version: 0,
+                ..PlaybackPrefs::default()
             })
             .unwrap();
         assert_eq!(
@@ -338,6 +383,7 @@ mod tests {
                 rate: 1.5,
                 enhance: "standard".to_string(),
                 version: PREFS_VERSION,
+                ..PlaybackPrefs::default()
             }
         );
 
@@ -367,6 +413,7 @@ mod tests {
                 rate: 0.01,
                 enhance: "ULTRA".to_string(),
                 version: 0,
+                ..PlaybackPrefs::default()
             })
             .unwrap();
         assert_eq!(saved.hwdec, "auto-safe");
@@ -381,6 +428,7 @@ mod tests {
                 rate: 10.0,
                 enhance: " LITE ".to_string(),
                 version: 0,
+                ..PlaybackPrefs::default()
             })
             .unwrap();
         assert_eq!(saved.hwdec, "no");
@@ -395,6 +443,7 @@ mod tests {
                 rate: f64::INFINITY,
                 enhance: String::new(),
                 version: 0,
+                ..PlaybackPrefs::default()
             })
             .unwrap();
         assert_eq!(saved.volume, 100.0);

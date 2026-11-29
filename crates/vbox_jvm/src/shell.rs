@@ -116,6 +116,22 @@ pub fn payload_needs_native(path: &Path) -> bool {
     walk(path)
 }
 
+/// 删除某只 jar 已安装的载荷（`payloads/<sha>/`），让下次启动重新解密。
+///
+/// 用途：加固壳每次解密出的内层 dex 变体可能不同 —— 若首轮安装的那份载荷偏偏是坏变体
+/// （实测某些变体在 native 桥/异常派发路径上直接崩），所有后续宿主都会被它钉死。
+/// 订阅准备发现「载荷相关失败」时先重置一次，再让它重新解密。
+pub fn reset_payload(cache_dir: &Path, jar_sha: &str) -> bool {
+    if jar_sha.trim().is_empty() {
+        return false;
+    }
+    let dir = payload_root(cache_dir).join(jar_sha);
+    if !dir.exists() {
+        return false;
+    }
+    std::fs::remove_dir_all(&dir).is_ok()
+}
+
 /// 把一个「已经解密并转好」的载荷 jar 安装到 `payloads/<jar_sha>/inner.jar`，并写索引。
 ///
 /// 典型用法：加固壳 jar 先用原生桥跑一次（`runtime-dex/<md5>.r2.jar` 就是解密 + 转好的

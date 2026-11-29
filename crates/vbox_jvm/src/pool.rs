@@ -22,41 +22,59 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 /// 池里的宿主抽象：只需要能判断死活、能被关掉。
-pub trait HostItem: Send + 'static {
+///
+/// `Send + Sync` 是硬要求：宿主句柄会被多个搜索线程**同时**调用（一个 jar 一个宿主，
+/// 全站共享；宿主内部是 24 线程池，Rust 侧按信封 id 派发）。
+pub trait HostItem: Send + Sync + 'static {
     fn is_dead(&self) -> bool;
-    fn shutdown(&mut self);
+    fn shutdown(&self);
 }
 
 /// 池键：jar 的稳定标识（md5/sha256 前缀）+ 可选的分片哈希。
 ///
-/// 默认按站点 ext 分片（`ext_hash = hash(ext)`）：同一 jar 的不同站点各自一个宿主，
-/// 这样多站并发搜索才能真正并行——宿主协议是**单连接串行**的（`Slot::with` 全程持锁），
-/// 共用一个宿主会让 8 路并发退化成排队（实测 11 站从 36s 变 105s）。
+/// **默认按 jar 共享**（`ext_hash = 0`）：宿主侧是 24 线程池 + `类名+ext` 实例池，ext 只是
+/// `init(Context, ext)` 的参数，不是类加载边界；正文协议又按信封 `id` 派发，所以一只 jar
+/// 的 84 个站点可以共用一个宿主并行跑 —— 冷启动只付一次（实测壳 jar 每个进程 8~12s）。
 ///
-/// `VBOX_JVM_POOL_SHARE_JAR=1` 时退回「同 jar 共用一个宿主」（省冷启动，但牺牲并行；
-/// 只在单站连续调用/排查时用）。
+/// 诊断/回退：`VBOX_JVM_POOL_PER_EXT=1`（或旧的 `VBOX_JVM_POOL_SHARE_JAR=0`）恢复
+/// 「每 ext 一个宿主」：同 jar 的不同站点完全隔离（单站崩溃不波及其它站），但冷启动 × N、
+/// 内存 × N，84 站的源在 `max_hosts` 上限下会反复淘汰重建。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PoolKey {
     pub jar: String,
     pub ext_hash: u64,
 }
 
+fn env_flag(key: &str) -> Option<bool> {
+    std::env::var(key).ok().map(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "on" | "yes"
+        )
+    })
+}
+
 impl PoolKey {
     pub fn new(jar: impl Into<String>, ext: &str) -> Self {
-        let share_jar = matches!(
-            std::env::var("VBOX_JVM_POOL_SHARE_JAR").ok().as_deref(),
-            Some("1") | Some("true") | Some("on") | Some("yes")
-        );
-        let ext_hash = if share_jar {
-            0
-        } else {
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            ext.hash(&mut hasher);
-            hasher.finish()
-        };
+        // 默认共享；PER_EXT 显式开启旧行为，SHARE_JAR=0/false 也算旧行为（兼容上一版语义）。
+        let per_ext = env_flag("VBOX_JVM_POOL_PER_EXT").unwrap_or(false)
+            || matches!(env_flag("VBOX_JVM_POOL_SHARE_JAR"), Some(false));
+        if per_ext {
+            return Self::per_ext(jar, ext);
+        }
         PoolKey {
             jar: jar.into(),
-            ext_hash,
+            ext_hash: 0,
+        }
+    }
+
+    /// 显式按 `ext` 分片（诊断/单站隔离用，等价 `VBOX_JVM_POOL_PER_EXT=1`）。
+    pub fn per_ext(jar: impl Into<String>, ext: &str) -> Self {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        ext.hash(&mut hasher);
+        PoolKey {
+            jar: jar.into(),
+            ext_hash: hasher.finish(),
         }
     }
 }
@@ -126,7 +144,7 @@ struct SlotMeta {
 
 pub struct Slot<T: HostItem> {
     pub key: PoolKey,
-    item: Mutex<T>,
+    item: Arc<T>,
     meta: Mutex<SlotMeta>,
 }
 
@@ -135,10 +153,9 @@ impl<T: HostItem> Slot<T> {
         &self.key
     }
 
-    /// 直接操作宿主（调用方自己保证串行）。
-    pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
-        let mut guard = self.item.lock().unwrap_or_else(|e| e.into_inner());
-        f(&mut guard)
+    /// 直接操作宿主（`&T`：宿主内部可变性自行保证线程安全，这里**不**串行化调用）。
+    pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        f(&self.item)
     }
 
     pub fn touch(&self) {
@@ -273,7 +290,7 @@ impl<T: HostItem> Pool<T> {
         let now = Instant::now();
         let fresh = Arc::new(Slot {
             key: key.clone(),
-            item: Mutex::new(item),
+            item: Arc::new(item),
             meta: Mutex::new(SlotMeta {
                 last_used: now,
                 created: now,
@@ -445,7 +462,7 @@ mod tests {
         fn is_dead(&self) -> bool {
             self.dead.load(Ordering::Relaxed)
         }
-        fn shutdown(&mut self) {
+        fn shutdown(&self) {
             self.dead.store(true, Ordering::Relaxed);
             self.shutdowns.fetch_add(1, Ordering::Relaxed);
         }
@@ -484,15 +501,16 @@ mod tests {
     }
 
     #[test]
-    fn ext_difference_splits_hosts() {
+    fn ext_difference_splits_hosts_when_per_ext() {
+        // 默认按 jar 共享；per_ext 是显式回退档（同 jar 不同 ext 各自一个宿主）。
+        assert_eq!(PoolKey::new("jar-a", "ext-1"), PoolKey::new("jar-a", "ext-2"));
+        let a = PoolKey::per_ext("jar-a", "ext-1");
+        let b = PoolKey::per_ext("jar-a", "ext-2");
+        assert_ne!(a, b);
         let pool: Arc<Pool<MockHost>> = Pool::new(PoolConfig::default());
         let shutdowns = Arc::new(AtomicUsize::new(0));
-        let a = pool
-            .get_or_spawn(PoolKey::new("jar-a", "{\"cookie\":1}"), spawner(1, &shutdowns))
-            .unwrap();
-        let b = pool
-            .get_or_spawn(PoolKey::new("jar-a", "{\"cookie\":2}"), spawner(2, &shutdowns))
-            .unwrap();
+        let a = pool.get_or_spawn(a, spawner(1, &shutdowns)).unwrap();
+        let b = pool.get_or_spawn(b, spawner(2, &shutdowns)).unwrap();
         assert!(!Arc::ptr_eq(&a, &b));
         assert_eq!(pool.stats().spawns, 2);
     }

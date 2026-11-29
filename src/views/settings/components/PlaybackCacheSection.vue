@@ -176,7 +176,7 @@ onMounted(() => {
         <span class="usage-value">{{ sizeText }}</span>
         <span class="usage-files">{{ filesText }}</span>
       </div>
-      <el-button :loading="refreshing" :disabled="loading" @click="refreshStatus">
+      <el-button text :loading="refreshing" :disabled="loading" @click="refreshStatus">
         <template #icon><SolarIcon name="restart" /></template>
         刷新
       </el-button>

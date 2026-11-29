@@ -40,6 +40,8 @@ import type {
   PluginOverview,
   PythonStatus,
   JvmConvertSnapshot,
+  JvmPrepareReport,
+  JvmPrepareSnapshot,
   JvmStatus,
   TelemetryStatus,
   SearchHit,
@@ -191,6 +193,14 @@ export function searchPage(params: SearchParams & { page?: number; pageSize?: nu
 // 返回预热成功的站点 key 列表（按配置顺序，最多 VBOX_JVM_PREWARM_HOSTS 个）。
 export function jvmPrewarm() {
   return invoke<string[]>('jvm_prewarm')
+}
+// 订阅准备：下载/转换 jar、安装加固壳载荷、把宿主拉进池（与配置加载后的自动任务同一流程）。
+export function jvmPrepare() {
+  return invoke<JvmPrepareReport>('jvm_prepare')
+}
+// 订阅准备进度（设置页在准备期间轮询；没有任务时返回上次结果）。
+export function jvmPrepareProgress() {
+  return invoke<JvmPrepareSnapshot>('jvm_prepare_progress')
 }
 // 搜索设置（跨源搜索线程数）
 export function searchPrefs() {
@@ -788,11 +798,45 @@ export interface PlayerWindowRequest {
   cover?: string
   /** 单片「播放时自动保存」开关当前状态 */
   autoSave?: boolean
+  /** 冷启动入场矩形（屏幕物理像素）：窗口先出现在内嵌孔位，首帧就绪后再动画到目标形态 */
+  originRect?: { x: number; y: number; width: number; height: number }
+  /** 打开后落到哪个形态：window / pip / fullscreen；详情页「小窗播放」直接传 pip */
+  stageMode?: 'window' | 'pip' | 'fullscreen'
 }
 
 /** 在独立窗口打开视频（窗口由 Rust 创建；窗口页面负责取请求并调用 player_open） */
 export function playerWindowOpen(request: PlayerWindowRequest) {
   return invoke<void>('player_window_open', { request })
+}
+
+/** 独立播放器窗口的形态：普通 / PiP 小窗 / 全屏（同一个窗口，只改几何） */
+export type StageMode = 'window' | 'pip' | 'fullscreen'
+
+export interface StageState {
+  mode: StageMode
+  /** 收回后的保留策略（来自 player.json）：releaseOnHide / keep5m / always */
+  retention: string
+  hasWindow: boolean
+}
+
+/** 切换独立窗口形态（window / pip / fullscreen） */
+export function playerWindowSetMode(mode: StageMode) {
+  return invoke<StageMode>('player_window_set_mode', { mode })
+}
+
+/** 首帧就绪：结束「从内嵌孔位长出来」的入场动画，落到目标形态 */
+export function playerWindowSettle() {
+  return invoke<void>('player_window_settle')
+}
+
+/** 当前舞台窗口形态 + 保留策略 */
+export function playerStageState() {
+  return invoke<StageState>('player_stage_state')
+}
+
+/** 页面已完成卸载（撤下原生视频、停掉 rect 同步），后端可以安全销毁窗口 */
+export function playerStageReleaseAck() {
+  return invoke<void>('player_stage_release_ack')
 }
 
 /** 取走待播请求（播放器窗口页面加载后调用；取一次即清空） */

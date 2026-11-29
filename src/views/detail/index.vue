@@ -8,6 +8,7 @@
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { emit, listen } from '@tauri-apps/api/event'
+import { getCurrentWindow } from '@tauri-apps/api/window'
 import { ElMessageBox } from 'element-plus'
 import * as api from '@/api'
 import SolarIcon from '@/components/SolarIcon.vue'
@@ -118,9 +119,19 @@ function startPlayerWindowListeners() {
     const next = toggleAutoSave()
     ui.notify(next ? '已开启本片自动保存' : '已关闭本片自动保存', 'success')
   }).then((off) => unlistenPlayerWindow.push(off))
-  // 独立窗口被关闭（原生 X / 页面内关闭按钮）：复位弹出标记，后续切集回到内嵌播放
-  void listen('player-window-closed', () => {
+  // 独立窗口被收起（Alt+F4 / 收回内嵌按钮）：恢复详情页内嵌播放，并从收起时的进度续播。
+  // 后端会保留主窗的 mpv 实例（挂起复用），这里只是重新 loadfile，不会重建播放器。
+  void listen<{ positionSec?: number }>('player-window-closed', (event) => {
     poppedOut.value = false
+    const url = playingUrl.value
+    if (!url) return
+    const start = Math.max(
+      0,
+      Number(event.payload?.positionSec) || playerSnapshot.value?.positionSec || 0,
+    )
+    void nextTick(() => {
+      void playerPane.value?.open(url, playingHeaders.value, start)
+    })
   }).then((off) => unlistenPlayerWindow.push(off))
 }
 
@@ -623,6 +634,7 @@ async function onPopOutWindow() {
   }
   const played = playing.value
   const startSec = Math.round(playerSnapshot.value?.positionSec || 0)
+  const originRect = await stageOriginRect()
   try {
     // 先标记弹出：后续切集 / 重试走 playerWindowOpen，保持在独立窗口内
     poppedOut.value = true
@@ -631,13 +643,45 @@ async function onPopOutWindow() {
       headers: playingHeaders.value,
       startSec,
       title: playingTitle.value,
+      originRect,
+      // 默认「小窗播放」：独立无边框、置顶、右下角；需要大窗时在播放器里点「放大」。
+      stageMode: 'pip',
       ...(played ? playerWindowContext(played.epTitle, played.index) : {}),
     })
-    ui.notify('已在独立播放器窗口播放', 'success')
+    ui.notify('已在独立小窗播放', 'success')
   } catch (e) {
     poppedOut.value = false
     ui.notify('打开独立播放器窗口失败：' + api.formatError(e), 'error')
   }
+}
+
+/**
+ * 当前内嵌窗格在**屏幕物理像素**里的矩形：独立窗口会先出现在这里，
+ * 首帧就绪后再动画到目标形态，用户看到的是「视频长成一个窗口」而不是黑屏等待。
+ */
+async function stageOriginRect(): Promise<{ x: number; y: number; width: number; height: number } | undefined> {
+  if (!api.isTauri) return undefined
+  const el = document.querySelector<HTMLElement>('.player-pane .player-stage')
+  if (!el) return undefined
+  try {
+    const rect = el.getBoundingClientRect()
+    if (rect.width < 2 || rect.height < 2) return undefined
+    const win = getCurrentWindow()
+    const [pos, scale] = await Promise.all([win.outerPosition(), win.scaleFactor()])
+    return {
+      x: pos.x + Math.round(rect.left * scale),
+      y: pos.y + Math.round(rect.top * scale),
+      width: Math.max(1, Math.round(rect.width * scale)),
+      height: Math.max(1, Math.round(rect.height * scale)),
+    }
+  } catch {
+    return undefined
+  }
+}
+
+/** 内嵌窗格上的「收回内嵌」：与关闭独立窗口同一条链路（后端会带回进度）。 */
+function onRecallFromStage() {
+  void api.playerWindowClose()
 }
 
 /**
@@ -1366,6 +1410,7 @@ function goList() {
               :loading-text="paneLoadingText"
               :error-text="parseErrorText"
               :auto-save="autoSaveEffective"
+              :detached="poppedOut"
               :save-info="playerSaveInfo"
               @toggle-auto-save="onToggleAutoSave"
               @retry="onPlayerRetry"
@@ -1374,6 +1419,7 @@ function goList() {
               @next="playNextEpisode"
               @select-episode="playEpisodeAt"
             @pop-out="onPopOutWindow"
+            @close-window="onRecallFromStage"
             />
           </div>
 

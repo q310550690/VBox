@@ -130,7 +130,7 @@ onMounted(() => {
         <span v-if="status?.lastTarget" class="status-label">最近跳转：{{ status.lastTarget }}</span>
         <span v-if="status?.lastError" class="status-label go-error">最近错误：{{ status.lastError }}</span>
       </div>
-      <el-button :loading="loading" @click="load">
+      <el-button text :loading="loading" @click="load">
         <template #icon><SolarIcon name="refresh" /></template>
         刷新状态
       </el-button>
@@ -158,7 +158,7 @@ onMounted(() => {
           controls-position="right"
           :disabled="api.demoMode || loading || !enabled"
         />
-        <el-button :loading="saving" :disabled="api.demoMode || !enabled || !canSavePort" @click="savePort">
+        <el-button type="primary" :loading="saving" :disabled="api.demoMode || !enabled || !canSavePort" @click="savePort">
           应用端口
         </el-button>
         <el-button :loading="saving" :disabled="api.demoMode || !enabled" @click="restart">重启服务</el-button>

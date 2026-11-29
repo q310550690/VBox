@@ -25,6 +25,12 @@ const props = withDefaults(
   allowMini?: boolean
   /** 独立播放器窗口内隐藏「弹窗播放」（本身已是独立窗口） */
   allowPopOut?: boolean
+  /** 独立播放器窗口内显示「收回内嵌播放」 */
+  allowPopIn?: boolean
+  /** 独立播放器窗口内显示「PiP 小窗」按钮（同一窗口改几何，不重建播放器） */
+  allowPip?: boolean
+  /** 当前是否处于 PiP 小窗态 */
+  pip?: boolean
     /** 禁用全部控件（error / opening 时） */
     disabled?: boolean
     /** 循环播放开关状态 */
@@ -64,6 +70,9 @@ const props = withDefaults(
     mini: false,
   allowMini: true,
     allowPopOut: true,
+    allowPopIn: false,
+    allowPip: false,
+    pip: false,
     disabled: false,
     loop: false,
     danmaku: false,
@@ -105,6 +114,8 @@ const emit = defineEmits<{
   (e: 'rate', value: number): void
   (e: 'toggle-mini'): void
   (e: 'pop-out'): void
+  (e: 'pop-in'): void
+  (e: 'toggle-pip'): void
   (e: 'set-intro'): void
   (e: 'set-outro'): void
   (e: 'clear-intro'): void
@@ -447,6 +458,12 @@ const presetOpenId = ref<string | null>(null)
 
 function supportsPresets(plugin: PluginInfo) {
   return plugin.shaders.length > 1
+}
+
+/** 弹窗播放 / 收回内嵌：按当前窗口模式决定 emit 哪个事件 */
+function onPopToggle() {
+  if (props.allowPopIn) emit('pop-in')
+  else emit('pop-out')
 }
 
 function onPluginClick(plugin: PluginInfo) {
@@ -1338,10 +1355,33 @@ function episodeText(episode: Episode, index: number): string {
           </button>
         </el-tooltip>
 
-        <!-- 弹窗播放：切到独立播放器窗口（挖洞定位 / HDR 场景）；独立窗口内隐藏 -->
+        <!-- PiP 小窗：独立窗口内把同一窗口缩成右下角置顶小窗（不重建播放器） -->
         <el-tooltip
-          v-if="allowPopOut"
-          content="弹窗播放"
+          v-if="allowPip"
+          :content="pip ? '放大窗口' : '小窗播放（置顶）'"
+          placement="top"
+          :show-after="400"
+        >
+          <button
+            type="button"
+            class="pc-btn"
+            :class="{ 'is-active': pip }"
+            :disabled="disabled"
+            :aria-pressed="pip"
+            :aria-label="pip ? '放大窗口' : '小窗播放'"
+            @click="emit('toggle-pip')"
+          >
+            <SolarIcon
+              :name="pip ? 'square-arrow-right-up' : 'to-pip'"
+              :size="18"
+            />
+          </button>
+        </el-tooltip>
+
+        <!-- 弹窗播放 / 收回内嵌：主窗切到独立播放器窗口，独立窗口里收回详情页内嵌 -->
+        <el-tooltip
+          v-if="allowPopOut || allowPopIn"
+          :content="allowPopIn ? '收回内嵌播放' : '小窗播放（独立置顶）'"
           placement="top"
           :show-after="400"
         >
@@ -1349,11 +1389,11 @@ function episodeText(episode: Episode, index: number): string {
             type="button"
             class="pc-btn"
             :disabled="disabled"
-            aria-label="弹窗播放"
-            @click="emit('pop-out')"
+            :aria-label="allowPopIn ? '收回内嵌播放' : '小窗播放'"
+            @click="onPopToggle"
           >
             <SolarIcon
-              name="square-arrow-right-up"
+              :name="allowPopIn ? 'quit-pip' : 'to-pip'"
               :size="18"
             />
           </button>

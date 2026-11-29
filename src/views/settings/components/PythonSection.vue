@@ -156,7 +156,7 @@ onMounted(() => {
         <span v-else-if="!status?.bundled" class="status-label">当前为自动探测（VBOX_PYTHON → 已知安装目录 / py launcher → python → python3）</span>
         <span v-if="status?.error" class="status-error">{{ status.error }}</span>
       </div>
-      <el-button :loading="loading" @click="refresh">
+      <el-button text :loading="loading" @click="refresh">
         <template #icon><SolarIcon name="refresh" /></template>
         重新检测
       </el-button>
@@ -173,7 +173,7 @@ onMounted(() => {
         <template #icon><SolarIcon name="check-circle" /></template>
         保存并检测
       </el-button>
-      <el-button :disabled="saving" @click="resetAuto">
+      <el-button text :disabled="saving" @click="resetAuto">
         <template #icon><SolarIcon name="restart" /></template>
         自动探测
       </el-button>
@@ -187,7 +187,7 @@ onMounted(() => {
     <div class="install-row">
       <span class="install-label">未安装 Python（Windows）可执行：</span>
       <code class="pip-command">{{ installCommand }}</code>
-      <el-button @click="copyInstall">
+      <el-button text @click="copyInstall">
         <template #icon><SolarIcon name="copy" /></template>
         复制
       </el-button>
@@ -217,7 +217,7 @@ onMounted(() => {
 
     <div class="pip-row">
       <code class="pip-command">{{ pipCommand }}</code>
-      <el-button @click="copyPip">
+      <el-button text @click="copyPip">
         <template #icon><SolarIcon name="copy" /></template>
         复制
       </el-button>

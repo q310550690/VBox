@@ -116,11 +116,11 @@ onBeforeUnmount(() => {
     </HintBar>
 
     <div class="log-toolbar">
-      <el-button :loading="loading" @click="load">
+      <el-button text :loading="loading" @click="load">
         <template #icon><SolarIcon name="refresh" :size="14" /></template>
         刷新
       </el-button>
-      <el-button :disabled="api.demoMode" @click="onOpenWindow">
+      <el-button text :disabled="api.demoMode" @click="onOpenWindow">
         <template #icon><SolarIcon name="maximize-square" :size="14" /></template>
         独立窗口
       </el-button>
@@ -128,7 +128,7 @@ onBeforeUnmount(() => {
         <template #icon><SolarIcon name="download" :size="14" /></template>
         导出日志
       </el-button>
-      <el-button :loading="clearing" :disabled="!logs.length" @click="onClear">
+      <el-button text type="danger" :loading="clearing" :disabled="!logs.length" @click="onClear">
         <template #icon><SolarIcon name="trash-bin-minimalistic" :size="14" /></template>
         清空
       </el-button>

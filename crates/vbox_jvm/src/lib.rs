@@ -21,7 +21,7 @@ mod proto;
 mod runtime;
 
 pub use dex::{
-    active_conversions, class_total, convert_progress, ensure_loadable, extract_zip,
+    active_conversions, cached_product, class_total, convert_progress, ensure_loadable, extract_zip,
     needs_conversion, progress_begin, progress_finish, progress_line, sha256_file,
     ConvertProgress, DexOptions,
 };
@@ -30,8 +30,8 @@ pub use errors::{JvmError, Result};
 pub use host::{Call, HostOptions, HostProcess, Reply};
 pub use shell_family::{fingerprint as shell_fingerprint, ShellFingerprint};
 pub use shell::{
-    describe as describe_payload, install_payload, payload_root, resolve as resolve_payload,
-    unsupported_hint, Payload,
+    describe as describe_payload, install_payload, payload_root, reset_payload,
+    resolve as resolve_payload, unsupported_hint, Payload,
 };
 pub use pool::{HostItem, Lease, Pool, PoolConfig, PoolKey, PoolSpawnError, PoolStats, Slot};
 pub use proto::{Envelope, Probe};

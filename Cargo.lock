@@ -2651,6 +2651,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "vbox_session"
+version = "0.1.2"
+
+[[package]]
+name = "vbox_video"
+version = "0.1.2"
+
+[[package]]
 name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"

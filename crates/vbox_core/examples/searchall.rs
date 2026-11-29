@@ -100,6 +100,7 @@ fn main() {
                 println!("  {site}\t{count}");
             }
         }
+        vbox_core::spider::catvod::jvm::shutdown_all();
         return;
     }
 
@@ -152,4 +153,6 @@ fn main() {
         threads,
         started.elapsed().as_millis()
     );
+    // 基准跑完就关掉池里的宿主：否则子 JVM 会一直挂着，脚本/CI 会等很久才退出。
+    vbox_core::spider::catvod::jvm::shutdown_all();
 }

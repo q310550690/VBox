@@ -378,6 +378,10 @@ export interface PlaybackPrefs {
   rate: number
   /** 画质增强（Anime4K 超分）：off / lite / standard / strong（播放器页面开关） */
   enhance?: string
+  /** 独立播放器窗口收回后的保留策略：releaseOnHide（省内存）/ keep5m / always */
+  stageRetention?: string
+  /** 隐藏但仍保留的会话的 mpv 解缓存上限（MB） */
+  stageHiddenCacheMb?: number
   /** 设置文件版本（后端迁移旧版「默认音量」用，前端无需关心） */
   version?: number
 }
@@ -893,6 +897,64 @@ export interface JvmConvertProgress {
 export interface JvmConvertSnapshot {
   active: number
   items: JvmConvertProgress[]
+}
+
+/** 单个 jar 的「订阅准备」结果（后端 `prepare`）。 */
+export interface JvmPrepareJar {
+  /** 配置里的 jar 字段（已去掉查询参数） */
+  jar: string
+  /** 这只 jar 覆盖多少个配置站点 */
+  sites: number
+  /** 转换产物是否直接命中缓存 */
+  cached: boolean
+  /** 转换后的 class jar 或原 jar */
+  product: string
+  /** 已安装的加固壳载荷（payloads/<sha>/inner.jar） */
+  payload?: string | null
+  ok: boolean
+  elapsedMs: number
+  error?: string | null
+}
+
+/** 一次「订阅准备」的汇总。 */
+export interface JvmPrepareReport {
+  jars: JvmPrepareJar[]
+  elapsedMs: number
+  /** 已有准备任务在跑（本次跳过） */
+  skipped: boolean
+  error?: string | null
+}
+
+/** 单个 jar 的准备阶段（设置页轮询用）。 */
+export interface JvmPrepareProgress {
+  jar: string
+  /** 这只 jar 覆盖多少个配置站点 */
+  sites: number
+  /** 转换产物是否直接命中缓存 */
+  cached: boolean
+  /** pending / download / convert / convert-cached / warm / payload / done / error */
+  stage: string
+  done: boolean
+  ok: boolean
+  elapsedMs: number
+  error?: string | null
+}
+
+/** 一次准备的整体进度快照。 */
+export interface JvmPrepareSnapshot {
+  running: boolean
+  /** 不同的 jar 数量 */
+  total: number
+  /** 这些 jar 一共覆盖多少个站点 */
+  sites: number
+  finished: number
+  /** 本次真正做了 dex→jar 转换的 jar 数 */
+  converted: number
+  /** 转换产物直接命中缓存的 jar 数 */
+  reused: number
+  elapsedMs: number
+  jars: JvmPrepareProgress[]
+  error?: string | null
 }
 
 /** 兼容层缺失的 Android/TVBox 类（诊断用） */

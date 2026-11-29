@@ -116,15 +116,17 @@ onMounted(() => {
     <div class="net-toolbar">
       <span class="net-title">最近请求（最多 100 条）</span>
       <span class="net-spacer" />
-      <el-button :loading="logLoading" @click="loadLog">
-        <template #icon><SolarIcon name="refresh" /></template>
-        刷新
-      </el-button>
-      <el-button
-        :disabled="!events.length"
-        :loading="logClearing"
-        @click="clearLog"
-      >
+      <el-button text :loading="logLoading" @click="loadLog">
+        <template #icon><SolarIcon name="refresh" /></template>
+        刷新
+      </el-button>
+      <el-button
+        text
+        type="danger"
+        :disabled="!events.length"
+        :loading="logClearing"
+        @click="clearLog"
+      >
         <template #icon><SolarIcon name="trash-bin-minimalistic" /></template>
         清空
       </el-button>

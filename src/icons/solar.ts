@@ -59,6 +59,7 @@ import playbackSpeed from '@/assets/solar-linear/solar--playback-speed-linear.sv
 import playlist from '@/assets/solar-linear/solar--playlist-linear.svg?raw'
 import quitFullScreen from '@/assets/solar-linear/solar--quit-full-screen-linear.svg?raw'
 import quitPip from '@/assets/solar-linear/solar--quit-pip-linear.svg?raw'
+import toPip from '@/assets/solar-linear/solar--to-pip-linear.svg?raw'
 import ranking from '@/assets/solar-linear/solar--ranking-linear.svg?raw'
 import panelLeftClose from '@/assets/solar-linear/solar--panel-left-close-linear.svg?raw'
 import panelLeftOpen from '@/assets/solar-linear/solar--panel-left-open-linear.svg?raw'
@@ -133,6 +134,7 @@ export const solarIcons = {
   'panel-left-close': panelLeftClose,
   'panel-left-open': panelLeftOpen,
   'quit-pip': quitPip,
+  'to-pip': toPip,
   'ranking': ranking,
   refresh,
   'refresh-circle': refreshCircle,

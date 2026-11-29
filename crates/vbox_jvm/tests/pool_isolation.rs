@@ -2,7 +2,7 @@
 //!
 //! 用假的 `HostItem`，因此不需要 JRE；真 JRE 的端到端放在 `vbox_core/tests/jvm_lane.rs`。
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,23 +10,23 @@ use vbox_jvm::{HostItem, Pool, PoolConfig, PoolKey, PoolSpawnError};
 
 struct MockHost {
     id: usize,
-    dead: bool,
+    dead: AtomicBool,
     spawns: Arc<AtomicUsize>,
 }
 
 impl MockHost {
     fn new(id: usize, spawns: &Arc<AtomicUsize>) -> Self {
         spawns.fetch_add(1, Ordering::SeqCst);
-        MockHost { id, dead: false, spawns: Arc::clone(spawns) }
+        MockHost { id, dead: AtomicBool::new(false), spawns: Arc::clone(spawns) }
     }
 }
 
 impl HostItem for MockHost {
     fn is_dead(&self) -> bool {
-        self.dead
+        self.dead.load(Ordering::SeqCst)
     }
-    fn shutdown(&mut self) {
-        self.dead = true;
+    fn shutdown(&self) {
+        self.dead.store(true, Ordering::SeqCst);
     }
 }
 
@@ -59,12 +59,23 @@ fn pool_isolates_by_jar_and_ext() {
         .expect("同 key 应复用");
     assert_eq!(slot1b.with(|h| h.id), id1, "同 key 不得重建");
 
-    // 同 jar 不同 ext 必须隔离
+    // 默认（按 jar 共享）：同 jar 不同 ext 复用同一个宿主，冷启动只付一次
     let (c, s3) = (PoolKey::new("a.jar", "ext-b"), Arc::clone(&spawns));
     let slot3 = pool
         .get_or_spawn(c, move || Ok::<_, ()>(MockHost::new(3, &s3)))
-        .expect("同 jar 不同 ext 应各起宿主");
-    assert_ne!(slot3.with(|h| h.id), id1, "ext 不同必须隔离（蜘蛛按 ext 初始化）");
+        .expect("同 jar 不同 ext 默认应复用");
+    assert_eq!(slot3.with(|h| h.id), id1, "默认按 jar 共享：同 jar 不同 ext 复用宿主");
+
+    // 回退档：per_ext 键仍然隔离（单站崩溃隔离用）
+    let (p1, s4) = (PoolKey::per_ext("a.jar", "ext-a"), Arc::clone(&spawns));
+    let per1 = pool
+        .get_or_spawn(p1, move || Ok::<_, ()>(MockHost::new(4, &s4)))
+        .unwrap();
+    let (p2, s5) = (PoolKey::per_ext("a.jar", "ext-b"), Arc::clone(&spawns));
+    let per2 = pool
+        .get_or_spawn(p2, move || Ok::<_, ()>(MockHost::new(5, &s5)))
+        .unwrap();
+    assert_ne!(per1.with(|h| h.id), per2.with(|h| h.id), "per_ext 回退档必须隔离");
 }
 
 #[test]
@@ -100,7 +111,7 @@ fn dead_host_is_replaced_not_reused() {
     let pool: Arc<Pool<MockHost>> = Pool::new(cfg(2));
     let (k, s1) = (PoolKey::new("x.jar", "e"), Arc::clone(&spawns));
     let slot = pool.get_or_spawn(k.clone(), move || Ok::<_, ()>(MockHost::new(1, &s1))).unwrap();
-    slot.with(|h| h.dead = true);
+    slot.with(|h| h.dead.store(true, Ordering::SeqCst));
 
     let (k2, s2) = (PoolKey::new("x.jar", "e"), Arc::clone(&spawns));
     let again = pool.get_or_spawn(k2, move || Ok::<_, ()>(MockHost::new(2, &s2))).unwrap();

@@ -100,38 +100,42 @@ defineExpose({ updateArrows })
           {{ lineLabels[index] }}
         </button>
       </div>
-      content="向前滚动"
-      placement="bottom"
-      :show-after="300"
-      :disabled="!canScrollLeft"
-    >
-      <el-button
-        class="chips-arrow is-left"
-        :class="{ 'is-hidden': !canScrollLeft }"
-        circle
-        :aria-hidden="!canScrollLeft"
-        :tabindex="canScrollLeft ? 0 : -1"
-        aria-label="向前滚动"
-        @click="scrollByStep(-1)"
+      <el-tooltip
+        content="向前滚动"
+        placement="bottom"
+        :show-after="300"
+        :disabled="!canScrollLeft"
       >
-        <SolarIcon name="alt-arrow-left" :size="14" />
-      </el-button>
-      content="向后滚动"
-      placement="bottom"
-      :show-after="300"
-      :disabled="!canScrollRight"
-    >
-      <el-button
-        class="chips-arrow is-right"
-        :class="{ 'is-hidden': !canScrollRight }"
-        circle
-        :aria-hidden="!canScrollRight"
-        :tabindex="canScrollRight ? 0 : -1"
-        aria-label="向后滚动"
-        @click="scrollByStep(1)"
+        <el-button
+          class="chips-arrow is-left"
+          :class="{ 'is-hidden': !canScrollLeft }"
+          circle
+          :aria-hidden="!canScrollLeft"
+          :tabindex="canScrollLeft ? 0 : -1"
+          aria-label="向前滚动"
+          @click="scrollByStep(-1)"
+        >
+          <SolarIcon name="alt-arrow-left" :size="14" />
+        </el-button>
+      </el-tooltip>
+      <el-tooltip
+        content="向后滚动"
+        placement="bottom"
+        :show-after="300"
+        :disabled="!canScrollRight"
       >
-        <SolarIcon name="alt-arrow-right" :size="14" />
-      </el-button>
+        <el-button
+          class="chips-arrow is-right"
+          :class="{ 'is-hidden': !canScrollRight }"
+          circle
+          :aria-hidden="!canScrollRight"
+          :tabindex="canScrollRight ? 0 : -1"
+          aria-label="向后滚动"
+          @click="scrollByStep(1)"
+        >
+          <SolarIcon name="alt-arrow-right" :size="14" />
+        </el-button>
+      </el-tooltip>
     </div>
   </div>
 </template>

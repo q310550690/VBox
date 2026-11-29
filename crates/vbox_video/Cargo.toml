@@ -1,0 +1,7 @@
+[package]
+name = "vbox_video"
+version = "0.1.2"
+edition = "2021"
+description = "VBox 视频表面抽象：Windows / macOS / Linux 宿主表面（只做表面，不做 mpv）"
+
+[dependencies]

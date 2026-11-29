@@ -54,6 +54,21 @@ cargo run -p vbox_cli -- jvm-ping --runs 5     # 装配 + 冷启动（P0 实测�
 cargo test -p vbox_jvm                        # 7 个单测（含真实运行时探针）
 ```
 
+## 宿主池与冷启动
+
+- **一个 jar 一个宿主**：池键默认只用 jar 缓存路径（`VBOX_JVM_POOL_PER_EXT=1` 可回到
+  「每 ext 一个宿主」）。同一只 jar 的 84 个站点共用一个常驻 JVM，冷启动只付一次；
+  宿主内 `SpiderPool` 按 `类名+ext` 隔离实例，Rust 侧按信封 `id` 并发派发，互不排队。
+- **订阅准备**：配置加载/切换线路后，后台对每只不同 jar 做「下载 → dex→jar 转换
+  （sha256 产物缓存）→ 宿主预热 → 安装加固壳内层载荷」，宿主留在池里。设置页
+  「JVM 车道 → 立即准备」是同一个流程（幂等）。
+- **预热**：App 启动时按 jar 去重预热，`VBOX_JVM_PREWARM_PARALLEL`（默认 2）控制并发，
+  `VBOX_JVM_PREWARM_BUDGET_SECS`（默认 150s）控制总预算。
+- **缓存清理**（宿主启动时 best-effort）：`work/inner-payload-*.jar` 按 24h 年龄 +
+  256MB 总量（`VBOX_JVM_PAYLOAD_KEEP_HOURS` / `VBOX_JVM_PAYLOAD_MAX_MB`）清理，
+  `work/hs_err_pid*.log` 只留最新 20 份，`work/native/` 按 12h + 512MB 清理。
+  手动跑一次：`VBOX_CLEANUP_WORK=<work> cargo test -p vbox_jvm --lib prune_real_work_manual -- --ignored --nocapture`。
+
 ## 打包
 
 `scripts/ensure-tools.mjs` 的 `TOOLS.jvm` 会先跑 `build-jvm.mjs`，再跑 `fetch-jre.ps1`；

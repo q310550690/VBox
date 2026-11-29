@@ -48,6 +48,8 @@ pub const ENV_NATIVE_KEEP_HOURS: &str = "VBOX_JVM_NATIVE_KEEP_HOURS";
 pub const ENV_NATIVE_MAX_MB: &str = "VBOX_JVM_NATIVE_MAX_MB";
 /// 内层载荷 jar 保留时长（小时）。
 pub const ENV_PAYLOAD_KEEP_HOURS: &str = "VBOX_JVM_PAYLOAD_KEEP_HOURS";
+/// `work/` 下内层载荷 jar 总大小上限（MB）。
+pub const ENV_PAYLOAD_MAX_MB: &str = "VBOX_JVM_PAYLOAD_MAX_MB";
 /// 总开关：`0`/`false`/`off`/`no` 时不做任何清理。
 pub const ENV_CLEANUP: &str = "VBOX_JVM_CLEANUP";
 
@@ -57,6 +59,10 @@ pub const DEFAULT_NATIVE_KEEP_HOURS: u64 = 12;
 pub const DEFAULT_NATIVE_MAX_MB: u64 = 512;
 /// 内层载荷默认保留 24 小时。
 pub const DEFAULT_PAYLOAD_KEEP_HOURS: u64 = 24;
+/// `work/` 下内层载荷总量默认上限 256 MB（单个约 4.9 MB；只靠年龄的话旧版本一小时能攒下几个 GB）。
+pub const DEFAULT_PAYLOAD_MAX_MB: u64 = 256;
+/// `work/hs_err_pid*.log`（JVM 崩溃日志）最多保留的份数。
+pub const DEFAULT_CRASH_LOG_KEEP: usize = 20;
 /// 安全阀：最近 10 分钟内改动过的文件一律不动（可能正被运行中的宿主使用）。
 pub const SAFETY_WINDOW: Duration = Duration::from_secs(10 * 60);
 
@@ -69,6 +75,8 @@ pub struct CleanupConfig {
     pub native_max_bytes: u64,
     /// 内层载荷 jar 保留时长。
     pub payload_keep: Duration,
+    /// `work/` 下内层载荷 jar 总大小上限（字节）。
+    pub payload_max_bytes: u64,
     /// 安全阀：mtime 晚于 `now - safety_window` 的文件不删。
     pub safety_window: Duration,
     /// `false` 时直接返回空报告（等价于 `VBOX_JVM_CLEANUP=0`）。
@@ -81,6 +89,7 @@ impl Default for CleanupConfig {
             native_keep: hours_to_duration(DEFAULT_NATIVE_KEEP_HOURS),
             native_max_bytes: mb_to_bytes(DEFAULT_NATIVE_MAX_MB),
             payload_keep: hours_to_duration(DEFAULT_PAYLOAD_KEEP_HOURS),
+            payload_max_bytes: mb_to_bytes(DEFAULT_PAYLOAD_MAX_MB),
             safety_window: SAFETY_WINDOW,
             enabled: true,
         }
@@ -99,6 +108,9 @@ impl CleanupConfig {
         }
         if let Some(hours) = env_u64(ENV_PAYLOAD_KEEP_HOURS) {
             cfg.payload_keep = hours_to_duration(hours);
+        }
+        if let Some(mb) = env_u64(ENV_PAYLOAD_MAX_MB) {
+            cfg.payload_max_bytes = mb_to_bytes(mb);
         }
         if let Some(enabled) = env_flag(ENV_CLEANUP) {
             cfg.enabled = enabled;
@@ -143,6 +155,7 @@ pub fn prune_work_dir_with(work: &Path, cfg: &CleanupConfig) -> PruneReport {
     }
     prune_native_dir(&work.join("native"), cfg, &mut report);
     prune_payload_jars(work, cfg, &mut report);
+    prune_crash_logs(work, cfg, &mut report);
     report
 }
 
@@ -211,17 +224,78 @@ fn prune_native_dir(native: &Path, cfg: &CleanupConfig, report: &mut PruneReport
     }
 }
 
-/// `work/inner-payload-*.jar`（含旧名 `inner-payload.jar`）按年龄清理。
+/// `work/inner-payload-*.jar`（含旧名 `inner-payload.jar`）：年龄清理 + 总量上限。
 fn prune_payload_jars(work: &Path, cfg: &CleanupConfig, report: &mut PruneReport) {
     let Some(files) = scan_files(work, report) else {
         return;
     };
     let now = SystemTime::now();
+    let mut total_bytes: u64 = 0;
+    let mut survivors: Vec<FileEntry> = Vec::new();
     for file in files {
-        let removable = is_payload_jar(&file.path)
-            && !is_fresh(file.modified, now, cfg.safety_window)
+        if !is_payload_jar(&file.path) {
+            continue;
+        }
+        let removable = !is_fresh(file.modified, now, cfg.safety_window)
             && is_older_than(file.modified, now, cfg.payload_keep);
-        if !removable {
+        if removable {
+            match fs::remove_file(&file.path) {
+                Ok(()) => {
+                    report.removed_files += 1;
+                    report.removed_bytes += file.len;
+                    continue;
+                }
+                Err(_) => report.errors += 1,
+            }
+        }
+        total_bytes = total_bytes.saturating_add(file.len);
+        survivors.push(file);
+    }
+
+    // 总量上限：旧版本每个宿主都会导出 ~4.9MB，光靠年龄（24h）也能攒到几个 GB。
+    if total_bytes <= cfg.payload_max_bytes {
+        return;
+    }
+    survivors.sort_by(|a, b| {
+        a.modified
+            .cmp(&b.modified)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    let newest = survivors.len().saturating_sub(1);
+    for (idx, file) in survivors.iter().enumerate() {
+        if total_bytes <= cfg.payload_max_bytes || idx == newest {
+            break;
+        }
+        if is_fresh(file.modified, now, cfg.safety_window) {
+            continue;
+        }
+        match fs::remove_file(&file.path) {
+            Ok(()) => {
+                report.removed_files += 1;
+                report.removed_bytes += file.len;
+                total_bytes = total_bytes.saturating_sub(file.len);
+            }
+            Err(_) => report.errors += 1,
+        }
+    }
+}
+
+/// `work/hs_err_pid*.log`（JVM 崩溃日志）：只保留最新 N 份，避免长期积累。
+fn prune_crash_logs(work: &Path, cfg: &CleanupConfig, report: &mut PruneReport) {
+    let Some(files) = scan_files(work, report) else {
+        return;
+    };
+    let now = SystemTime::now();
+    let mut logs: Vec<FileEntry> = files
+        .into_iter()
+        .filter(|f| is_crash_log(&f.path))
+        .collect();
+    if logs.len() <= DEFAULT_CRASH_LOG_KEEP {
+        return;
+    }
+    logs.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| b.path.cmp(&a.path)));
+    for file in logs.into_iter().skip(DEFAULT_CRASH_LOG_KEEP) {
+        if is_fresh(file.modified, now, cfg.safety_window) {
             continue;
         }
         match fs::remove_file(&file.path) {
@@ -389,6 +463,15 @@ fn is_payload_jar(path: &Path) -> bool {
     lower == "inner-payload.jar" || (lower.starts_with("inner-payload-") && lower.ends_with(".jar"))
 }
 
+/// JVM 崩溃日志（`hs_err_pid*.log`）：宿主偶尔会被壳/原生桥打崩，这类文件只留最新几份。
+fn is_crash_log(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("hs_err_pid") && lower.ends_with(".log")
+}
+
 /// mtime 是否落在安全阀窗口内（含 mtime 在未来/取不到的情况：无法判断就不删）。
 fn is_fresh(modified: SystemTime, now: SystemTime, window: Duration) -> bool {
     match now.duration_since(modified) {
@@ -474,9 +557,14 @@ mod tests {
         }
         fs::write(path, vec![0u8; len]).unwrap();
         if age > Duration::ZERO {
-            let file = fs::OpenOptions::new().write(true).open(path).unwrap();
-            file.set_modified(SystemTime::now() - age).unwrap();
+            set_age(path, age);
         }
+    }
+
+    /// 单独调整 mtime（同一测试里造出「新旧不同」的候选，用于总量上限/份数上限）。
+    fn set_age(path: &Path, age: Duration) {
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(SystemTime::now() - age).unwrap();
     }
 
     fn dir_total(dir: &Path) -> u64 {
@@ -525,8 +613,8 @@ mod tests {
             "{report:?}"
         );
         assert_eq!(report.errors, 0, "{report:?}");
-        // work + work/native 都被枚举。
-        assert_eq!(report.scanned_dirs, 2, "{report:?}");
+        // work/native + work（载荷 / 崩溃日志各自枚举一次）。
+        assert_eq!(report.scanned_dirs, 3, "{report:?}");
         assert!(!awenso_old.exists());
         assert!(!pvideo_old.exists());
         assert!(!so_old.exists());
@@ -700,14 +788,54 @@ mod tests {
         assert_eq!(report.removed_bytes, 8192, "{report:?}");
         assert_eq!(report.errors, 0, "{report:?}");
         assert_eq!(
-            report.scanned_dirs, 1,
-            "work/native 不存在，只枚举 work：{report:?}"
+            report.scanned_dirs, 2,
+            "work/native 不存在，只枚举 work（载荷 + 崩溃日志各一次）：{report:?}"
         );
         assert!(!old_unique.exists());
         assert!(!old_legacy.exists(), "旧固定名 inner-payload.jar 也要清");
         assert!(fresh.exists());
         assert!(not_a_jar.exists());
         assert!(partial.exists(), "非 .jar 后缀的中间产物不动");
+    }
+
+    #[test]
+    fn payload_jars_pruned_by_size_cap() {
+        let root = CleanupDir::new("payload_cap");
+        let work = root.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        // 三个未过年龄线（24h）的老载荷，总量 12KB；上限 8KB → 只能留最新两个（按 mtime 从旧到新删）。
+        let oldest = work.join("inner-payload-1-1-0.jar");
+        let middle = work.join("inner-payload-1-1-1.jar");
+        let newest = work.join("inner-payload-1-1-2.jar");
+        make_file(&oldest, 4096, hours(6));
+        make_file(&middle, 4096, hours(5));
+        make_file(&newest, 4096, hours(4));
+
+        let mut config = cfg();
+        config.payload_max_bytes = 8192;
+        let report = prune_work_dir_with(&work, &config);
+
+        assert_eq!(report.removed_files, 1, "{report:?}");
+        assert_eq!(report.removed_bytes, 4096, "{report:?}");
+        assert!(!oldest.exists(), "最旧的应被总量上限删掉");
+        assert!(middle.exists());
+        assert!(newest.exists());
+    }
+
+    #[test]
+    fn crash_logs_keep_only_newest() {        let root = CleanupDir::new("crash_logs");
+        let work = root.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        for i in 0..25 {
+            let path = work.join(format!("hs_err_pid{}.log", 1000 + i));
+            make_file(&path, 128, hours(48));
+            set_age(&path, hours(48 - i));
+        }
+        let report = prune_work_dir_with(&work, &cfg());
+
+        assert_eq!(report.removed_files, 5, "{report:?}");
+        assert!(work.join("hs_err_pid1024.log").exists(), "最新的 20 份保留");
+        assert!(!work.join("hs_err_pid1000.log").exists(), "最旧的应清掉");
     }
 
     #[test]
@@ -723,5 +851,29 @@ mod tests {
 
         assert_eq!(report, PruneReport::default());
         assert!(old.exists());
+    }
+
+    /// 手动对真实 work 目录跑一次清理并打印报告：
+    /// `VBOX_CLEANUP_WORK=<dir> cargo test -p vbox_jvm --lib prune_real_work -- --ignored --nocapture`
+    ///
+    /// 注意：在受限/沙箱环境里跑测试时，删除用户目录可能被拒绝（`errors` 变大、`removed_files` 为 0），
+    /// 这是进程沙箱的写权限问题，不是清理规则失效。
+    #[test]
+    #[ignore = "会真的删除 VBOX_CLEANUP_WORK 下的缓存文件"]
+    fn prune_real_work_manual() {
+        let Some(dir) = std::env::var_os("VBOX_CLEANUP_WORK") else {
+            eprintln!("跳过：未设置 VBOX_CLEANUP_WORK");
+            return;
+        };
+        let work = PathBuf::from(dir);
+        let before = fs::read_dir(&work).map(|rd| rd.count()).unwrap_or(0);
+        let report = prune_work_dir_with(&work, &cfg());
+        let after = fs::read_dir(&work).map(|rd| rd.count()).unwrap_or(0);
+        eprintln!(
+            "work={} entries {} → {}；report={report:?}",
+            work.display(),
+            before,
+            after
+        );
     }
 }

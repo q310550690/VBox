@@ -1,17 +1,13 @@
 <!-- 设置页 · JVM 车道：运行时状态、宿主池、dex 转换缓存清理、覆盖口径 -->
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import SolarIcon from '@/components/SolarIcon.vue'
 import HintBar from '@/components/HintBar.vue'
-import SiteUiDialog from '@/components/SiteUiDialog.vue'
 import * as api from '@/api'
-import type { SiteUiSession } from '@/api/siteUi'
-import { useConfigStore } from '@/store/config'
 import { useUiStore } from '@/store/ui'
 import type { JvmConvertSnapshot, JvmStatus, TelemetryStatus } from '@/types'
 
 const ui = useUiStore()
-const config = useConfigStore()
 
 const status = ref<JvmStatus | null>(null)
 const convert = ref<JvmConvertSnapshot | null>(null)
@@ -145,50 +141,7 @@ async function openLogs() {
     ui.notify('打开日志目录失败：' + api.formatError(e), 'error')
   }
 }
-/* ---------------- 站点配置中心（JVM UI 桥） ---------------- */
-
-/** 带 jar 的 type=3 站点：跑在 JVM 车道，action 里才有 login/switch/thread/backup */
-const jarSites = computed(() =>
-  config.sites.filter((site) => site.type === 3 && (site.jar ?? '').trim() !== ''),
-)
-
-const siteUiKey = ref('')
-const siteUiOpening = ref(false)
-const siteUiSession = ref<SiteUiSession | null>(null)
-
-// 站点列表异步加载：默认选中第一个可用的 jar 站点
-watch(
-  jarSites,
-  (sites) => {
-    if (!sites.length) {
-      siteUiKey.value = ''
-      return
-    }
-    if (!sites.some((site) => site.key === siteUiKey.value)) siteUiKey.value = sites[0].key
-  },
-  { immediate: true },
-)
-
-async function openSiteUi() {
-  if (siteUiOpening.value || !siteUiKey.value) return
-  siteUiOpening.value = true
-  error.value = ''
-  try {
-    const session = await api.siteUiOpen(siteUiKey.value)
-    siteUiSession.value = session
-    ui.notify(`已打开「${session.siteName}」配置中心`, 'success')
-  } catch (e) {
-    error.value = api.formatError(e)
-    ui.notify('打开配置中心失败：' + error.value, 'error')
-  } finally {
-    siteUiOpening.value = false
-  }
-}
-
-/** 弹窗自己已经关掉后端会话，这里只收起组件 */
-function closeSiteUi() {
-  siteUiSession.value = null
-}
+/* ---------------- 站点配置中心已迁到「点播页 → 当前站点 → 设置」 ---------------- */
 
 let progressTimer: number | undefined
 
@@ -205,10 +158,11 @@ onUnmounted(() => {
 <template>
   <section class="settings-section" aria-labelledby="settings-jvm">
     <header class="section-head">
-      <h2 id="settings-jvm" class="section-title">JVM 车道（jar 蜘蛛）</h2>
+      <h2 id="settings-jvm" class="section-title">JVM 运行时（jar 蜘蛛）</h2>
       <p class="section-desc">
-        type=3 的 jar 蜘蛛在进程外的真 JRE 17 上跑原始字节码：兼容层提供 Android/TVBox 的类，
-        dex 样本按需转成 class 后缓存。没有可用运行时时会自动退回原生家族。
+        jar 蜘蛛在进程外的真 JRE 17 上跑原始字节码：兼容层提供 Android/TVBox 的类，
+        dex 样本按需转成 class 后缓存。这里只放引擎诊断；jar 转换进度与站点配置在
+        「订阅管理」和「点播页」里。
       </p>
     </header>
 
@@ -228,7 +182,7 @@ onUnmounted(() => {
         </span>
         <span v-if="status?.cacheDir" class="status-label">转换缓存：{{ status.cacheDir }}</span>
       </div>
-      <el-button :loading="loading" @click="load">
+      <el-button text :loading="loading" @click="load">
         <template #icon><SolarIcon name="refresh" /></template>
         刷新状态
       </el-button>
@@ -299,11 +253,11 @@ onUnmounted(() => {
     </div>
 
     <div class="jvm-actions">
-      <el-button :loading="clearing" @click="clearCache">
+      <el-button text :loading="clearing" @click="clearCache">
         <template #icon><SolarIcon name="trash-bin-minimalistic" /></template>
         清理 dex 转换缓存
       </el-button>
-      <el-button @click="openLogs">
+      <el-button text @click="openLogs">
         <template #icon><SolarIcon name="folder-open" /></template>
         打开宿主日志目录
       </el-button>
@@ -319,8 +273,8 @@ onUnmounted(() => {
       </p>
       <div class="jvm-actions">
         <el-button :loading="telBusy" @click="exportDiagnostics">导出诊断包</el-button>
-        <el-button :loading="telBusy" @click="openFeedbackIssue">生成反馈 Issue</el-button>
-        <el-button :loading="telBusy" @click="clearTelemetry">清空记录</el-button>
+        <el-button text :loading="telBusy" @click="openFeedbackIssue">生成反馈 Issue</el-button>
+        <el-button text :loading="telBusy" @click="clearTelemetry">清空记录</el-button>
       </div>
       <p class="jvm-tip">记录目录：<code>{{ tel.dir }}</code>（安装 ID {{ tel.installId }}）</p>
     </div>
@@ -329,45 +283,6 @@ onUnmounted(() => {
       加固壳站点会返回 <code>catvod.host.shell_unsupported</code>：这类 jar 的 init 要跑 ARM native 解密，
       需要离线工具或厂商提供解密后的载荷（放到 <code>payloads/&lt;jar sha256&gt;/index.json</code>）。
     </p>
-
-    <div class="jvm-site-ui">
-      <h3 class="jvm-site-ui-title">站点配置中心</h3>
-      <p class="jvm-tip">
-        网盘登录、线路切换、线程与备份等配置由 jar 蜘蛛的 <code>action</code> 弹窗驱动：
-        打开后自动执行 <code>login</code>，把它的 Android 弹窗渲染成 VBox 弹窗，操作结果实时回填。
-      </p>
-      <div class="jvm-actions">
-        <el-select
-          v-model="siteUiKey"
-          class="jvm-site-ui-select"
-          filterable
-          placeholder="选择 type=3 的 jar 站点"
-          :disabled="siteUiOpening"
-        >
-          <el-option v-for="site in jarSites" :key="site.key" :label="site.name" :value="site.key" />
-        </el-select>
-        <el-button
-          type="primary"
-          :loading="siteUiOpening"
-          :disabled="!jarSites.length"
-          @click="openSiteUi"
-        >
-          <template #icon><SolarIcon name="settings" /></template>
-          打开配置中心
-        </el-button>
-        <span v-if="siteUiOpening" class="jvm-tip">正在启动 JVM 宿主（约 10 秒）…</span>
-        <span v-else-if="!jarSites.length" class="jvm-tip">
-          当前订阅没有带 jar 的 type=3 站点。
-        </span>
-      </div>
-    </div>
-
-    <SiteUiDialog
-      v-if="siteUiSession"
-      :session-id="siteUiSession.sessionId"
-      :site-name="siteUiSession.siteName || siteUiKey"
-      @close="closeSiteUi"
-    />
 
     <HintBar v-if="error" variant="error">{{ error }}</HintBar>
   </section>
@@ -548,23 +463,6 @@ onUnmounted(() => {
 .jvm-convert-sub {
   font-size: 12px;
   opacity: 0.65;
-}
-
-.jvm-site-ui {
-  margin-top: var(--space-3);
-  padding-top: var(--space-3);
-  border-top: 1px solid var(--el-border-color-lighter);
-}
-
-.jvm-site-ui-title {
-  margin: 0 0 6px;
-  color: var(--el-text-color-primary);
-  font-size: 14px;
-  font-weight: 600;
-}
-
-.jvm-site-ui-select {
-  width: 240px;
 }
 
 </style>

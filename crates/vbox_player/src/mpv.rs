@@ -470,6 +470,21 @@ impl Player {
             .set_property(self.handle, "speed", &format!("{clamped:.2}"))
     }
 
+    /// 限制网络流的解复用缓存（MB）。用于「窗口隐藏但仍保留」的会话：
+    /// mpv 默认会缓存到 150 MiB 正向 + 75 MiB 回退，看不见的窗口不该长期占着这么多内存。
+    ///
+    /// 这是尽力而为：旧版 mpv 或非网络流可能拒绝该属性，失败忽略。
+    pub fn set_cache_limits(&self, max_mb: u32) {
+        let head = max_mb.clamp(8, 256);
+        let back = (head / 4).max(4);
+        let _ = self
+            .api
+            .set_property(self.handle, "demuxer-max-bytes", &format!("{head}MiB"));
+        let _ = self
+            .api
+            .set_property(self.handle, "demuxer-max-back-bytes", &format!("{back}MiB"));
+    }
+
     /// 设置硬解模式（运行时 `hwdec` 属性；空串回退 `auto-safe`）。
     ///
     /// 个别平台/旧版 mpv 可能拒绝运行时切换硬解，调用方可以忽略错误

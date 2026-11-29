@@ -205,6 +205,26 @@ pub fn needs_conversion(path: &Path) -> Result<bool> {
     Ok(false)
 }
 
+/// 转换产物是否已经缓存（不触发任何转换，供「订阅准备」显示「已缓存/需转换」）。
+///
+/// 返回 `Some(path)` 表示该 jar 已经可加载：要么本来就含 `.class`（返回源路径），
+/// 要么 `<sha>.v4.jar` 已在缓存里且通过质量闸门。
+pub fn cached_product(jar: &Path, opts: &DexOptions) -> Option<PathBuf> {
+    if !needs_conversion(jar).ok()? {
+        return Some(jar.to_path_buf());
+    }
+    let digest = sha256_file(jar).ok()?;
+    let out = opts.cache_dir.join(product_name(&digest));
+    let meta = std::fs::metadata(&out).ok()?;
+    if !meta.is_file() || meta.len() <= 1024 {
+        return None;
+    }
+    if class_count(&out).ok()? == 0 {
+        return None;
+    }
+    Some(out)
+}
+
 /// 确保得到一个可被 JVM 加载的 jar：原样可用则返回原路径，否则返回转换后的缓存路径。
 pub fn ensure_loadable(runtime: &Runtime, jar: &Path, opts: &DexOptions) -> Result<PathBuf> {
     if !needs_conversion(jar)? {

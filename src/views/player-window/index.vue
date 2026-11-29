@@ -53,12 +53,38 @@ function applyRequest(req: api.PlayerWindowRequest) {
   void (async () => {
     try {
       await paneRef.value?.open(req.url, req.headers, req.startSec)
+      // 等首帧真正出来再结束「从内嵌孔位长出来」的入场动画：
+      // 建会话 + loadfile 已经花掉大部分时间，剩下的靠动画盖住，避免先黑一段再变形。
+      await waitFirstFrame()
+      await api.playerWindowSettle()
+      // 打开形态由后端 pending mode 决定（详情页「小窗播放」= pip），同步给控制条。
+      await paneRef.value?.syncStageMode?.()
     } catch (e) {
       errorText.value = api.formatError(e)
     } finally {
       loading.value = false
     }
   })()
+}
+
+/** 本文档状态：idle / error 之外都算“已开始” */
+function waitFirstFrame(timeoutMs = 1500): Promise<void> {
+  const started = Date.now()
+  return new Promise((resolve) => {
+    const tick = () => {
+      const state = paneRef.value?.state
+      const ready =
+        Boolean(state) &&
+        (state!.status === 'playing' || state!.status === 'paused') &&
+        (state!.width > 0 || state!.positionSec > 0)
+      if (ready || Date.now() - started >= timeoutMs) {
+        resolve()
+        return
+      }
+      window.setTimeout(tick, 60)
+    }
+    tick()
+  })
 }
 
 /* ---------------- 播放器窗口 → 主窗口事件 ---------------- */
@@ -135,7 +161,28 @@ onMounted(async () => {
   } catch (e) {
     console.warn('[VBox] 订阅 player-window-parse-error 失败：', e)
   }
-  // 4) 取走首次打开窗口时暂存的待播请求（取一次即清空）
+  // 4) 后端即将销毁窗口：先卸载页面（撤下原生视频），再 ack 让它安全 destroy
+  try {
+    unlisteners.push(
+      await listen('stage-prepare-release', () => {
+        void (async () => {
+          try {
+            await paneRef.value?.prepareRelease?.()
+          } catch {
+            /* 卸载失败也要 ack，否则后端只能等超时 */
+          }
+          try {
+            await api.playerStageReleaseAck()
+          } catch {
+            /* 窗口可能已在关闭途中 */
+          }
+        })()
+      }),
+    )
+  } catch (e) {
+    console.warn('[VBox] 订阅 stage-prepare-release 失败：', e)
+  }
+  // 5) 取走首次打开窗口时暂存的待播请求（取一次即清空）
   try {
     const pending = await api.playerWindowTake()
     if (pending && !appliedOnce) {
