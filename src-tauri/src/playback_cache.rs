@@ -1,4 +1,4 @@
-﻿//! 播放缓存（HLS 边下边播的分片缓存）保留策略、统计与清理。
+//! 播放缓存（HLS 边下边播的分片缓存）保留策略、统计与清理。
 //!
 //! 背景：播放缓存目录曾是「进程内临时目录」——应用启动时清空、停止播放时删除。
 //! 现在改为**跨重启保留**，并把清理交给用户可配置的策略：
@@ -11,11 +11,13 @@
 //! 缓存目录：`<下载目录>/cache/hls/`（与下载共用下载目录，见 `download::DownloadStore`）。
 //! 这里只负责策略与清理，目录归属仍是 `hls_proxy`。
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
+use tauri::State;
 
 /// 设置文件名（位于 app_data_dir 下）
 const FILE_NAME: &str = "playback-cache.json";
@@ -148,7 +150,22 @@ pub fn cache_status(root: &Path, prefs: &PlaybackCachePrefs) -> PlaybackCacheSta
 ///    （避免只删一半分片留下无法复用的残缺缓存）；
 /// 2. 大小上限 > 0：剩余文件按 mtime 从旧到新删到总量不超过上限；
 /// 3. 顺手清掉空目录（异常退出/手动删除留下的空壳）。
+///
+/// 不保护任何目录，适合启动/无播放会话时调用。
+#[allow(dead_code)] // 生产路径统一走 protected 版本；保留给测试与外部调用
 pub fn prune_cache(root: &Path, prefs: &PlaybackCachePrefs) -> PruneReport {
+    prune_cache_protected(root, prefs, &HashSet::new())
+}
+
+/// 与 [`prune_cache`] 相同，但跳过 `protected` 里的会话目录。
+///
+/// 播放中的分片目录不能按保留策略删：否则边下边播会突然需要重新拉流、拖动卡顿。
+/// 这些目录等会话结束（不再受保护）后，会在下一次清理时按策略处理。
+pub fn prune_cache_protected(
+    root: &Path,
+    prefs: &PlaybackCachePrefs,
+    protected: &HashSet<PathBuf>,
+) -> PruneReport {
     let mut report = PruneReport::default();
     if !root.is_dir() {
         return report;
@@ -163,6 +180,9 @@ pub fn prune_cache(root: &Path, prefs: &PlaybackCachePrefs) -> PruneReport {
             ))
             .unwrap_or(SystemTime::UNIX_EPOCH);
         for dir in immediate_dirs(root) {
+            if protected.contains(&dir) {
+                continue;
+            }
             let newest = newest_mtime(&dir);
             let expired = newest.map(|mtime| mtime < cutoff).unwrap_or(true);
             if expired {
@@ -184,6 +204,9 @@ pub fn prune_cache(root: &Path, prefs: &PlaybackCachePrefs) -> PruneReport {
                 if total <= prefs.max_bytes {
                     break;
                 }
+                if protected.iter().any(|dir| path.starts_with(dir)) {
+                    continue;
+                }
                 if std::fs::remove_file(&path).is_ok() {
                     total = total.saturating_sub(size);
                     report.removed_files += 1;
@@ -198,18 +221,25 @@ pub fn prune_cache(root: &Path, prefs: &PlaybackCachePrefs) -> PruneReport {
 }
 
 /// 清空播放缓存（保留缓存根目录本身），返回清理后的状态。
+#[allow(dead_code)] // 生产路径统一走 clear_cache_except；保留给测试与外部调用
 pub fn clear_cache(root: &Path) -> Result<(), String> {
+    clear_cache_except(root, &HashSet::new())
+}
+
+/// 清空播放缓存，但保留 `protected` 里的目录（正在播放的会话）。
+pub fn clear_cache_except(root: &Path, protected: &HashSet<PathBuf>) -> Result<(), String> {
     if !root.is_dir() {
-        std::fs::create_dir_all(root).map_err(|err| {
-            format!("创建播放缓存目录失败({}): {err}", root.display())
-        })?;
+        std::fs::create_dir_all(root)
+            .map_err(|err| format!("创建播放缓存目录失败({}): {err}", root.display()))?;
         return Ok(());
     }
-    let entries = std::fs::read_dir(root).map_err(|err| {
-        format!("读取播放缓存目录失败({}): {err}", root.display())
-    })?;
+    let entries = std::fs::read_dir(root)
+        .map_err(|err| format!("读取播放缓存目录失败({}): {err}", root.display()))?;
     for entry in entries.flatten() {
         let path = entry.path();
+        if protected.contains(&path) {
+            continue;
+        }
         let result = if path.is_dir() {
             std::fs::remove_dir_all(&path)
         } else {
@@ -301,7 +331,10 @@ fn dir_stats(root: &Path) -> (u64, u64) {
 
 /// 目录内所有文件里最新的 mtime（目录为空/不可读时返回 None）。
 fn newest_mtime(dir: &Path) -> Option<SystemTime> {
-    collect_files(dir).into_iter().map(|(_, _, mtime)| mtime).max()
+    collect_files(dir)
+        .into_iter()
+        .map(|(_, _, mtime)| mtime)
+        .max()
 }
 
 /// 删除空目录（递归，保留 `root` 本身）。
@@ -340,17 +373,9 @@ pub fn playback_cache_set_prefs(
     store: tauri::State<'_, std::sync::Arc<PlaybackCacheStore>>,
 ) -> Result<PlaybackCachePrefs, String> {
     let saved = store.save(&prefs)?;
-    let report = prune_cache(hls.cache_root(), &saved);
-    if report.removed_files > 0 {
-        crate::logs::push(
-            "info",
-            format!(
-                "播放缓存已按新策略清理：{} 个文件 / {:.1} MB",
-                report.removed_files,
-                report.removed_bytes as f64 / (1024.0 * 1024.0)
-            ),
-        );
-    }
+    // 走代理的清理入口：正在播放的会话目录会被保护，不会因为改设置而把当前分片删掉。
+    // prune_now 内部会记录清理日志，这里不重复打。
+    let _ = hls.prune_now();
     Ok(saved)
 }
 
@@ -360,23 +385,143 @@ pub fn playback_cache_status(
     hls: tauri::State<'_, std::sync::Arc<crate::hls_proxy::HlsProxy>>,
     store: tauri::State<'_, std::sync::Arc<PlaybackCacheStore>>,
 ) -> PlaybackCacheStatus {
-    cache_status(hls.cache_root(), &store.load())
+    cache_status(&hls.cache_root(), &store.load())
 }
 
-/// 清空播放缓存（保留目录），返回清理后的状态。
+/// 清空播放缓存（保留目录与正在播放的会话），返回清理后的状态。
 #[tauri::command]
 pub fn playback_cache_clear(
     hls: tauri::State<'_, std::sync::Arc<crate::hls_proxy::HlsProxy>>,
     store: tauri::State<'_, std::sync::Arc<PlaybackCacheStore>>,
 ) -> Result<PlaybackCacheStatus, String> {
+    hls.clear_cache_preserving_active()?;
     let root = hls.cache_root();
-    clear_cache(root)?;
-    let status = cache_status(root, &store.load());
+    let status = cache_status(&root, &store.load());
     crate::logs::push(
         "info",
-        format!("播放缓存已清空：释放 {} MB", status.bytes as f64 / (1024.0 * 1024.0)),
+        format!(
+            "播放缓存已清空：释放 {} MB",
+            status.bytes as f64 / (1024.0 * 1024.0)
+        ),
     );
     Ok(status)
+}
+
+/// 下载页「缓存」列表：按最近使用时间倒序。
+#[tauri::command]
+pub fn playback_cache_list(
+    hls: State<'_, Arc<crate::hls_proxy::HlsProxy>>,
+) -> Vec<crate::hls_proxy::CachedEpisode> {
+    hls.list_cached()
+}
+
+/// 播放一个缓存条目：完整缓存返回本地离线 m3u8；否则回退原始 source。
+#[tauri::command]
+pub fn playback_cache_play(
+    hls: State<'_, Arc<crate::hls_proxy::HlsProxy>>,
+    id: String,
+) -> Result<crate::hls_proxy::CachePlay, String> {
+    hls.play_cached(&id)
+}
+
+/// 历史记录 / 详情页按集查缓存：命中后返回可直接打开的播放信息。
+#[tauri::command]
+pub fn playback_cache_lookup(
+    hls: State<'_, Arc<crate::hls_proxy::HlsProxy>>,
+    info: crate::download::SavedFileInfo,
+) -> Option<crate::hls_proxy::CachePlay> {
+    let entry = hls.lookup_cached(&info)?;
+    hls.play_cached(&entry.id).ok()
+}
+
+/// 删除一个缓存条目（正在被 HLS 会话使用时拒绝）。
+#[tauri::command]
+pub fn playback_cache_remove(
+    hls: State<'_, Arc<crate::hls_proxy::HlsProxy>>,
+    id: String,
+) -> Result<(), String> {
+    hls.remove_cached(&id)
+}
+
+/// 从缓存导出成品：
+/// - 完整缓存 → 后台离线导出，登记到下载页；
+/// - 不完整但有 source → 走普通缓存优先下载任务（缺什么补什么）。
+#[tauri::command]
+pub fn playback_cache_download(
+    app: tauri::AppHandle,
+    hls: State<'_, Arc<crate::hls_proxy::HlsProxy>>,
+    store: State<'_, crate::download::DownloadStore>,
+    id: String,
+) -> Result<crate::download::DownloadTask, String> {
+    let (_dir, manifest, complete) = hls.cached_manifest(&id)?;
+    let info = crate::hls_proxy::cache_saved_info(&manifest);
+    if let Some(active) = store.find_active_task_for(&info) {
+        return Ok(active);
+    }
+    if !complete {
+        if manifest.source.trim().is_empty() {
+            return Err("缓存不完整，且没有可用的原始播放地址".to_string());
+        }
+        let task = store.create_task(crate::download::DownloadStart {
+            site_key: info.site_key.clone(),
+            site_name: info.site_name.clone(),
+            line: info.line.clone(),
+            vod_id: info.vod_id.clone(),
+            ep_index: Some(info.ep_index),
+            name: info.name.clone(),
+            ep_title: info.ep_title.clone(),
+            cover: info.cover.clone(),
+            url: manifest.source.clone(),
+            headers: Some(manifest.headers.iter().cloned().collect()),
+            priority: Some(0),
+        })?;
+        store.start_worker(app);
+        return Ok(task);
+    }
+
+    // 已有成品时直接返回，避免同一集从缓存再导出一份（缓存页仍保留，可手动删除）。
+    // 裸缓存没有站点/集信息，无法可靠匹配成品，交给导出流程生成新文件。
+    if !info.site_key.trim().is_empty() {
+        if let Some(existing) = store.find_completed_file_for(&info) {
+            return Ok(existing);
+        }
+    }
+    let export_task = store.begin_local_export(&info)?;
+    let task_id = export_task.id.clone();
+    let hls = Arc::clone(hls.inner());
+    let store = store.inner().clone();
+    let media_dir = store.media_dir();
+    let dest_dir = crate::download::episode_dir_for_info(&media_dir, &info);
+    let stem = crate::download::episode_stem_for_info(&media_dir, &info);
+    let cache_id = id.clone();
+    std::thread::Builder::new()
+        .name("vbox-cache-offline-export".into())
+        .spawn(move || {
+            let control = crate::hls_proxy::ExportControl::new();
+            let _monitor = crate::player::ExportProgressMonitor::start(
+                store.clone(),
+                task_id.clone(),
+                control.clone(),
+            );
+            match hls.export_cached(&cache_id, &dest_dir, &stem, Some(&control)) {
+                Ok(path) => match store.complete_local_export(&task_id, &path) {
+                    Ok(_) => crate::logs::push(
+                        "info",
+                        format!("缓存离线导出完成: {}", path.display()),
+                    ),
+                    Err(err) => crate::logs::push(
+                        "warn",
+                        format!("缓存离线导出完成但登记失败: {err}"),
+                    ),
+                },
+                Err(err) => {
+                    let _ = store.fail_local_export(&task_id, &err);
+                    crate::logs::push("error", format!("缓存离线导出失败: {err}"));
+                }
+            }
+        })
+        .map_err(|err| format!("启动缓存导出线程失败: {err}"))?;
+    Ok(export_task)
 }
 
 /* ---------------- 单元测试 ---------------- */
@@ -390,16 +535,17 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "vbox-playback-cache-test-{}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0),
-            seq
-        ))
-        .join(tag);
+        let dir = std::env::temp_dir()
+            .join(format!(
+                "vbox-playback-cache-test-{}-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0),
+                seq
+            ))
+            .join(tag);
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -424,7 +570,13 @@ mod tests {
     /// 默认值：两项都不限制；归一化夹到安全范围。
     #[test]
     fn prefs_default_and_normalize() {
-        assert_eq!(PlaybackCachePrefs::default(), PlaybackCachePrefs { max_bytes: 0, retention_days: 0 });
+        assert_eq!(
+            PlaybackCachePrefs::default(),
+            PlaybackCachePrefs {
+                max_bytes: 0,
+                retention_days: 0
+            }
+        );
         let normalized = PlaybackCachePrefs {
             max_bytes: u64::MAX,
             retention_days: u32::MAX,

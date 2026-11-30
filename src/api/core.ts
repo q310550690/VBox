@@ -5,6 +5,8 @@
 import { invoke } from '@tauri-apps/api/core'
 import type {
   AddResult,
+  CachePlay,
+  CachedEpisode,
   Category,
   ConfigInspection,
   DownloadAction,
@@ -302,6 +304,10 @@ export interface PlayerOpenParams {
   url: string
   headers?: Record<string, string>
   startSec?: number
+  /** 剧集元信息：HLS 会话会写入播放缓存 manifest（缓存页/离线播放/历史命中） */
+  mediaInfo?: DownloadFileInfo
+  /** true = 不创建 HLS 代理（离线 m3u8 直接由本地服务提供） */
+  forceDirect?: boolean
 }
 
 // 打开直链（后端会替换当前媒体）
@@ -310,6 +316,8 @@ export function playerOpen(params: PlayerOpenParams) {
     url: params.url,
     headers: params.headers,
     startSec: params.startSec,
+    mediaInfo: params.mediaInfo,
+    forceDirect: params.forceDirect,
   })
 }
 // 关闭并释放播放器
@@ -505,6 +513,26 @@ export function playbackCacheStatus() {
 // 清空播放缓存，返回清理后的状态
 export function playbackCacheClear() {
   return invoke<PlaybackCacheStatus>('playback_cache_clear')
+}
+// 下载页「缓存」列表
+export function playbackCacheList() {
+  return invoke<CachedEpisode[]>('playback_cache_list')
+}
+// 播放缓存条目（完整缓存 -> 离线 m3u8；否则回退 source）
+export function playbackCachePlay(id: string) {
+  return invoke<CachePlay>('playback_cache_play', { id })
+}
+// 按剧集信息查缓存并返回播放信息（历史记录优先命中）
+export function playbackCacheLookup(info: DownloadFileInfo) {
+  return invoke<CachePlay | null>('playback_cache_lookup', { info })
+}
+// 从缓存离线导出/下载
+export function playbackCacheDownload(id: string) {
+  return invoke<DownloadTask>('playback_cache_download', { id })
+}
+// 删除缓存条目
+export function playbackCacheRemove(id: string) {
+  return invoke<void>('playback_cache_remove', { id })
 }
 
 /* ---------------- 收藏（SQLite） ---------------- */
@@ -802,6 +830,10 @@ export interface PlayerWindowRequest {
   cover?: string
   /** 单片「播放时自动保存」开关当前状态 */
   autoSave?: boolean
+  /** 剧集元信息（写播放缓存 manifest） */
+  mediaInfo?: DownloadFileInfo
+  /** true = 本地离线 m3u8，不再走 HLS 代理 */
+  forceDirect?: boolean
   /** 冷启动入场矩形（屏幕物理像素）：窗口先出现在内嵌孔位，首帧就绪后再动画到目标形态 */
   originRect?: { x: number; y: number; width: number; height: number }
   /** 打开后落到哪个形态：window / pip / fullscreen；详情页「小窗播放」直接传 pip */

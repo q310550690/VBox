@@ -149,7 +149,12 @@ fn handle_request(request: Request, root: &Path, hls: &Arc<HlsProxy>) -> Result<
         "/img" => handle_img(request, &query),
         "/proxy" => handle_proxy(request, &query),
         _ if HlsProxy::matches(&path) => hls.handle(request, &path),
-        _ if path.starts_with("/file/") => handle_file(request, root, &path["/file/".len()..]),
+        _ if path.starts_with("/file/") => {
+            // 离线播放会通过 /file/ 直接读缓存目录里的分片；这些文件没有扩展名，
+            // 但同样需要 Range 流式读取（否则大分片会被 10MB 上限拒绝）。
+            let cache_root = hls.cache_root();
+            handle_file(request, root, &cache_root, &path["/file/".len()..])
+        }
         _ => respond_text(request, 404, "not found", "text/plain; charset=utf-8"),
     }
 }
@@ -161,7 +166,12 @@ fn handle_request(request: Request, root: &Path, hls: &Arc<HlsProxy>) -> Result<
 /// - `C:/...`、`/C:/...`（以及 Unix 风格 `/...`）按绝对路径处理（任务要求兼容），
 ///   其余相对 `root`；
 /// - 相对路径 canonicalize 后必须仍在 root 内（防符号链接逃逸）。
-fn handle_file(request: Request, root: &Path, decoded_path: &str) -> Result<(), String> {
+fn handle_file(
+    request: Request,
+    root: &Path,
+    cache_root: &Path,
+    decoded_path: &str,
+) -> Result<(), String> {
     let normalized = decoded_path.replace('\\', "/");
 
     if normalized.is_empty() || normalized.contains('\0') {
@@ -219,7 +229,11 @@ fn handle_file(request: Request, root: &Path, decoded_path: &str) -> Result<(), 
     }
 
     let total = meta.len();
-    let media = is_media_path(&canonical);
+    // 缓存分片文件名是 md5、没有扩展名，但离线播放同样需要 Range/流式读取。
+    let cache_root = cache_root
+        .canonicalize()
+        .unwrap_or_else(|_| cache_root.to_path_buf());
+    let media = is_media_path(&canonical) || canonical.starts_with(&cache_root);
     // 非媒体文件维持原来的 10MB 内存上限；媒体文件允许按 Range 流式读取，
     // 供本地播放器 seek（尤其是 moov 在文件尾部的 MP4）。
     if total as usize > MAX_RESPONSE_BYTES && !media {

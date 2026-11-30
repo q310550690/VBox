@@ -410,6 +410,44 @@ export interface PlaybackCacheStatus {
   retentionDays: number
 }
 
+/** 下载页「缓存」列表的一集（后端 CacheManifest + 磁盘统计聚合） */
+export interface CachedEpisode {
+  /** 缓存目录名（内容指纹），后续播放/下载/删除使用 */
+  id: string
+  /** 缓存目录绝对路径 */
+  dir: string
+  siteKey: string
+  siteName?: string
+  line: string
+  vodId?: string
+  epIndex: number
+  name: string
+  epTitle: string
+  cover?: string
+  bytes: number
+  files: number
+  segmentTotal: number
+  segmentCached: number
+  /** 视频/音频分片、init、密钥全部在本地 */
+  complete: boolean
+  /** 是否有原始 source（不完整时可以在线补流/下载） */
+  hasSource: boolean
+  lastUsedAt: number
+  updatedAt: number
+}
+
+/** 缓存播放信息：完整缓存给离线 m3u8；否则回退 source */
+export interface CachePlay {
+  id: string
+  url: string
+  headers: Record<string, string>
+  /** true = 本地 m3u8，不要再交给 HLS 代理 */
+  forceDirect: boolean
+  offline: boolean
+  title: string
+  info?: DownloadFileInfo
+}
+
 /* ---------------- 运行日志 ---------------- */
 
 /** 一条运行日志（后端 logs_recent） */

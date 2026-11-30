@@ -18,9 +18,10 @@ use aes::Aes128;
 use cbc::Decryptor;
 use cipher::block_padding::NoPadding;
 use cipher::{BlockDecryptMut, KeyIvInit};
+use serde::{Deserialize, Serialize};
 
 /// 分片加密方式
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KeyMethod {
     /// 整段 AES-128-CBC（本地可解）
     Aes128,
@@ -29,7 +30,7 @@ pub enum KeyMethod {
 }
 
 /// 一个分片引用的密钥：地址 + 可选显式 IV（不写则用 sequence number）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyRef {
     /// 密钥文件绝对地址
     pub url: String,
@@ -40,7 +41,8 @@ pub struct KeyRef {
 }
 
 /// 解析出的媒体播放列表加密信息（顺序与分片一一对应）。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MediaCrypto {
     /// `#EXT-X-MAP` 初始化段（绝对地址，一般未加密）
     pub init: Option<String>,

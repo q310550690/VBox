@@ -604,6 +604,14 @@ impl DownloadStore {
     /// 用于「播放时自动保存」去重：同一集已经由下载管理器在拉流时，跳过缓存导出，
     /// 避免同一份内容被两条链路各拉一遍（表现为 cache 与下载目录同时涨、产出两个文件）。
     pub fn has_active_task_for(&self, info: &SavedFileInfo) -> bool {
+        self.find_active_task_for(info).is_some()
+    }
+
+    /// 查找同集的活动下载任务（排队 / 下载中 / 暂停）。
+    ///
+    /// 缓存页「下载」在决定是否另起离线导出前也用它：已有任务时直接复用，
+    /// 避免同集同时跑两条导出。
+    pub fn find_active_task_for(&self, info: &SavedFileInfo) -> Option<DownloadTask> {
         let site = info.site_key.trim().to_string();
         let line = normalize_line(&info.line);
         let vod = info.vod_id.clone().unwrap_or_default();
@@ -612,28 +620,31 @@ impl DownloadStore {
         let by_identity = !site.is_empty() && !vod.is_empty();
         self.inner
             .with_conn(|conn| {
-                let count: i64 = if by_identity {
-                    conn.query_row(
-                        "SELECT COUNT(*) FROM downloads
-                         WHERE status IN ('queued','downloading')
-                           AND site_key = ?1 AND line = ?2 AND vod_id = ?3 AND ep_index = ?4",
-                        params![site, line, vod, info.ep_index],
-                        |row| row.get(0),
-                    )
+                if by_identity {
+                    let sql = format!(
+                        "SELECT {TASK_COLUMNS} FROM downloads
+                         WHERE status IN ('queued','downloading','paused')
+                           AND site_key = ?1 AND line = ?2 AND vod_id = ?3 AND ep_index = ?4
+                         ORDER BY created_at DESC LIMIT 1"
+                    );
+                    conn.query_row(&sql, params![site, line, vod, info.ep_index], row_to_task)
+                        .optional()
+                        .map_err(err_str)
                 } else {
-                    conn.query_row(
-                        "SELECT COUNT(*) FROM downloads
-                         WHERE status IN ('queued','downloading')
+                    let sql = format!(
+                        "SELECT {TASK_COLUMNS} FROM downloads
+                         WHERE status IN ('queued','downloading','paused')
                            AND (?1 = '' OR site_key = ?1)
-                           AND line = ?2 AND name = ?3 AND ep_title = ?4",
-                        params![site, line, name, ep],
-                        |row| row.get(0),
-                    )
+                           AND line = ?2 AND name = ?3 AND ep_title = ?4
+                         ORDER BY created_at DESC LIMIT 1"
+                    );
+                    conn.query_row(&sql, params![site, line, name, ep], row_to_task)
+                        .optional()
+                        .map_err(err_str)
                 }
-                .map_err(err_str)?;
-                Ok(count > 0)
             })
-            .unwrap_or(false)
+            .ok()
+            .flatten()
     }
 
     /// 查找该集可用的**本地成品**（completed 且文件仍存在），返回整条任务（含 file_path）。
@@ -1265,6 +1276,38 @@ impl StoreInner {
         }
     }
 
+    /// 清理任务留下的中间文件（取消 / 删除任务时使用）：
+    /// - HLS 分片工作目录；
+    /// - 该集目录下的 `*.part`（HTTP 直链与缓存优先导出的临时文件）。
+    ///
+    /// 成品文件由调用方按 `remove_file` 决定是否删除，这里绝不碰已完成的正式文件。
+    fn cleanup_task_artifacts(&self, task: &DownloadTask) {
+        let media_dir = self.media_dir();
+        // 同集可能因 URL 伪装成普通文件后转 HLS，中间目录按 stem 计算即可；
+        // 它只包含该集的分片，不会误删线路目录。
+        let work_dir = hls_work_dir(&media_dir, task);
+        let _ = fs::remove_dir_all(&work_dir);
+        let dir = episode_dir(&media_dir, task);
+        let stem = episode_stem(&media_dir, task);
+        let part_prefix = format!("{stem}.");
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with(&part_prefix) || !name.ends_with(".part") {
+                continue;
+            }
+            if entry
+                .file_type()
+                .map(|kind| kind.is_file())
+                .unwrap_or(false)
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
     /// 任务的原始下载地址（结构体不持有 url，仅入库保存）。
     fn task_url(&self, id: &str) -> Option<String> {
         self.with_conn(|conn| {
@@ -1641,6 +1684,7 @@ impl StoreInner {
                 })?;
             }
             "cancel" => {
+                let task = self.get_task(id)?;
                 let control = self.control_for(id);
                 control.cancel.store(true, Ordering::SeqCst);
                 self.controls
@@ -1648,6 +1692,11 @@ impl StoreInner {
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(id);
                 self.delete_task(id)?;
+                // 取消意味着放弃这次任务：清掉中间文件，避免留下孤儿 `.part` / 分片目录。
+                // 正在运行的 worker 还会在 Cancelled 分支再清一次（幂等）。
+                if let Some(task) = task {
+                    self.cleanup_task_artifacts(&task);
+                }
             }
             "retry" => {
                 let control = self.control_for(id);
@@ -1687,10 +1736,8 @@ impl StoreInner {
                 }
                 // HLS：只删该集的中间目录，不能删 file_path 的 parent
                 // （新结构里 parent 是线路目录，会误删整条线路的成品）。
-                if task.kind == KIND_HLS {
-                    let work_dir = hls_work_dir(&self.media_dir(), &task);
-                    let _ = fs::remove_dir_all(work_dir);
-                }
+                // 顺带清掉 HTTP / 缓存优先导出留下的 `.part`。
+                self.cleanup_task_artifacts(&task);
             }
         }
         self.list()
@@ -1805,7 +1852,11 @@ impl StoreInner {
         let label = task_label(task);
 
         // 1) 建会话：缓存目录按「内容指纹」（媒体播放列表前几个分片 URL）确定，可直接命中播放时落盘的分片
-        let session = match proxy.create_session(&url, &headers) {
+        let session = match proxy.create_session_with_meta(
+            &url,
+            &headers,
+            Some(saved_info_from_task(task)),
+        ) {
             Ok(session) => session,
             Err(err) => {
                 crate::logs::push(
@@ -1982,7 +2033,9 @@ impl StoreInner {
                 crate::logs::push("info", format!("下载已暂停: {label}"));
             }
             Err(Outcome::Cancelled) => {
-                // 任务记录通常已被删除；什么都不做
+                // 任务记录通常已被删除；worker 手里还持有任务结构，负责把中间文件清掉，
+                // 避免取消后磁盘上留下 `.part` / HLS 分片目录。
+                self.cleanup_task_artifacts(&task);
             }
             Err(Outcome::Failed(message)) => {
                 let _ = self.with_conn(|conn| {
@@ -2138,6 +2191,8 @@ impl StoreInner {
 
         // 服务端可能返回 m3u8（URL 没有扩展名/带签名参数）：转按 HLS 处理
         if is_mpegurl(&response) {
+            // 之前按普通文件打开的 `.part` 已经没有意义，删掉避免留下孤儿文件。
+            let _ = fs::remove_file(&part_path);
             return self.download_hls(task, control);
         }
 
@@ -2222,6 +2277,13 @@ impl StoreInner {
         }
         file.flush()?;
         drop(file);
+        // 读到 EOF 不代表一定完整：服务端提前断流时 reqwest 可能只返回 0 字节。
+        // 已知总长度时必须校验，否则会把截断文件登记成 completed。
+        if total > 0 && downloaded < total {
+            return Err(failed(format!(
+                "下载未完成：已写入 {downloaded} / {total} 字节（连接提前结束）"
+            )));
+        }
 
         // 覆盖同名文件（Windows rename 不覆盖）
         let _ = fs::remove_file(&final_path);
@@ -2640,6 +2702,9 @@ impl StoreInner {
         if !resumed {
             let _ = fs::remove_file(&part_path);
         }
+        let expected = response
+            .content_length()
+            .map(|len| if resumed { existing + len } else { len });
         let mut file = if resumed {
             OpenOptions::new().append(true).open(&part_path)?
         } else {
@@ -2666,6 +2731,13 @@ impl StoreInner {
         }
         file.flush()?;
         drop(file);
+        if let Some(expected) = expected {
+            if written < expected {
+                return Err(failed(format!(
+                    "分片下载未完成：已写入 {written} / {expected} 字节（连接提前结束）"
+                )));
+            }
+        }
         let _ = fs::remove_file(path);
         fs::rename(&part_path, path)?;
         Ok(written)
@@ -2756,6 +2828,20 @@ fn task_headers_json(inner: &StoreInner, id: &str) -> String {
 
 fn parse_headers(json: &str) -> HashMap<String, String> {
     serde_json::from_str::<HashMap<String, String>>(json).unwrap_or_default()
+}
+
+/// 下载任务 → 缓存 manifest 需要的剧集元信息（缓存优先下载时写入缓存目录）。
+fn saved_info_from_task(task: &DownloadTask) -> SavedFileInfo {
+    SavedFileInfo {
+        site_key: task.site_key.clone(),
+        site_name: task.site_name.clone(),
+        line: task.line.clone(),
+        vod_id: task.vod_id.clone(),
+        ep_index: task.ep_index,
+        name: task.name.clone(),
+        ep_title: task.ep_title.clone(),
+        cover: task.cover.clone(),
+    }
 }
 
 fn task_ep_title(task: &DownloadTask) -> String {
@@ -3636,9 +3722,13 @@ pub fn download_settings(store: State<'_, DownloadStore>) -> Result<DownloadSett
 #[tauri::command]
 pub fn download_set_dir(
     store: State<'_, DownloadStore>,
+    hls: State<'_, std::sync::Arc<crate::hls_proxy::HlsProxy>>,
     dir: String,
 ) -> Result<DownloadSettings, String> {
-    store.set_dir(&dir)
+    let settings = store.set_dir(&dir)?;
+    // 播放缓存跟着下载目录走：新会话用新目录，旧目录在最后一个旧会话结束后清理。
+    hls.set_cache_root(store.cache_dir().join("hls"));
+    Ok(settings)
 }
 
 /// 保存「播放时自动保存」开关，返回最新设置。

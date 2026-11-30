@@ -9,6 +9,8 @@ import * as core from './core'
 import { translateCatvodError } from '@/utils/catvodErrors'
 import type {
   AddResult,
+  CachePlay,
+  CachedEpisode,
   Category,
   ConfigInspection,
   ConfigLine,
@@ -600,9 +602,11 @@ export async function playerOpen(
   url: string,
   headers?: Record<string, string>,
   startSec?: number,
+  mediaInfo?: DownloadFileInfo,
+  forceDirect?: boolean,
 ): Promise<void> {
   if (!isTauri) return
-  await core.playerOpen({ url, headers, startSec })
+  await core.playerOpen({ url, headers, startSec, mediaInfo, forceDirect })
 }
 
 export async function playerClose(): Promise<void> {
@@ -933,6 +937,35 @@ export async function playbackCacheStatus(): Promise<PlaybackCacheStatus> {
 export async function playbackCacheClear(): Promise<PlaybackCacheStatus> {
   if (!demoMode) return core.playbackCacheClear()
   return playbackCacheStatus()
+}
+
+/** 下载页「缓存」列表 */
+export async function playbackCacheList(): Promise<CachedEpisode[]> {
+  if (!demoMode) return core.playbackCacheList()
+  return []
+}
+
+/** 播放缓存条目（完整缓存 -> 离线 m3u8；否则回退 source） */
+export async function playbackCachePlay(id: string): Promise<CachePlay> {
+  if (demoMode) throw new Error('浏览器预览模式不支持播放缓存')
+  return core.playbackCachePlay(id)
+}
+
+/** 历史记录优先命中缓存：命中返回可直接打开的播放信息 */
+export async function playbackCacheLookup(info: DownloadFileInfo): Promise<CachePlay | null> {
+  if (demoMode) return null
+  return core.playbackCacheLookup(info)
+}
+
+/** 从缓存离线导出/下载 */
+export async function playbackCacheDownload(id: string): Promise<DownloadTask> {
+  if (demoMode) throw new Error('浏览器预览模式不支持缓存下载')
+  return core.playbackCacheDownload(id)
+}
+
+/** 删除缓存条目 */
+export async function playbackCacheRemove(id: string): Promise<void> {
+  if (!demoMode) await core.playbackCacheRemove(id)
 }
 
 /** 上报视频区域矩形（物理像素，相对窗口客户区） */
@@ -1341,6 +1374,10 @@ export interface PlayerWindowRequest {
   cover?: string
   /** 单片「播放时自动保存」开关当前状态 */
   autoSave?: boolean
+  /** 剧集元信息（写播放缓存 manifest） */
+  mediaInfo?: DownloadFileInfo
+  /** true = 本地离线 m3u8，不再走 HLS 代理 */
+  forceDirect?: boolean
   /** 冷启动入场矩形（屏幕物理像素） */
   originRect?: { x: number; y: number; width: number; height: number }
   /** 打开后落到哪个形态：window / pip / fullscreen */

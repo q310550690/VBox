@@ -19,18 +19,20 @@
 //! - 事件线程 5Hz 轮询属性 → `player-state` 事件。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tauri::{AppHandle, Emitter, Manager};
 use vbox_player::{Player, PlayerOptions, PlayerSnapshot, RenderTarget, StateCallback};
 use vbox_session::{
-    run_handoff, Decision, HandoffPlan, HandoffSessions, HandoffOutcome, HostTarget, Orchestrator,
-    SlotId, WaitOutcome,
+    Decision, HandoffOutcome, HandoffPlan, HandoffSessions, HostTarget, Orchestrator, SlotId,
+    WaitOutcome, run_handoff,
 };
 
 /// 「保存本集」任务是否在跑 / 是否被用户暂停
 static SAVE_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// 播放结束时自动保存（后台导出）正在跑的数量：关闭会话前也要等它们结束。
+static AUTOSAVE_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 /// 独立播放器窗口隐藏代际号：每次弹出 +1，用于取消「保留 5 分钟后释放」计时器。
 static STAGE_HIDE_GEN: AtomicU64 = AtomicU64::new(0);
 static SAVE_CONTROL: std::sync::OnceLock<crate::hls_proxy::ExportControl> =
@@ -50,13 +52,24 @@ impl Drop for SaveGuard {
     }
 }
 
-/// 等待手动「保存本集」结束（最多 30 分钟，与导出超时一致）。
+/// 自动保存导出结束时复位运行标记（含提前 return / 失败）。
+struct AutosaveGuard;
+
+impl Drop for AutosaveGuard {
+    fn drop(&mut self) {
+        AUTOSAVE_ACTIVE.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// 等待手动「保存本集」/ 自动保存导出结束（最多 30 分钟，与导出超时一致）。
 ///
-/// 关闭/切换会话时如果手动保存还在导出，立即 `close_session` 会删掉它正在用的缓存分片；
-/// 等保存结束后再按「是否已落盘」决定清理缓存还是保留。
+/// 关闭/切换会话时如果导出还在进行，立即 `close_session` 会删掉它正在用的缓存分片；
+/// 等导出结束后再按「是否已落盘」决定清理缓存还是保留。
 fn wait_save_idle() {
     let mut waited_ms = 0u32;
-    while SAVE_ACTIVE.load(Ordering::SeqCst) && waited_ms < 30 * 60 * 1000 {
+    while (SAVE_ACTIVE.load(Ordering::SeqCst) || AUTOSAVE_ACTIVE.load(Ordering::SeqCst) > 0)
+        && waited_ms < 30 * 60 * 1000
+    {
         std::thread::sleep(std::time::Duration::from_millis(100));
         waited_ms += 100;
     }
@@ -71,6 +84,10 @@ pub(crate) struct SourceInfo {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub position: f64,
+    /// 本地离线 m3u8：交接/重播时也不能再交给 HLS 代理
+    pub force_direct: bool,
+    /// 剧集元信息：重播/交接重新建 HLS 会话时继续写 manifest
+    pub media_info: Option<crate::download::SavedFileInfo>,
 }
 
 /// 槽位对应的渲染目标标签。
@@ -200,7 +217,10 @@ impl PlayerHub {
 
     /// 当前渲染目标窗口标签。
     fn target_label(&self) -> String {
-        self.target.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.target
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// 切换渲染目标窗口标签（切换前应丢弃旧 mpv 实例）。
@@ -390,6 +410,16 @@ impl PlayerHub {
             if let Ok(mut guard) = slot.lock() {
                 *guard = state.clone();
             }
+            // 本集自然播放结束：HLS 自动保存不再等用户切集/关窗。
+            // 导出期间会话保持打开（不影响重播），成功后标记 saved，关闭时再清理缓存。
+            if previous != state.status && state.status == "ended" {
+                let hub = app.state::<PlayerHub>();
+                if let Some(id) = hub.hls_session_id() {
+                    if let Some(info) = hub.take_autosave() {
+                        export_hls_autosave(&app, id, info, false);
+                    }
+                }
+            }
             if previous != state.status {
                 // hwdec-current 为空 ≠ 软解：#9 的关键。
                 // - 解码器还没建立（idle/opening/换源缓冲）或属性暂不可用时为空 → 「等待硬解（未知）」；
@@ -540,12 +570,7 @@ fn apply_margins(app: &AppHandle, hub: &PlayerHub) {
 }
 
 /// 给指定实例应用视频区域（不要求它是 active 会话）。
-fn apply_margins_for(
-    app: &AppHandle,
-    player: &Player,
-    label: &str,
-    rect: (i32, i32, i32, i32),
-) {
+fn apply_margins_for(app: &AppHandle, player: &Player, label: &str, rect: (i32, i32, i32, i32)) {
     // 独立播放器窗口：视频铺满整个窗口，不需要挖洞留边。
     if label != "main" {
         player.set_video_margins(0.0, 0.0, 0.0, 0.0);
@@ -593,13 +618,19 @@ struct ReadyMedia {
 }
 
 /// 为播放地址准备可直接交给 mpv 的 URL：HLS 优先走本地代理，失败回退直连。
-async fn build_media(app: &AppHandle, url: &str, headers: &[(String, String)]) -> ReadyMedia {
+async fn build_media(
+    app: &AppHandle,
+    url: &str,
+    headers: &[(String, String)],
+    media_info: Option<crate::download::SavedFileInfo>,
+    force_direct: bool,
+) -> ReadyMedia {
     let direct = ReadyMedia {
         url: url.to_string(),
         headers: headers.to_vec(),
         hls_id: None,
     };
-    if !crate::hls_proxy::is_hls_url(url) {
+    if force_direct || !crate::hls_proxy::is_hls_url(url) {
         return direct;
     }
     let Some(proxy) = app.try_state::<std::sync::Arc<crate::hls_proxy::HlsProxy>>() else {
@@ -611,7 +642,7 @@ async fn build_media(app: &AppHandle, url: &str, headers: &[(String, String)]) -
     let source = url.to_string();
     let header_list = headers.to_vec();
     let created = tauri::async_runtime::spawn_blocking(move || {
-        proxy.create_session(&source, &header_list)
+        proxy.create_session_with_meta(&source, &header_list, media_info)
     })
     .await;
     match created {
@@ -872,6 +903,8 @@ pub async fn player_open(
     url: String,
     headers: Option<HashMap<String, String>>,
     start_sec: Option<f64>,
+    media_info: Option<crate::download::SavedFileInfo>,
+    force_direct: Option<bool>,
 ) -> Result<(), String> {
     if url.trim().is_empty() {
         return Err("播放地址为空".to_string());
@@ -904,11 +937,20 @@ pub async fn player_open(
         url: url.clone(),
         headers: header_list.clone(),
         position: start.unwrap_or(0.0),
+        force_direct: force_direct.unwrap_or(false),
+        media_info: media_info.clone(),
     });
 
     // HLS 走本地代理。注意：这里只建新会话，不先收尾旧会话——
     // 交接失败时源会话还要继续播，旧代理必须保持可用。
-    let media = build_media(&app, &url, &header_list).await;
+    let media = build_media(
+        &app,
+        &url,
+        &header_list,
+        media_info,
+        force_direct.unwrap_or(false),
+    )
+    .await;
     let old_hls = hub.hls_session_id();
     let target = host_target_for(target_slot);
     let decision = hub.orchestrator().request(target);
@@ -1133,7 +1175,17 @@ pub async fn player_replay(app: AppHandle) -> Result<(), String> {
     };
 
     let headers: HashMap<String, String> = source.headers.into_iter().collect();
-    let result = player_open(app.clone(), source.url, Some(headers), Some(0.0)).await;
+    let force_direct = source.force_direct;
+    let media_info = source.media_info;
+    let result = player_open(
+        app.clone(),
+        source.url,
+        Some(headers),
+        Some(0.0),
+        media_info,
+        Some(force_direct),
+    )
+    .await;
 
     // 重播沿用用户此刻的音量/倍速（player_open 会先按 player.json 的旧值设置）。
     if let Some((volume, rate)) = before {
@@ -1144,7 +1196,6 @@ pub async fn player_replay(app: AppHandle) -> Result<(), String> {
     }
     result
 }
-
 
 /* ---------------- 独立播放器窗口 ---------------- */
 
@@ -1182,6 +1233,10 @@ pub struct PlayerWindowRequest {
     pub cover: Option<String>,
     /// 单片「播放时自动保存」开关当前状态
     pub auto_save: Option<bool>,
+    /// 剧集元信息（写播放缓存 manifest / 缓存页 / 历史命中）
+    pub media_info: Option<crate::download::SavedFileInfo>,
+    /// true = 本地离线 m3u8，不再走 HLS 代理
+    pub force_direct: Option<bool>,
     /// 冷启动入场矩形（屏幕物理像素）：由详情页按内嵌孔位计算。
     /// 有值时窗口先出现在这个位置，前端首帧就绪后调用 `player_window_settle` 动画到目标形态，
     /// 把建窗 + 建会话的 300–800ms 藏在「窗口从视频位置长出来」的过程里。
@@ -1395,7 +1450,14 @@ pub async fn player_window_close(app: AppHandle) -> Result<(), String> {
             }
 
             // 为内嵌会话重新准备媒体（HLS 会新建代理；旧代理在提交后才收尾）。
-            let media = build_media(&app, &source.url, &source.headers).await;
+            let media = build_media(
+                &app,
+                &source.url,
+                &source.headers,
+                source.media_info.clone(),
+                source.force_direct,
+            )
+            .await;
             let inline = match ensure_slot_player(&app, to).await {
                 Ok(player) => player,
                 Err(err) => {
@@ -1562,10 +1624,7 @@ fn destroy_stage_window_async(app: &AppHandle) {
     let generation = STAGE_HIDE_GEN.load(Ordering::SeqCst);
     std::thread::spawn(move || {
         let acked = crate::player_host::request_stage_unload(&teardown);
-        crate::logs::push(
-            "info",
-            format!("[stage] 释放前页面卸载确认：acked={acked}"),
-        );
+        crate::logs::push("info", format!("[stage] 释放前页面卸载确认：acked={acked}"));
         // 页面已收到卸载事件（或 400ms 超时）：立刻隐藏，避免最后一帧继续悬在内嵌画面上。
         if STAGE_HIDE_GEN.load(Ordering::SeqCst) != generation {
             return;
@@ -1636,7 +1695,10 @@ fn release_stage_after_idle(app: &AppHandle) {
     }
     // 先让页面卸载并 ack，再隐藏 + 拆窗口（与「立即释放」同一条路径）。
     destroy_stage_window_async(app);
-    let _ = app.emit("player-window-released", serde_json::json!({ "reason": "idle" }));
+    let _ = app.emit(
+        "player-window-released",
+        serde_json::json!({ "reason": "idle" }),
+    );
 }
 
 /// 关闭当前播放：停止、状态回到 idle（保留 mpv 实例，便于下次快速起播）。
@@ -1707,10 +1769,11 @@ fn finalize_hls_session(app: &AppHandle, id: String) {
         return;
     };
     let Some(info) = target else {
-        // 手动保存已成功落盘：关闭会话时连播放缓存一起删，避免成品与缓存各占一份磁盘；
-        // 否则保留缓存供下次播放/重启复用（close_session 会销毁 reqwest::blocking 客户端，
+        // 手动保存 / 播放结束自动保存已成功落盘：关闭会话时连播放缓存一起删，
+        // 避免成品与缓存各占一份磁盘；否则保留缓存供下次播放/重启复用。
+        // 导出可能还在进行（手动保存或播放结束自动保存）：等它结束再决定清理/保留，
+        // 否则删缓存会打断导出（close_session 会销毁 reqwest::blocking 客户端，
         // 从 async 上下文直接调用会 panic，统一丢给阻塞线程池）。
-        // 手动「保存本集」可能还在导出：等它结束再决定清理/保留，否则删缓存会打断导出。
         let app = app.clone();
         let proxy = std::sync::Arc::clone(&proxy);
         tauri::async_runtime::spawn_blocking(move || {
@@ -1724,37 +1787,72 @@ fn finalize_hls_session(app: &AppHandle, id: String) {
         });
         return;
     };
+    export_hls_autosave(app, id, info, true);
+}
+
+/// 后台执行一集 HLS 自动保存。
+///
+/// - `close_after = true`：会话关闭/切集触发，导出后按结果关闭会话（无成品时保留缓存）；
+/// - `close_after = false`：本集自然播放结束触发，导出后**保留会话**（不影响重播），
+///   成功后标记 saved，等真正关闭时再清理缓存。
+///
+/// 去重规则：
+/// - 已有可用成品 → 不再导出；播放中先保留缓存，关闭时再清；
+/// - 已有排队/下载中/暂停的下载任务 → 不再导出，且**不清理缓存**，留给缓存优先下载复用。
+fn export_hls_autosave(
+    app: &AppHandle,
+    id: String,
+    info: crate::download::SavedFileInfo,
+    close_after: bool,
+) {
+    let Some(proxy) = app
+        .try_state::<std::sync::Arc<crate::hls_proxy::HlsProxy>>()
+        .map(|state| state.inner().clone())
+    else {
+        return;
+    };
     let store = app
         .try_state::<crate::download::DownloadStore>()
         .map(|state| state.inner().clone());
-    // 去重：同一集已有排队 / 下载中的任务、或已有可用成品（下载已从缓存产出）时跳过导出，
-    // 否则「下载」和「边下边播」会各产出一份文件（双份磁盘 / 双份流量）。
+    let label = save_label(&info.name, Some(&info.ep_title));
+    // 同步去重：能明确判断时不必再起导出线程。
     if let Some(store) = &store {
-        if store.has_active_task_for(&info) || store.has_completed_file_for(&info) {
-            let label = if info.ep_title.trim().is_empty() {
-                info.name.clone()
+        if store.has_completed_file_for(&info) {
+            crate::logs::push(
+                "info",
+                format!("自动保存跳过：{label} 已有可用成品（避免重复导出）"),
+            );
+            if close_after {
+                proxy.close_session_and_clean_cache(&id);
             } else {
-                format!("{} {}", info.name, info.ep_title)
-            };
+                // 播放中不删缓存；标记 saved，关闭会话时再清理。
+                app.state::<PlayerHub>().mark_hls_session_saved(&id);
+            }
+            return;
+        }
+        if store.has_active_task_for(&info) {
             crate::logs::push(
                 "info",
                 format!(
-                    "边下边播跳过导出：{label} 已有下载任务或成品（缓存已复用），避免重复导出；该集缓存同步清理"
+                    "自动保存跳过：{label} 已有下载任务；保留播放缓存供下载复用，避免缓存被提前清掉"
                 ),
             );
-            let proxy = std::sync::Arc::clone(&proxy);
-            tauri::async_runtime::spawn_blocking(move || proxy.close_session_and_clean_cache(&id));
+            // 关键：不能在这里删缓存——排队的下载任务可能还没开始复用缓存。
+            if close_after {
+                proxy.close_session(&id);
+            }
             return;
         }
     }
-    std::thread::Builder::new()
+
+    AUTOSAVE_ACTIVE.fetch_add(1, Ordering::SeqCst);
+    let app = app.clone();
+    let proxy_thread = std::sync::Arc::clone(&proxy);
+    let id_thread = id.clone();
+    let spawned = std::thread::Builder::new()
         .name("vbox-hls-autosave".into())
         .spawn(move || {
-            let label = if info.ep_title.trim().is_empty() {
-                info.name.clone()
-            } else {
-                format!("{} {}", info.name, info.ep_title)
-            };
+            let _autosave_guard = AutosaveGuard;
             let media_dir = store
                 .as_ref()
                 .map(|store| store.media_dir())
@@ -1763,19 +1861,33 @@ fn finalize_hls_session(app: &AppHandle, id: String) {
             let stem = crate::download::episode_stem_for_info(&media_dir, &info);
             // 与手动「保存本集」串行化：手动保存可能正在进行（或刚完成）。
             // 拿到导出锁后再查一次成品，避免同一集导出第二份 / 争抢同名文件。
-            let _export_guard = proxy.export_guard();
+            let _export_guard = proxy_thread.export_guard();
             if let Some(store) = &store {
                 if store.has_completed_file_for(&info) {
                     crate::logs::push(
                         "info",
-                        format!("自动保存跳过：{label} 已有可用成品（避免重复导出），缓存同步清理"),
+                        format!("自动保存跳过：{label} 已有可用成品（避免重复导出）"),
                     );
-                    proxy.close_session_and_clean_cache(&id);
+                    if close_after {
+                        proxy_thread.close_session_and_clean_cache(&id_thread);
+                    } else {
+                        app.state::<PlayerHub>().mark_hls_session_saved(&id_thread);
+                    }
+                    return;
+                }
+                if store.has_active_task_for(&info) {
+                    crate::logs::push(
+                        "info",
+                        format!("自动保存跳过：{label} 已有下载任务，保留缓存供复用"),
+                    );
+                    if close_after {
+                        proxy_thread.close_session(&id_thread);
+                    }
                     return;
                 }
             }
             crate::logs::push("info", format!("开始自动保存: {label}"));
-            match proxy.export_with_locked(&id, &dir, &stem, None) {
+            match proxy_thread.export_with_locked(&id_thread, &dir, &stem, None) {
                 Ok(path) => {
                     crate::logs::push("info", format!("自动保存完成: {}", path.display()));
                     if let Some(store) = &store {
@@ -1790,17 +1902,31 @@ fn finalize_hls_session(app: &AppHandle, id: String) {
                             ),
                         }
                     }
-                    // 成品已落盘：清理该集播放缓存，避免同一集同时留「成品 + 缓存」两份
-                    proxy.close_session_and_clean_cache(&id);
+                    if close_after {
+                        // 成品已落盘：清理该集播放缓存，避免同一集同时留「成品 + 缓存」两份
+                        proxy_thread.close_session_and_clean_cache(&id_thread);
+                    } else {
+                        // 本集还在播放（或停在片尾可重播）：先保留会话与缓存，
+                        // 标记 saved，真正关闭时统一清理。
+                        app.state::<PlayerHub>().mark_hls_session_saved(&id_thread);
+                    }
                 }
                 Err(err) => {
                     crate::logs::push("error", format!("自动保存失败: {err}"));
                     // 导出失败保留缓存，方便重试/继续观看
-                    proxy.close_session(&id);
+                    if close_after {
+                        proxy_thread.close_session(&id_thread);
+                    }
                 }
             }
-        })
-        .ok();
+        });
+    if spawned.is_err() {
+        AUTOSAVE_ACTIVE.fetch_sub(1, Ordering::SeqCst);
+        crate::logs::push("error", "启动自动保存线程失败");
+        if close_after {
+            proxy.close_session(&id);
+        }
+    }
 }
 
 /// 把当前播放内容保存到下载目录（能播就能存）。
@@ -1848,13 +1974,13 @@ fn save_label(name: &str, episode: Option<&str>) -> String {
 
 /// 「保存本集」进度上报线程：把 HLS 导出的分片进度写进下载记录并推送到下载页。
 /// Drop 时停止线程（成功 / 失败 / 提前 return 都会触发）。
-struct ExportProgressMonitor {
+pub(crate) struct ExportProgressMonitor {
     stop: std::sync::Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ExportProgressMonitor {
-    fn start(
+    pub(crate) fn start(
         store: crate::download::DownloadStore,
         task_id: String,
         control: crate::hls_proxy::ExportControl,
