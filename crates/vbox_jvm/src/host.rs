@@ -27,6 +27,118 @@ use crate::errors::{JvmError, Result};
 use crate::proto::Envelope;
 use crate::runtime::{default_jvm_args, Runtime};
 
+/// Windows 作业对象（Job Object）：App 进程消失时（含被强杀、重编译、崩溃），
+/// 内核关闭作业句柄，作业内所有子宿主随 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
+/// 一起终止。
+///
+/// 为什么不能只靠 `HostProcess::drop`：Drop 只在正常析构时执行；`TerminateProcess`
+/// 或调试器强杀时根本不会跑，宿主就成了孤儿。实测一次开发重启留下 15 个孤儿宿主，
+/// 每个约 2.3GB 提交内存，系统提交内存被吃到只剩 978MB，后续宿主连 Unicorn2 的
+/// 翻译缓冲区都 mmap 不出来（stderr: `Could not allocate dynamic translator buffer`
+/// → 宿主 exit -1，表现为「分类加载失败」）。
+///
+/// 句柄故意泄漏到进程结束（`OnceLock` 持有一辈子）：句柄关闭 = 杀作业，提前关会误杀。
+#[cfg(windows)]
+mod kill_job {
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use std::sync::OnceLock;
+
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct BasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ExtendedLimitInformation {
+        basic_limit_information: BasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attributes: *mut core::ffi::c_void, name: *const u16) -> *mut core::ffi::c_void;
+        fn SetInformationJobObject(
+            job: *mut core::ffi::c_void,
+            class: i32,
+            info: *mut core::ffi::c_void,
+            len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: *mut core::ffi::c_void, process: *mut core::ffi::c_void) -> i32;
+    }
+
+    fn create() -> Option<usize> {
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info = ExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                &mut info as *mut _ as *mut core::ffi::c_void,
+                std::mem::size_of::<ExtendedLimitInformation>() as u32,
+            );
+            if ok == 0 {
+                return None;
+            }
+            Some(job as usize)
+        }
+    }
+
+    fn job() -> Option<usize> {
+        static JOB: OnceLock<Option<usize>> = OnceLock::new();
+        *JOB.get_or_init(create)
+    }
+
+    /// 把子宿主挂进「随 App 一起死」的作业。
+    ///
+    /// 失败不致命：外层启动器（IDE/终端）可能已经把 App 放进不允许嵌套的作业；
+    /// 此时仍有 JVM 侧 stdin EOF 自退（SpiderHost `halt(0)`）兜底。
+    pub fn adopt(child: &Child) {
+        let Some(job) = job() else { return };
+        unsafe {
+            let _ = AssignProcessToJobObject(job as *mut core::ffi::c_void, child.as_raw_handle() as *mut core::ffi::c_void);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod kill_job {
+    pub fn adopt(_child: &std::process::Child) {}
+}
+
+
 /// 拉起宿主的参数。
 #[derive(Debug, Clone)]
 pub struct HostOptions {
@@ -530,6 +642,8 @@ impl HostProcess {
                     ),
                 ))
             })?;
+        // 挂进「随 App 一起死」的作业对象（必须在 take(stdin) 之前，句柄仍可用）。
+        kill_job::adopt(&child);
         let stdin = child.stdin.take().ok_or_else(|| JvmError::Protocol { line: "stdin 未捕获".into() })?;
         let stdout = child.stdout.take().ok_or_else(|| JvmError::Protocol { line: "stdout 未捕获".into() })?;
         let stderr_pipe = child.stderr.take().ok_or_else(|| JvmError::Protocol { line: "stderr 未捕获".into() })?;

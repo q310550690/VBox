@@ -223,7 +223,13 @@ public class SpiderHost {
       // 常驻模式：--serve <jars;...>（环境只初始化一次，服务多请求）
       if (args.length >= 2 && "--serve".equals(args[0])) {
         serve(args[1].split(";"), realOut);
-        return; // serve 靠 EOF / quit 自然返回，不 System.exit（保持 JVM 退出码 0）
+        // EOF（父进程已退出/强杀）或 quit：宿主使命结束，必须硬退出。
+        // 不能靠自然返回：catvod Proxy(2626)、壳载荷等会留下非 daemon 线程，
+        // 主进程一旦被强杀，这些宿主就变成孤儿常驻 —— 实测 15 个孤儿 × ~2.3GB 提交内存，
+        // 把系统提交内存吃到只剩 978MB，新宿主直接 `Could not allocate dynamic translator buffer`。
+        // halt 绕过 -Dtvbox.blockExit 的 SecurityManager 拦截，也不跑可能卡住的 shutdown hook。
+        Runtime.getRuntime().halt(0);
+        return;
       }
       if (args.length < 3) throw new IllegalArgumentException("usage: SpiderHost <jars;...> <className> <method> [args...]");
       String[] jars = args[0].split(";");
