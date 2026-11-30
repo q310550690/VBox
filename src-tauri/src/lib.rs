@@ -331,6 +331,7 @@ pub fn run() {
             player::player_save_resume,
             player::player_arm_autosave,
             player::player_play,
+            player::player_replay,
             player::player_pause,
             player::player_toggle_pause,
             player::player_seek,

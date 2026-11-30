@@ -312,6 +312,7 @@ pub fn settle(app: &AppHandle) {
         .unwrap_or(StageMode::Window);
     if mode == StageMode::Fullscreen {
         let _ = set_mode(app, StageMode::Fullscreen);
+        crate::player::note_stage_mode(app, StageMode::Fullscreen);
         return;
     }
     // 先应用形态样式（边框/置顶/任务栏/缩放），再算目标几何。
@@ -337,6 +338,7 @@ pub fn settle(app: &AppHandle) {
     let Some(target) = target else {
         return;
     };
+    crate::player::note_stage_mode(app, mode);
     let Some(origin) = origin else {
         apply_frame(&window, target);
         return;
@@ -434,7 +436,9 @@ pub fn player_stage_state(app: AppHandle) -> StageStateInfo {
 pub fn player_window_set_mode(app: AppHandle, mode: String) -> Result<String, String> {
     let parsed = StageMode::parse(&mode)
         .ok_or_else(|| format!("未知的窗口形态：{mode}（可用 window / pip / fullscreen）"))?;
-    set_mode(&app, parsed).map(|m| m.as_str().to_string())
+    let applied = set_mode(&app, parsed)?;
+    crate::player::note_stage_mode(&app, applied);
+    Ok(applied.as_str().to_string())
 }
 
 /// 首帧就绪：结束「从内嵌孔位长出来」的入场，落到目标形态。

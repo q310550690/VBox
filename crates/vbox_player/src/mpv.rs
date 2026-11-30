@@ -13,8 +13,10 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use crate::ffi::{self, MpvApi, MpvEventEndFile};
+use crate::ready::{ReadyGate, ReadyOutcome};
 use crate::render::RenderTarget;
 
 /// 播放状态（与前端 `PlayerState.status` 对齐）
@@ -200,6 +202,8 @@ pub struct Player {
     handle: *mut c_void,
     inner: Arc<Mutex<Inner>>,
     snapshot: Arc<Mutex<PlayerSnapshot>>,
+    /// 事件驱动的就绪门闩：交接时等 `PLAYBACK_RESTART`，不轮询属性。
+    ready: Arc<ReadyGate>,
     stop: Arc<AtomicBool>,
     event_thread: Option<JoinHandle<()>>,
     callback: Option<StateCallback>,
@@ -233,9 +237,11 @@ impl Player {
         }
 
         // 选项：无内置 OSD/OSC（控制条由前端绘制）、idle 常驻
-        let defaults: [(&str, &str); 15] = [
+        let defaults: [(&str, &str); 16] = [
             ("idle", "yes"),
             ("keep-open", "no"),
+            // 交接时按精确时间定位；点播源的 seek 精度直接影响「从内嵌切到弹窗」的观感。
+            ("hr-seek", "yes"),
             ("osc", "no"),
             ("osd-level", "0"),
             ("osd-bar", "no"),
@@ -299,12 +305,14 @@ impl Player {
             rate,
             ..Default::default()
         }));
+        let ready = Arc::new(ReadyGate::new());
         let stop = Arc::new(AtomicBool::new(false));
 
         let event_thread = {
             let api = Arc::clone(&api);
             let inner = Arc::clone(&inner);
             let snapshot = Arc::clone(&snapshot);
+            let ready = Arc::clone(&ready);
             let stop = Arc::clone(&stop);
             let callback = callback.clone();
             let handle_addr = handle as usize;
@@ -316,6 +324,7 @@ impl Player {
                         handle_addr as *mut c_void,
                         inner,
                         snapshot,
+                        ready,
                         stop,
                         callback,
                     )
@@ -328,6 +337,7 @@ impl Player {
             handle,
             inner,
             snapshot,
+            ready,
             stop,
             event_thread: Some(event_thread),
             callback,
@@ -344,6 +354,9 @@ impl Player {
         if url.trim().is_empty() {
             return Err(PlayerError::Api("播放地址为空".into()));
         }
+        // 推进代际并唤醒上一代还在等的交接请求；必须在 loadfile 之前，
+        // 这样上一部片迟到的 FILE_LOADED / PLAYBACK_RESTART 不会点亮这一代。
+        self.ready.begin_load();
         {
             let mut inner = self.lock_inner();
             inner.url = url.to_string();
@@ -553,6 +566,8 @@ impl Player {
 
     /// 停止播放并回到 idle（保留播放器实例，便于下次快速 loadfile）。
     pub fn stop(&self) -> Result<(), PlayerError> {
+        // 先作废当前代际：仍在 wait_ready 的交接请求会立即得到 Superseded。
+        self.ready.stop();
         self.api.command(self.handle, &["stop"])?;
         {
             let mut inner = self.lock_inner();
@@ -567,6 +582,17 @@ impl Player {
         Ok(())
     }
 
+    /// 优雅关闭：先 `stop` → `quit`，等 mpv 自己按顺序拆掉 VO（≤`timeout`），
+    /// 再由 `Drop` 里兜底的 `terminate_destroy` 收尾。
+    ///
+    /// 返回 false 表示超时（调用方应把 `drop` 放到后台线程，避免阻塞 UI）。
+    /// 本方法会阻塞调用线程，禁止在 Tauri 主线程调用。
+    pub fn close_gracefully(&self, timeout: Duration) -> bool {
+        let _ = self.api.command(self.handle, &["stop"]);
+        let _ = self.api.command(self.handle, &["quit"]);
+        self.ready.wait_shutdown(timeout)
+    }
+
     /// 当前状态快照。
     pub fn snapshot(&self) -> PlayerSnapshot {
         self.snapshot
@@ -579,6 +605,32 @@ impl Player {
     pub fn has_media(&self) -> bool {
         let inner = self.lock_inner();
         inner.loaded && !inner.ended && inner.error.is_empty()
+    }
+
+    /// 当前媒体代际。
+    ///
+    /// `open()` 每次都会推进代际；交接状态机在发起加载前记下它，
+    /// 再用 [`Player::wait_ready_at`] 等待，避免「等的是上一部片」。
+    pub fn load_epoch(&self) -> u64 {
+        self.ready.epoch()
+    }
+
+    /// 等当前媒体的首帧就绪（`PLAYBACK_RESTART`，最多 `timeout`）。
+    ///
+    /// 必须在 `open()` 之后调用；等待期间若又发生 `open` / `stop`，返回
+    /// [`ReadyOutcome::Superseded`]。事件驱动，不轮询属性。
+    pub fn wait_ready(&self, timeout: Duration) -> ReadyOutcome {
+        self.wait_ready_at(self.load_epoch(), timeout)
+    }
+
+    /// 等指定代际的首帧就绪（`PLAYBACK_RESTART`）。
+    pub fn wait_ready_at(&self, epoch: u64, timeout: Duration) -> ReadyOutcome {
+        self.ready.wait_ready(epoch, timeout)
+    }
+
+    /// 等指定代际的解复用就绪（`FILE_LOADED`，不保证已出帧）。
+    pub fn wait_loaded_at(&self, epoch: u64, timeout: Duration) -> ReadyOutcome {
+        self.ready.wait_loaded(epoch, timeout)
     }
 
     /// 读取任意字符串属性（排障用：`hwdec` / `hwdec-current` / `video-codec` /
@@ -619,6 +671,9 @@ impl Player {
 
 impl Drop for Player {
     fn drop(&mut self) {
+        // 先唤醒所有 wait_ready 的等待方，再让事件线程退出（否则交接失败时
+        // 调用方可能一直睡到超时，拖长回滚时间）。
+        self.ready.shutdown();
         self.stop.store(true, Ordering::SeqCst);
         // wait_event 的超时是 200ms，join 会很快返回
         if let Some(thread) = self.event_thread.take() {
@@ -634,6 +689,7 @@ fn event_loop(
     handle: *mut c_void,
     inner: Arc<Mutex<Inner>>,
     snapshot: Arc<Mutex<PlayerSnapshot>>,
+    ready: Arc<ReadyGate>,
     stop: Arc<AtomicBool>,
     callback: Option<StateCallback>,
 ) {
@@ -643,8 +699,14 @@ fn event_loop(
         if !event.is_null() {
             let event = unsafe { &*event };
             match event.event_id {
-                ffi::MPV_EVENT_SHUTDOWN => break,
+                ffi::MPV_EVENT_SHUTDOWN => {
+                    ready.shutdown();
+                    break;
+                }
                 ffi::MPV_EVENT_START_FILE => {
+                    // 新一代媒体真正开始：在此之前到达的 FILE_LOADED /
+                    // PLAYBACK_RESTART 都属于上一部片，不能算数。
+                    ready.start_file();
                     let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
                     guard.opening = true;
                     guard.loaded = false;
@@ -653,11 +715,16 @@ fn event_loop(
                     guard.video_ready = false;
                 }
                 ffi::MPV_EVENT_FILE_LOADED => {
+                    ready.file_loaded();
                     let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
                     guard.loaded = true;
                     guard.opening = false;
                     guard.ended = false;
                     guard.error.clear();
+                }
+                ffi::MPV_EVENT_PLAYBACK_RESTART => {
+                    // 首帧已输出（或 seek 完成）：交接可以在这个时刻切换音频与可见性。
+                    ready.playback_restart();
                 }
                 ffi::MPV_EVENT_VIDEO_RECONFIG => {
                     // 视频输出已按真实帧配置（首帧解码后触发）：此时才可安全开洞。
@@ -683,13 +750,17 @@ fn event_loop(
                     guard.video_ready = false;
                     if reason == ffi::MPV_END_FILE_REASON_EOF {
                         guard.ended = true;
+                        drop(guard);
+                        ready.ended();
                     } else if reason == ffi::MPV_END_FILE_REASON_ERROR {
-                        let message = api.error_text(event.error);
+                        let message = describe_end_file_error(event.error, &api.error_text(event.error));
                         guard.error = format!("播放失败: {message}");
                         eprintln!(
                             "[vbox][player] end-file reason={reason} error={} ({message})",
                             event.error
                         );
+                        drop(guard);
+                        ready.fail(format!("播放失败: {message}"));
                     } else {
                         eprintln!("[vbox][player] end-file reason={reason} error={}", event.error);
                     }
@@ -710,6 +781,8 @@ fn event_loop(
             last = Some(next);
         }
     }
+    // 事件线程退出（stop 标志 / SHUTDOWN）：保证仍在等的交接请求立刻醒来。
+    ready.shutdown();
 }
 
 /// 读取属性 + 内部状态，合成快照。
@@ -960,6 +1033,19 @@ fn non_negative(value: Option<f64>) -> f64 {
     }
 }
 
+/// END_FILE(reason=error) 的用户可读文案。
+///
+/// 网络不可达 / 地址不存在时，mpv 经常给出 `error=0` 且 `error_text` 为
+/// “success”，直接拼成「播放失败: success」会误导用户；统一换成可操作提示。
+fn describe_end_file_error(code: i32, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if code == 0 || trimmed.is_empty() || trimmed.eq_ignore_ascii_case("success") {
+        "无法打开媒体（地址不可达或格式不受支持）".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// 播放器错误。
 #[derive(Debug, thiserror::Error)]
 pub enum PlayerError {
@@ -977,6 +1063,22 @@ pub type PlayerState = PlayerSnapshot;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 测试临时目录：某些受限环境（AppContainer / 受控文件夹）不允许写 `%TEMP%`，
+    /// 此时回落到工作区 `target/test-tmp`（与 `cloudsearch` 的处理一致）。
+    fn test_temp_dir(tag: &str) -> std::path::PathBuf {
+        let prefer = std::env::temp_dir().join(format!("vbox-{tag}-{}", std::process::id()));
+        if std::fs::create_dir_all(&prefer).is_ok() {
+            return prefer;
+        }
+        let fallback = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join("test-tmp")
+            .join(format!("vbox-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&fallback)
+            .expect("创建测试临时目录失败（%TEMP% 与工作区均不可写）");
+        fallback
+    }
 
     /// 无媒体（默认快照）时轨道字段为空，active id 为 "no"，且不会 panic。
     #[test]
@@ -1025,6 +1127,17 @@ mod tests {
         assert_eq!(non_negative(Some(12.5)), 12.5);
     }
 
+    /// END_FILE 错误文案：mpv 的 “success”/空串不能直接展示给用户。
+    #[test]
+    fn end_file_error_message_is_actionable() {
+        let fallback = "无法打开媒体（地址不可达或格式不受支持）";
+        assert_eq!(describe_end_file_error(0, "success"), fallback);
+        assert_eq!(describe_end_file_error(-13, "success"), fallback);
+        assert_eq!(describe_end_file_error(-13, ""), fallback);
+        assert_eq!(describe_end_file_error(-13, "  "), fallback);
+        assert_eq!(describe_end_file_error(-13, "加载失败"), "加载失败");
+    }
+
     /// 初始化选项里的 hwdec 归一：空串/空白回退 auto-safe，其余保留。
     #[test]
     fn player_options_hwdec_normalization() {
@@ -1042,6 +1155,86 @@ mod tests {
         // 默认音量/倍速与播放设置默认值保持一致
         assert_eq!(PlayerOptions::default().volume, 80.0);
         assert_eq!(PlayerOptions::default().rate, 1.0);
+    }
+
+    /// 生成一段静音 WAV（无窗口无网络，用作「真实媒体」）。
+    fn silent_wav(seconds: u32) -> Vec<u8> {
+        let sample_rate: u32 = 8_000;
+        let data_len: u32 = sample_rate * 2 * seconds;
+        let mut out = Vec::with_capacity(44 + data_len as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        out.extend_from_slice(&1u16.to_le_bytes()); // mono
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.resize(out.len() + data_len as usize, 0);
+        out
+    }
+
+    /// P2 交接前置能力：`wait_ready` 由事件线程唤醒，且只认当前代际。
+    /// （没有 libmpv 的环境自动跳过）
+    #[test]
+    fn player_wait_ready_tracks_media_epoch() {
+        if crate::ffi::MpvApi::load_default().is_err() {
+            eprintln!("skip: 当前环境没有可用的 libmpv");
+            return;
+        }
+        let dir = test_temp_dir("ready-test");
+        std::fs::create_dir_all(&dir).expect("创建临时目录失败");
+        let media = dir.join("silent.wav");
+        std::fs::write(&media, silent_wav(3)).expect("写入 WAV 失败");
+
+        let options = PlayerOptions {
+            hwdec: "no".to_string(),
+            volume: 0.0,
+            rate: 1.0,
+        };
+        let player = Player::new_with_options(RenderTarget::standalone(320, 180), None, &options)
+            .expect("创建播放器失败");
+
+        let epoch = player.load_epoch();
+        player
+            .open(&media.to_string_lossy(), &[], Some(1.0))
+            .expect("open 失败");
+        let outcome = player.wait_ready(Duration::from_secs(10));
+        assert_eq!(
+            outcome,
+            ReadyOutcome::Ready,
+            "首帧就绪等待失败: {outcome:?}"
+        );
+
+        // 旧代际在新 open 之后立即作废（交接单飞的语义）。
+        player
+            .open(&media.to_string_lossy(), &[], None)
+            .expect("第二次 open 失败");
+        assert_eq!(
+            player.wait_ready_at(epoch, Duration::from_millis(10)),
+            ReadyOutcome::Superseded
+        );
+        assert_eq!(
+            player.wait_ready(Duration::from_secs(10)),
+            ReadyOutcome::Ready,
+            "重新加载后应再次就绪"
+        );
+
+        // stop 同样作废当前代际，不会让等待方一直睡到超时。
+        let stopped = player.load_epoch();
+        player.stop().expect("stop 失败");
+        assert_eq!(
+            player.wait_ready_at(stopped, Duration::from_millis(10)),
+            ReadyOutcome::Superseded
+        );
+
+        drop(player);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 初始化选项必须在 `mpv_initialize` 之前生效：hwdec / volume / speed 都能从 mpv 读回。
@@ -1096,7 +1289,7 @@ mod tests {
         )
         .expect("创建播放器失败");
 
-        let dir = std::env::temp_dir().join(format!("vbox-glsl-test-{}", std::process::id()));
+        let dir = test_temp_dir("glsl-test");
         std::fs::create_dir_all(&dir).expect("创建临时目录失败");
         let first = dir.join("first.glsl");
         let second = dir.join("second.glsl");
@@ -1132,10 +1325,7 @@ mod tests {
         let missing = std::env::temp_dir().join("vbox-missing-subtitle-for-test.srt");
         assert!(validate_subtitle_path(&missing.to_string_lossy()).is_err());
 
-        let dir = std::env::temp_dir().join(format!(
-            "vbox-subtitle-test-{}",
-            std::process::id()
-        ));
+        let dir = test_temp_dir("subtitle-test");
         std::fs::create_dir_all(&dir).expect("创建临时目录失败");
         let file = dir.join("sample.srt");
         std::fs::write(&file, "1\n00:00:00,000 --> 00:00:01,000\nhi\n").expect("写入字幕失败");

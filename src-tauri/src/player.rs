@@ -24,6 +24,10 @@ use std::sync::{Arc, Mutex};
 
 use tauri::{AppHandle, Emitter, Manager};
 use vbox_player::{Player, PlayerOptions, PlayerSnapshot, RenderTarget, StateCallback};
+use vbox_session::{
+    run_handoff, Decision, HandoffPlan, HandoffSessions, HandoffOutcome, HostTarget, Orchestrator,
+    SlotId, WaitOutcome,
+};
 
 /// 「保存本集」任务是否在跑 / 是否被用户暂停
 static SAVE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -55,6 +59,45 @@ fn wait_save_idle() {
     while SAVE_ACTIVE.load(Ordering::SeqCst) && waited_ms < 30 * 60 * 1000 {
         std::thread::sleep(std::time::Duration::from_millis(100));
         waited_ms += 100;
+    }
+}
+
+/// 当前播放源（原始直链 + 请求头），供「收回内嵌」反向交接时重新建会话。
+///
+/// 不能直接用 `Player::snapshot().url`：HLS 播放时那是本地代理地址，代理会话
+/// 每次交接都会换一个；反向交接必须拿原始地址重新建（或复用）代理。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SourceInfo {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub position: f64,
+}
+
+/// 槽位对应的渲染目标标签。
+fn slot_label(slot: SlotId) -> &'static str {
+    match slot {
+        SlotId::Inline => "main",
+        SlotId::Stage => PLAYER_WINDOW_LABEL,
+    }
+}
+
+/// 槽位的短名（日志 / `playback:host` 事件）。
+fn slot_name(slot: SlotId) -> &'static str {
+    match slot {
+        SlotId::Inline => "inline",
+        SlotId::Stage => "stage",
+    }
+}
+
+/// 槽位对应的宿主状态机目标（stage 内部形态取自窗口模块）。
+fn host_target_for(slot: SlotId) -> HostTarget {
+    match slot {
+        SlotId::Inline => HostTarget::Inline,
+        SlotId::Stage => match crate::player_host::current_mode() {
+            Some(crate::player_host::StageMode::Pip) => HostTarget::StagePip,
+            Some(crate::player_host::StageMode::Fullscreen) => HostTarget::StageFullscreen,
+            _ => HostTarget::StageWindow,
+        },
     }
 }
 
@@ -90,6 +133,12 @@ pub struct PlayerHub {
     /// 只能停用挂起、切回该窗口时复用，绝不能同步销毁（会卡死调用方/事件循环）。
     /// 按目标窗口分别挂起（主窗内嵌 / 独立播放器窗各一份），两边来回切时都能直接复用。
     parked: Mutex<HashMap<String, Arc<Player>>>,
+    /// 交付状态机：单飞 / 目标合并 / token 校验（跨宿主切换的唯一入口）。
+    orchestrator: Mutex<Orchestrator>,
+    /// 当前播放源（原始地址），反向交接时使用。
+    source: Mutex<Option<SourceInfo>>,
+    /// 交接串行锁：async 命令跨 await 持有，保证同一时刻只有一个宿主切换。
+    handoff_lock: tauri::async_runtime::Mutex<()>,
 }
 
 impl Default for PlayerHub {
@@ -107,6 +156,9 @@ impl Default for PlayerHub {
             window_pending: Mutex::new(None),
             window_build_lock: Mutex::new(()),
             parked: Mutex::new(HashMap::new()),
+            orchestrator: Mutex::new(Orchestrator::new()),
+            source: Mutex::new(None),
+            handoff_lock: tauri::async_runtime::Mutex::new(()),
         }
     }
 }
@@ -198,11 +250,78 @@ impl PlayerHub {
             .remove(target)
     }
 
-    /// 记录当前 HLS 代理会话（供 player_close / 换集时清理）。
-    fn set_hls_session(&self, id: String) {
-        if let Ok(mut guard) = self.hls_session.lock() {
-            *guard = Some(id);
+    /// 读取挂起实例（不取出）。
+    fn peek_parked(&self, target: &str) -> Option<Arc<Player>> {
+        self.parked
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(target).map(Arc::clone))
+    }
+
+    /// 某个宿主槽位当前是否有会话（active 或挂起）。
+    fn slot_player(&self, slot: SlotId) -> Option<Arc<Player>> {
+        let label = slot_label(slot);
+        if self.created_target().as_deref() == Some(label) {
+            self.player()
+        } else {
+            self.peek_parked(label)
         }
+    }
+
+    /// 把当前 active 会话暂停移出并挂起（按它创建时绑定的目标窗口）。
+    ///
+    /// 调用方负责在此之前 pause + mute；这里只做槽位搬迁，不触发 mpv 销毁。
+    fn park_active(&self) -> Option<Arc<Player>> {
+        let target = self.created_target()?;
+        let player = self.take_player()?;
+        if let Err(doomed) = self.park_player(Arc::clone(&player), target) {
+            release_player_async(doomed);
+        }
+        Some(player)
+    }
+
+    /// 激活指定槽位：先把当前 active 挂起，再从挂起位取回目标实例。
+    ///
+    /// 返回 None 表示该槽位没有可用会话（调用方应先 `ensure_slot_player`）。
+    fn activate_slot(&self, slot: SlotId) -> Option<Arc<Player>> {
+        let label = slot_label(slot);
+        if self.created_target().as_deref() == Some(label) {
+            return self.player();
+        }
+        let player = self.take_parked(label)?;
+        self.park_active();
+        self.set_target_label(label);
+        let _ = player.set_mute(false);
+        self.set_player(Arc::clone(&player));
+        Some(player)
+    }
+
+    /// 当前交接状态机。
+    fn orchestrator(&self) -> std::sync::MutexGuard<'_, Orchestrator> {
+        self.orchestrator.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set_source(&self, info: SourceInfo) {
+        if let Ok(mut guard) = self.source.lock() {
+            *guard = Some(info);
+        }
+    }
+
+    fn source(&self) -> Option<SourceInfo> {
+        self.source.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    /// 设置 / 清空当前 HLS 代理会话（None = 当前不是 HLS）。
+    fn set_hls_session_opt(&self, id: Option<String>) {
+        if let Ok(mut guard) = self.hls_session.lock() {
+            *guard = id;
+        }
+    }
+
+    /// 记录当前 HLS 代理会话（供 player_close / 换集时清理）。
+    #[cfg(test)]
+    fn set_hls_session(&self, id: String) {
+        self.set_hls_session_opt(Some(id));
     }
 
     /// 取出并清空 HLS 会话 id。
@@ -255,9 +374,15 @@ impl PlayerHub {
     }
 
     /// 构造 libmpv 状态回调（事件线程调用）。
-    fn state_callback(&self, app: AppHandle) -> StateCallback {
+    ///
+    /// `label` 是该实例创建时绑定的渲染目标：两个会话同时存在时，只有 active
+    /// 槽位的事件能更新全局状态，避免被挂起会话的 5Hz 快照覆盖。
+    fn state_callback(&self, app: AppHandle, label: String) -> StateCallback {
         let slot = Arc::clone(&self.state);
         Arc::new(move |state: PlayerSnapshot| {
+            if app.state::<PlayerHub>().created_target().as_deref() != Some(label.as_str()) {
+                return;
+            }
             let previous = slot
                 .lock()
                 .map(|guard| guard.status.clone())
@@ -411,8 +536,18 @@ fn apply_margins(app: &AppHandle, hub: &PlayerHub) {
     let Some(player) = hub.player() else {
         return;
     };
+    apply_margins_for(app, &player, &hub.target_label(), hub.current_rect());
+}
+
+/// 给指定实例应用视频区域（不要求它是 active 会话）。
+fn apply_margins_for(
+    app: &AppHandle,
+    player: &Player,
+    label: &str,
+    rect: (i32, i32, i32, i32),
+) {
     // 独立播放器窗口：视频铺满整个窗口，不需要挖洞留边。
-    if hub.target_label() != "main" {
+    if label != "main" {
         player.set_video_margins(0.0, 0.0, 0.0, 0.0);
         return;
     }
@@ -424,7 +559,7 @@ fn apply_margins(app: &AppHandle, hub: &PlayerHub) {
     };
     let width = size.width.max(1);
     let height = size.height.max(1);
-    let (x, y, w, h) = hub.current_rect();
+    let (x, y, w, h) = rect;
     // 几何换算统一收敛到 vbox_video::rect（含越界裁剪与除零保护），平台无关、可单测。
     let margins = vbox_video::rect::margins_for(
         vbox_video::rect::RectPx {
@@ -437,6 +572,295 @@ fn apply_margins(app: &AppHandle, hub: &PlayerHub) {
         height,
     );
     player.set_video_margins(margins.left, margins.top, margins.right, margins.bottom);
+}
+
+/// 后台释放实例：先尝试优雅关闭（stop → quit → 等 SHUTDOWN），再 drop。
+///
+/// `terminate_destroy` 在窗口仍持有 VO 时会阻塞，所以永远不在调用线程上销毁。
+fn release_player_async(player: Arc<Player>) {
+    std::thread::spawn(move || {
+        let _ = player.close_gracefully(std::time::Duration::from_secs(1));
+        drop(player);
+    });
+}
+
+/// 目标媒体（HLS 已经换成代理地址）。
+struct ReadyMedia {
+    url: String,
+    headers: Vec<(String, String)>,
+    /// 新代理会话 id（非 HLS 为 None）。交接成功后才登记为当前会话。
+    hls_id: Option<String>,
+}
+
+/// 为播放地址准备可直接交给 mpv 的 URL：HLS 优先走本地代理，失败回退直连。
+async fn build_media(app: &AppHandle, url: &str, headers: &[(String, String)]) -> ReadyMedia {
+    let direct = ReadyMedia {
+        url: url.to_string(),
+        headers: headers.to_vec(),
+        hls_id: None,
+    };
+    if !crate::hls_proxy::is_hls_url(url) {
+        return direct;
+    }
+    let Some(proxy) = app.try_state::<std::sync::Arc<crate::hls_proxy::HlsProxy>>() else {
+        return direct;
+    };
+    // create_session 内部用 reqwest::blocking（自带 tokio runtime），
+    // 若在 async worker 上创建/销毁会 panic，必须放到阻塞线程池。
+    let proxy = std::sync::Arc::clone(proxy.inner());
+    let source = url.to_string();
+    let header_list = headers.to_vec();
+    let created = tauri::async_runtime::spawn_blocking(move || {
+        proxy.create_session(&source, &header_list)
+    })
+    .await;
+    match created {
+        Ok(Ok(session)) => {
+            crate::logs::push(
+                "info",
+                format!("HLS 会话已建立: {} -> {}", session.id, session.url),
+            );
+            ReadyMedia {
+                url: session.url,
+                // 请求头已经由代理带上，mpv 直连本地服务不需要再带
+                headers: Vec::new(),
+                hls_id: Some(session.id),
+            }
+        }
+        Ok(Err(err)) => {
+            crate::logs::push("warn", format!("HLS 代理会话创建失败，回退直连: {err}"));
+            direct
+        }
+        Err(err) => {
+            crate::logs::push("error", format!("HLS 代理会话任务失败，回退直连: {err}"));
+            direct
+        }
+    }
+}
+
+/// 新建实例后按播放设置做一次统一配置（缓存目录 / 硬解 / 视频区域）。
+fn configure_player(
+    app: &AppHandle,
+    player: &Player,
+    label: &str,
+    prefs: &crate::player_prefs::PlaybackPrefs,
+) {
+    let rect = app.state::<PlayerHub>().current_rect();
+    apply_margins_for(app, player, label, rect);
+    if let Some(store) = app.try_state::<crate::download::DownloadStore>() {
+        let cache_dir = store.cache_dir();
+        if std::fs::create_dir_all(&cache_dir).is_ok() {
+            player.set_cache_dir(&cache_dir);
+        }
+    }
+    if let Err(err) = player.set_hwdec(&prefs.hwdec) {
+        crate::logs::push(
+            "warn",
+            format!("应用硬解设置失败（hwdec={}）：{err}", prefs.hwdec),
+        );
+    }
+    // 预滚/复用时恢复默认缓存上限（隐藏时会被压低）。
+    player.set_cache_limits(256);
+}
+
+/// 确保某个槽位有可用实例；没有则创建并登记（目标槽位可能是挂起位）。
+async fn ensure_slot_player(app: &AppHandle, slot: SlotId) -> Result<Arc<Player>, String> {
+    let hub = app.state::<PlayerHub>();
+    if let Some(player) = hub.slot_player(slot) {
+        return Ok(player);
+    }
+    let label = slot_label(slot);
+    let hwnd = render_handle_for(app, label)?;
+    let prefs = app
+        .try_state::<crate::player_prefs::PlayerPrefsStore>()
+        .map(|store| store.load())
+        .unwrap_or_default();
+    let callback = hub.state_callback(app.clone(), label.to_string());
+    let init_options = PlayerOptions {
+        hwdec: prefs.hwdec.clone(),
+        volume: prefs.volume,
+        rate: prefs.rate,
+    };
+    let created = tauri::async_runtime::spawn_blocking(move || {
+        Player::new_with_options(
+            RenderTarget::from_handle(hwnd, 1280, 720),
+            Some(callback),
+            &init_options,
+        )
+    })
+    .await
+    .map_err(|e| format!("创建播放器任务失败: {e}"))?
+    .map_err(|e| e.to_string())?;
+    let player = Arc::new(created);
+    configure_player(app, &player, label, &prefs);
+    crate::logs::push(
+        "info",
+        format!(
+            "播放器已初始化（{}）：hwdec={} volume={:.0} rate={:.2}",
+            label, prefs.hwdec, prefs.volume, prefs.rate
+        ),
+    );
+
+    let hub = app.state::<PlayerHub>();
+    if hub.slot_player(slot).is_some() {
+        // 并发创建：另一个任务已经登记，丢弃新实例。
+        return Ok(hub.slot_player(slot).expect("checked above"));
+    }
+    if hub.created_target().is_none() && hub.player().is_none() {
+        hub.set_target_label(label);
+        hub.set_player(Arc::clone(&player));
+    } else if hub.created_target().as_deref() == Some(label) {
+        hub.set_player(Arc::clone(&player));
+    } else {
+        hub.park_player(Arc::clone(&player), label.to_string())
+            .map_err(|_| "目标槽位已存在会话".to_string())?;
+    }
+    Ok(player)
+}
+
+/// `HandoffSessions` 的真实实现：所有操作都落到具体 `Player` 上。
+struct LiveSessions<'a> {
+    app: &'a AppHandle,
+    hub: &'a PlayerHub,
+    headers: Vec<(String, String)>,
+}
+
+impl HandoffSessions for LiveSessions<'_> {
+    fn has(&mut self, slot: SlotId) -> bool {
+        self.hub.slot_player(slot).is_some()
+    }
+
+    fn load(
+        &mut self,
+        slot: SlotId,
+        media: &str,
+        position: f64,
+        volume: f64,
+    ) -> Result<(), String> {
+        let player = self
+            .hub
+            .slot_player(slot)
+            .ok_or_else(|| format!("{} 会话不存在", slot_label(slot)))?;
+        // 同一媒体只 seek，避免 HLS 重新 loadfile 多等 1–2 秒。
+        let same = !media.is_empty() && player.snapshot().url == media;
+        if same {
+            if position > 0.0 {
+                player.seek(position).map_err(|e| e.to_string())?;
+            }
+        } else {
+            player
+                .open(media, &self.headers, Some(position.max(0.0)))
+                .map_err(|e| e.to_string())?;
+        }
+        // 预滚用「手动音量 0」而不是 mute：保证解码器 / 音频输出真正跑起来。
+        let _ = player.set_mute(false);
+        player.set_volume(volume).map_err(|e| e.to_string())?;
+        player.play().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn wait_ready(&mut self, slot: SlotId, timeout: std::time::Duration) -> WaitOutcome {
+        let Some(player) = self.hub.slot_player(slot) else {
+            return WaitOutcome::Error("目标会话不存在".to_string());
+        };
+        match player.wait_ready(timeout) {
+            vbox_player::ReadyOutcome::Ready => WaitOutcome::Ready,
+            vbox_player::ReadyOutcome::Timeout => WaitOutcome::Timeout,
+            vbox_player::ReadyOutcome::Error(err) => WaitOutcome::Error(err),
+            vbox_player::ReadyOutcome::Ended => WaitOutcome::Ended,
+            vbox_player::ReadyOutcome::Shutdown => WaitOutcome::Error("播放器已关闭".to_string()),
+            vbox_player::ReadyOutcome::Superseded => WaitOutcome::Superseded,
+        }
+    }
+
+    fn pause(&mut self, slot: SlotId) {
+        if let Some(player) = self.hub.slot_player(slot) {
+            let _ = player.pause();
+            let _ = player.set_mute(true);
+        }
+    }
+
+    fn play(&mut self, slot: SlotId, volume: f64) {
+        if let Some(player) = self.hub.slot_player(slot) {
+            let _ = player.set_mute(false);
+            let _ = player.set_volume(volume);
+            let _ = player.play();
+        }
+    }
+
+    fn set_visible(&mut self, slot: SlotId, visible: bool) {
+        if slot != SlotId::Inline {
+            // stage 的显隐由窗口模块控制（隐藏/销毁窗口），这里不碰窗口，
+            // 避免回滚时把仍在播放的源窗口误隐藏。
+            return;
+        }
+        self.hub
+            .visible_allowed
+            .store(visible, std::sync::atomic::Ordering::SeqCst);
+        if let Some(player) = self.hub.slot_player(slot) {
+            // 重新下发 margins：回到内嵌时视频要落回详情页窗格。
+            apply_margins_for(self.app, &player, "main", self.hub.current_rect());
+        }
+    }
+}
+
+/// 当前 active 槽位。
+fn active_slot(hub: &PlayerHub) -> SlotId {
+    if hub.created_target().as_deref() == Some(PLAYER_WINDOW_LABEL) {
+        SlotId::Stage
+    } else {
+        SlotId::Inline
+    }
+}
+
+/// 广播宿主状态（`playback:host`），前端可据此做投影；过渡态为 null 表示稳定。
+fn emit_host(app: &AppHandle, hub: &PlayerHub, transition: Option<(&str, &str, &str)>) {
+    let active = match active_slot(hub) {
+        SlotId::Inline => "inline",
+        SlotId::Stage => "stage",
+    };
+    let mode = crate::player_host::current_mode()
+        .map(|mode| mode.as_str())
+        .unwrap_or("window");
+    let _ = app.emit(
+        "playback:host",
+        serde_json::json!({
+            "active": active,
+            "stageMode": mode,
+            "transition": transition.map(|(from, to, phase)| serde_json::json!({
+                "from": from,
+                "to": to,
+                "phase": phase,
+            })),
+        }),
+    );
+}
+
+/// stage 形态变化（窗口内 PiP / 全屏按钮）：同步状态机并广播宿主事件。
+pub(crate) fn note_stage_mode(app: &AppHandle, mode: crate::player_host::StageMode) {
+    let hub = app.state::<PlayerHub>();
+    if hub.slot_player(SlotId::Stage).is_none() {
+        return;
+    }
+    let target = match mode {
+        crate::player_host::StageMode::Pip => HostTarget::StagePip,
+        crate::player_host::StageMode::Fullscreen => HostTarget::StageFullscreen,
+        crate::player_host::StageMode::Window => HostTarget::StageWindow,
+    };
+    let _ = hub.orchestrator().request(target);
+    emit_host(app, &hub, None);
+}
+
+/// 当前槽位实例的首选音量（拿不到时回退到已保存设置）。
+fn desired_volume(app: &AppHandle, hub: &PlayerHub, slot: SlotId) -> f64 {
+    hub.slot_player(slot)
+        .and_then(|player| player.property_f64("volume"))
+        .filter(|volume| volume.is_finite())
+        .unwrap_or_else(|| {
+            app.try_state::<crate::player_prefs::PlayerPrefsStore>()
+                .map(|store| store.load().volume)
+                .unwrap_or(80.0)
+        })
 }
 
 /* ---------------- Tauri 命令 ---------------- */
@@ -452,200 +876,275 @@ pub async fn player_open(
     if url.trim().is_empty() {
         return Err("播放地址为空".to_string());
     }
-    let hub_state = app.state::<PlayerHub>();
-    let target_label = hub_state.target_label();
-    let hwnd = render_handle_for(&app, &target_label)?;
+    let hub = app.state::<PlayerHub>();
+    // 串行化宿主切换 / 建会话：并发点集时后一个请求等前一个交接结束，
+    // 避免两个预滚同时改同一个 Player 的媒体（表现为画面来回跳）。
+    let _handoff_guard = hub.handoff_lock.lock().await;
 
+    let target_label = hub.target_label();
+    let target_slot = if target_label == PLAYER_WINDOW_LABEL {
+        SlotId::Stage
+    } else {
+        SlotId::Inline
+    };
     // 播放设置（硬解 / 上次音量 / 默认倍速）：来自 <app_data_dir>/player.json。
-    // 必须在**创建播放器之前**读取：hwdec/volume/rate 要作为 mpv 初始化选项写入，
-    // 保证第一个解码器/首帧就按用户设置工作（#8 上次音量、#9 硬解模式）。
     let prefs = app
         .try_state::<crate::player_prefs::PlayerPrefsStore>()
         .map(|store| store.load())
         .unwrap_or_default();
-
-    let player = match app.state::<PlayerHub>().player() {
-        Some(player) if hub_state.created_target().as_deref() == Some(target_label.as_str()) => {
-            player
-        }
-        existing => {
-            // 换渲染目标：旧实例的目标窗口仍存活（如主窗内嵌 → 独立窗口），
-            // terminate_destroy 会一直等该窗口释放 VO——绝不能同步/锁内销毁
-            // （实测会把命令与事件循环一起卡死）。摘槽停用后按原目标挂起，
-            // 回到该目标时复用；挂起位被占才丢后台线程销毁。
-            if let Some(old) = existing {
-                let old_target = hub_state
-                    .created_target()
-                    .unwrap_or_else(|| target_label.clone());
-                let _taken = hub_state.take_player();
-                // 只暂停 + 静音，不 stop：保留解码器与最后一帧，
-                // 切回该窗口时可以直接复用（再次 loadfile 也不会先黑一帧）。
-                // 同时避免两个会话同时出声。
-                let _ = old.pause();
-                let _ = old.set_mute(true);
-                if let Err(doomed) = hub_state.park_player(old, old_target) {
-                    std::thread::spawn(move || {
-                        let _ = doomed.stop();
-                        // Arc 归零 → Player::drop → terminate_destroy（后台等窗口 VO 释放）
-                    });
-                }
-            }
-            // 该目标此前挂起的实例（如独立窗口关闭后回主窗内嵌）直接复用
-            if let Some(parked) = hub_state.take_parked(&target_label) {
-                hub_state.set_player(Arc::clone(&parked));
-                // 挂起时被静音；回到该窗口后恢复出声（音量在下方统一重新应用）
-                let _ = parked.set_mute(false);
-                parked
-            } else {
-            let callback = app.state::<PlayerHub>().state_callback(app.clone());
-            let init_options = PlayerOptions {
-                hwdec: prefs.hwdec.clone(),
-                volume: prefs.volume,
-                rate: prefs.rate,
-            };
-            let created = tauri::async_runtime::spawn_blocking(move || {
-                Player::new_with_options(
-                    RenderTarget::from_handle(hwnd, 1280, 720),
-                    Some(callback),
-                    &init_options,
-                )
-            })
-            .await
-            .map_err(|e| format!("创建播放器任务失败: {e}"))?
-            .map_err(|e| e.to_string())?;
-            let vo = created.property_string("vo").unwrap_or_default();
-            let gpu_api = created.property_string("gpu-api").unwrap_or_default();
-            let colorspace_hint = created
-                .property_string("target-colorspace-hint")
-                .unwrap_or_default();
-            crate::logs::push(
-                "info",
-                format!(
-                    "播放器已初始化：hwdec={} volume={:.0} rate={:.2}；HDR 输出 vo={} gpu-api={} target-colorspace-hint={}",
-                    prefs.hwdec, prefs.volume, prefs.rate, vo, gpu_api, colorspace_hint
-                ),
-            );
-            let player = Arc::new(created);
-            app.state::<PlayerHub>().set_player(Arc::clone(&player));
-            player
-            }
-        }
-    };
-
-    // 先按当前窗格 rect 限定视频区域，再 loadfile，避免首帧铺满整个窗口
-    apply_margins(&app, &app.state::<PlayerHub>());
-
-    // 让 mpv 的磁盘缓存落在「下载/缓存目录」下（默认文档/VBox/cache），
-    // 而不是系统临时目录。目录创建失败时忽略——只影响缓存位置，不影响播放。
-    if let Some(store) = app.try_state::<crate::download::DownloadStore>() {
-        let cache_dir = store.cache_dir();
-        if std::fs::create_dir_all(&cache_dir).is_ok() {
-            player.set_cache_dir(&cache_dir);
-        }
-    }
-
-    // 播放器实例会在换集之间复用，用户可能刚在设置页改过硬解：每次打开都重新应用一次。
-    // 失败不再静默忽略（#9：错误被吞会表现为「设置/日志与实际解码方式不一致」）。
-    if let Err(err) = player.set_hwdec(&prefs.hwdec) {
-        crate::logs::push(
-            "warn",
-            format!("应用硬解设置失败（hwdec={}）：{err}", prefs.hwdec),
-        );
-    }
-
-    // 画质增强（Anime4K 超分）与插件（GLSL / lavfi）：内置 Anime4K 现在也是插件，
-    // 旧版把档位存在 player.json（prefs.enhance），首次升级时迁移到插件状态。
-    crate::plugins::migrate_bundled_enhance(&app, &prefs.enhance);
-    if let Err(err) = crate::plugins::apply_render(&app) {
-        crate::logs::push(
-            "warn",
-            format!("应用画质增强/插件失败（{}）：{err}", prefs.enhance),
-        );
-    }
-
     let header_list: Vec<(String, String)> = headers
         .unwrap_or_default()
         .into_iter()
         .filter(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty())
         .collect();
+    let start = start_sec.filter(|sec| sec.is_finite() && *sec > 0.0);
 
-    // HLS 走本地代理：真正边下边播（只等首段起播，后续按需拉取并落盘复用）。
-    // 建会话失败（源不可达/不是标准 HLS）时回退为 mpv 直连，行为与之前一致。
-    let mut play_url = url.clone();
-    let mut play_headers = header_list.clone();
-    let hub = app.state::<PlayerHub>();
-    if crate::hls_proxy::is_hls_url(&url)
-        && app
-            .try_state::<std::sync::Arc<crate::hls_proxy::HlsProxy>>()
-            .is_some()
-    {
-        // 换集前先收尾上一个会话（若开了自动保存，会在后台导出）
-        if let Some(previous) = hub.take_hls_session() {
-            finalize_hls_session(&app, previous);
+    // 当前播放源：反向交接（收回内嵌）时用它重新建代理 / 会话。
+    hub.set_source(SourceInfo {
+        url: url.clone(),
+        headers: header_list.clone(),
+        position: start.unwrap_or(0.0),
+    });
+
+    // HLS 走本地代理。注意：这里只建新会话，不先收尾旧会话——
+    // 交接失败时源会话还要继续播，旧代理必须保持可用。
+    let media = build_media(&app, &url, &header_list).await;
+    let old_hls = hub.hls_session_id();
+    let target = host_target_for(target_slot);
+    let decision = hub.orchestrator().request(target);
+
+    match decision {
+        Decision::Coalesced { .. } => {
+            // 已有交接在进行：本次请求不抢占（调用方多为连续点集，前一次落下后
+            // 页面会再发一次）；关掉为本次新建的代理，避免泄漏。
+            if let Some(id) = media.hls_id {
+                finalize_hls_session(&app, id);
+            }
+            return Ok(());
         }
-        if let Some(proxy) = app.try_state::<std::sync::Arc<crate::hls_proxy::HlsProxy>>() {
-            // create_session 内部用 reqwest::blocking（自带 tokio runtime），
-            // 若在 async worker 上创建/销毁会 panic（Cannot drop a runtime in a
-            // context where blocking is not allowed），必须放到阻塞线程池。
-            let proxy = std::sync::Arc::clone(proxy.inner());
-            let session_url = url.clone();
-            let session_headers = header_list.clone();
-            let created = tauri::async_runtime::spawn_blocking(move || {
-                proxy.create_session(&session_url, &session_headers)
-            })
-            .await;
-            match created {
-                Ok(Ok(session)) => {
-                    crate::logs::push(
-                        "info",
-                        format!("HLS 会话已建立: {} -> {}", session.id, session.url),
-                    );
-                    play_url = session.url;
-                    // 请求头已经由代理带上，mpv 直连本地服务不需要再带
-                    play_headers.clear();
-                    hub.set_hls_session(session.id);
-                }
-                Ok(Err(err)) => {
-                    crate::logs::push("warn", format!("HLS 代理会话创建失败，回退直连: {err}"));
-                }
+        Decision::Instant => {
+            // 同一宿主内换集 / 重新打开：直接 loadfile，不涉及双会话。
+            let player = match ensure_slot_player(&app, target_slot).await {
+                Ok(player) => player,
                 Err(err) => {
-                    crate::logs::push("error", format!("HLS 代理会话任务失败，回退直连: {err}"));
+                    if let Some(id) = media.hls_id {
+                        finalize_hls_session(&app, id);
+                    }
+                    return Err(err);
+                }
+            };
+            hub.activate_slot(target_slot);
+            configure_player(&app, &player, slot_label(target_slot), &prefs);
+            crate::plugins::migrate_bundled_enhance(&app, &prefs.enhance);
+            if let Err(err) = load_and_play(&player, &media, start, prefs.volume, prefs.rate).await
+            {
+                if let Some(id) = media.hls_id {
+                    finalize_hls_session(&app, id);
+                }
+                return Err(err);
+            }
+            if let Err(err) = crate::plugins::apply_render(&app) {
+                crate::logs::push(
+                    "warn",
+                    format!("应用画质增强/插件失败（{}）：{err}", prefs.enhance),
+                );
+            }
+            apply_margins(&app, &hub);
+            adopt_media(&app, &hub, &media, old_hls);
+            hub.apply_state(&app, player.snapshot());
+            emit_host(&app, &hub, None);
+        }
+        Decision::Start { from, to, token } => {
+            // 目标会话先就绪（桥接页面在独立窗口内调用本命令时，窗口已创建）。
+            let target_player = match ensure_slot_player(&app, to).await {
+                Ok(player) => player,
+                Err(err) => {
+                    let _ = hub.orchestrator().fail(token);
+                    if let Some(id) = media.hls_id {
+                        finalize_hls_session(&app, id);
+                    }
+                    if to == SlotId::Stage {
+                        abort_stage_open(&app, &hub, &err);
+                    }
+                    return Err(err);
+                }
+            };
+            let has_source = hub.slot_player(from).is_some();
+
+            if !has_source {
+                // 冷启动：没有可预滚的源会话，直接打开目标。
+                hub.activate_slot(to);
+                configure_player(&app, &target_player, slot_label(to), &prefs);
+                crate::plugins::migrate_bundled_enhance(&app, &prefs.enhance);
+                if let Err(err) =
+                    load_and_play(&target_player, &media, start, prefs.volume, prefs.rate).await
+                {
+                    let _ = hub.orchestrator().fail(token);
+                    if let Some(id) = media.hls_id {
+                        finalize_hls_session(&app, id);
+                    }
+                    if to == SlotId::Stage {
+                        abort_stage_open(&app, &hub, &err);
+                    }
+                    return Err(err);
+                }
+                if let Err(err) = crate::plugins::apply_render(&app) {
+                    crate::logs::push(
+                        "warn",
+                        format!("应用画质增强/插件失败（{}）：{err}", prefs.enhance),
+                    );
+                }
+                apply_margins(&app, &hub);
+                adopt_media(&app, &hub, &media, old_hls);
+                hub.apply_state(&app, target_player.snapshot());
+                let _ = hub.orchestrator().complete(token);
+                emit_host(&app, &hub, None);
+                return Ok(());
+            }
+
+            // 双会话预滚：目标 volume=0 起播 → 等首帧 → 一帧内换音频/可见性。
+            let plan = HandoffPlan::new(
+                media.url.clone(),
+                start.unwrap_or(0.0),
+                desired_volume(&app, &hub, from),
+            );
+            let mut sessions = LiveSessions {
+                app: &app,
+                hub: &hub,
+                headers: media.headers.clone(),
+            };
+            emit_host(
+                &app,
+                &hub,
+                Some((slot_name(from), slot_name(to), "preloading")),
+            );
+            let outcome = run_handoff(&mut sessions, from, to, &plan);
+            match outcome {
+                HandoffOutcome::Committed => {
+                    hub.activate_slot(to);
+                    configure_player(&app, &target_player, slot_label(to), &prefs);
+                    let _ = target_player.set_rate(prefs.rate);
+                    // 交接时源会话音量优先（用户刚调过），再回落到设置值。
+                    let volume = plan.volume;
+                    let _ = target_player.set_volume(volume);
+                    let _ = target_player.play();
+                    if let Err(err) = crate::plugins::apply_render(&app) {
+                        crate::logs::push(
+                            "warn",
+                            format!("应用画质增强/插件失败（{}）：{err}", prefs.enhance),
+                        );
+                    }
+                    apply_margins(&app, &hub);
+                    adopt_media(&app, &hub, &media, old_hls);
+                    hub.apply_state(&app, target_player.snapshot());
+                    let _ = hub.orchestrator().complete(token);
+                    emit_host(
+                        &app,
+                        &hub,
+                        Some((slot_name(from), slot_name(to), "committed")),
+                    );
+                }
+                HandoffOutcome::RolledBack(err) => {
+                    let _ = hub.orchestrator().fail(token);
+                    if let Some(id) = media.hls_id {
+                        finalize_hls_session(&app, id);
+                    }
+                    let message = err.message();
+                    crate::logs::push("warn", format!("交接失败：{message}"));
+                    let _ = app.emit(
+                        "playback:error",
+                        serde_json::json!({
+                            "scope": "handoff",
+                            "message": message,
+                            "recoverable": true,
+                        }),
+                    );
+                    if to == SlotId::Stage {
+                        // 弹窗打开失败：拆掉这次新建的 stage 会话与窗口，主窗继续播。
+                        abort_stage_open(&app, &hub, &message);
+                    }
+                    emit_host(
+                        &app,
+                        &hub,
+                        Some((slot_name(from), slot_name(to), "rolledBack")),
+                    );
+                    return Err(message);
                 }
             }
         }
     }
-
-    let start = start_sec.filter(|sec| sec.is_finite() && *sec > 0.0);
-    tauri::async_runtime::spawn_blocking({
-        let player = Arc::clone(&player);
-        move || player.open(&play_url, &play_headers, start)
-    })
-    .await
-    .map_err(|e| format!("打开媒体任务失败: {e}"))?
-    .map_err(|e| e.to_string())?;
-
-    // 关键：复用的挂起实例（收回内嵌 / 从隐藏状态重新弹出）pause 属性仍是上一轮的 true，
-    // loadfile 不会自动解除暂停，表现就是「回来了但停在暂停」。这里显式恢复播放。
-    if let Err(err) = player.play() {
-        crate::logs::push("warn", format!("打开媒体后恢复播放失败：{err}"));
-    }
-
-    // 起播后再应用上次音量/倍速，保证不被 open() 内部的重置覆盖。
-    // 失败记录到运行日志，避免「音量记忆丢失」这类问题无迹可查（#8）。
-    if let Err(err) = player.set_volume(prefs.volume) {
-        crate::logs::push(
-            "warn",
-            format!("应用上次音量失败（volume={}）：{err}", prefs.volume),
-        );
-    }
-    if let Err(err) = player.set_rate(prefs.rate) {
-        crate::logs::push(
-            "warn",
-            format!("应用默认倍速失败（rate={}）：{err}", prefs.rate),
-        );
-    }
     Ok(())
 }
+
+/// 一次普通打开：loadfile → 解除暂停 → 恢复音量 / 倍速。
+async fn load_and_play(
+    player: &Arc<Player>,
+    media: &ReadyMedia,
+    start: Option<f64>,
+    volume: f64,
+    rate: f64,
+) -> Result<(), String> {
+    let runner = Arc::clone(player);
+    let url = media.url.clone();
+    let headers = media.headers.clone();
+    tauri::async_runtime::spawn_blocking(move || runner.open(&url, &headers, start))
+        .await
+        .map_err(|e| format!("打开媒体任务失败: {e}"))?
+        .map_err(|e| e.to_string())?;
+    // 复用实例的 pause 属性可能仍是上一轮的 true，loadfile 不会自动解除暂停。
+    player.play().map_err(|e| e.to_string())?;
+    player.set_volume(volume).map_err(|e| e.to_string())?;
+    player.set_rate(rate).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// 交接成功后登记新媒体：先切当前代理会话，再收尾旧会话（导出自动保存等）。
+fn adopt_media(app: &AppHandle, hub: &PlayerHub, media: &ReadyMedia, old_hls: Option<String>) {
+    hub.set_hls_session_opt(media.hls_id.clone());
+    if let Some(old) = old_hls {
+        if Some(old.as_str()) != media.hls_id.as_deref() {
+            finalize_hls_session(app, old);
+        }
+    }
+}
+
+/// 重播当前媒体：用原始播放源重新 loadfile 到 0 秒。
+///
+/// 为什么不能只 `seek(0) + play()`：`keep-open=no` 在 EOF 会卸载媒体，
+/// 此时 seek/play 对已卸载的文件无效（表现为一直停在 ended）。
+/// 本命令复用 `player_open` 的完整链路（HLS 代理 / 选项 / 插件），
+/// 并保留用户当前的音量与倍速，避免重播把音量重置成 player.json 里的旧值。
+#[tauri::command]
+pub async fn player_replay(app: AppHandle) -> Result<(), String> {
+    let (source, before) = {
+        let hub = app.state::<PlayerHub>();
+        let source = hub
+            .source()
+            .ok_or_else(|| "当前没有可重播的播放源".to_string())?;
+        if source.url.trim().is_empty() {
+            return Err("当前播放源为空，无法重播".to_string());
+        }
+        let before = hub.player().and_then(|player| {
+            let volume = player.property_f64("volume")?;
+            let rate = player.property_f64("speed")?;
+            Some((volume, rate))
+        });
+        (source, before)
+    };
+
+    let headers: HashMap<String, String> = source.headers.into_iter().collect();
+    let result = player_open(app.clone(), source.url, Some(headers), Some(0.0)).await;
+
+    // 重播沿用用户此刻的音量/倍速（player_open 会先按 player.json 的旧值设置）。
+    if let Some((volume, rate)) = before {
+        if let Some(player) = app.state::<PlayerHub>().player() {
+            let _ = player.set_volume(volume);
+            let _ = player.set_rate(rate);
+        }
+    }
+    result
+}
+
 
 /* ---------------- 独立播放器窗口 ---------------- */
 
@@ -784,30 +1283,38 @@ pub async fn player_window_open(
                 .always_on_top(true)
                 .skip_taskbar(true);
         }
-        let window = builder
-            .build()
-            .map_err(|e| format!("创建播放器窗口失败: {e}"))?;
+        let window = match builder.build() {
+            Ok(window) => window,
+            Err(e) => {
+                // 建窗失败：目标标签与待播请求都必须回滚，否则后续内嵌播放会误发到 stage。
+                hub.set_target_label("main");
+                if let Ok(mut guard) = hub.window_pending.lock() {
+                    *guard = None;
+                }
+                return Err(format!("创建播放器窗口失败: {e}"));
+            }
+        };
         let _ = window.set_focus();
         let handle = app.clone();
         window.on_window_event(move |event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                // 不销毁窗口：保留 WebView 和 mpv 的渲染目标（HWND），下次弹窗直接复用，
-                // 切换内嵌/弹窗不再重建 mpv。隐藏 + 挂起当前实例即可。
+                // 不销毁窗口：先走后端反向交接（预滚内嵌 → 首帧就绪 → 隐藏 stage），
+                // 交接期间窗口仍显示画面，失败则保持独立窗口继续播放。
                 api.prevent_close();
-                let hub = handle.state::<PlayerHub>();
-                let position = hub.snapshot().position_sec;
-                let retiring = if hub.created_target().as_deref() == Some(PLAYER_WINDOW_LABEL) {
-                    hub.take_player()
-                } else {
-                    None
-                };
-                hub.set_target_label("main");
-                if let Some(id) = hub.take_hls_session() {
-                    finalize_hls_session(&handle, id);
-                }
-                let _ = hub.take_autosave();
-                hub.apply_state(&handle, PlayerSnapshot::default());
-                finish_stage_hide(&handle, &hub, retiring, position);
+                let handle = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(err) = player_window_close(handle.clone()).await {
+                        crate::logs::push("warn", format!("关闭独立窗口时收回内嵌失败：{err}"));
+                        let _ = handle.emit(
+                            "playback:error",
+                            serde_json::json!({
+                                "scope": "handoff",
+                                "message": err,
+                                "recoverable": true,
+                            }),
+                        );
+                    }
+                });
             }
         });
     } else {
@@ -848,81 +1355,165 @@ pub fn player_window_take(app: AppHandle) -> Option<PlayerWindowRequest> {
 
 /// 收起独立播放器窗口并把渲染目标切回主窗口。
 ///
-/// 不再销毁窗口/播放器：隐藏窗口、暂停并把实例挂到 `player-window` 目标下，
-/// 下次弹窗直接 `show` + 复用实例，避免重新创建 mpv 造成 1 秒左右的卡顿。
+/// 反向交接：先把主窗挂起的会话静音预滚（同一原始地址 + 当前进度），首帧就绪后
+/// 一帧内切回主窗，再按保留策略隐藏/释放 stage。失败则保持独立窗口继续播放。
 #[tauri::command]
 pub async fn player_window_close(app: AppHandle) -> Result<(), String> {
     remember_volume(&app);
     let hub = app.state::<PlayerHub>();
+    let _guard = hub.handoff_lock.lock().await;
     let position = hub.snapshot().position_sec;
-    // 仅回收挂在独立窗口上的实例；窗口没起播时槽里是主窗内嵌实例，留着复用。
-    let retiring = if hub.created_target().as_deref() == Some(PLAYER_WINDOW_LABEL) {
-        hub.take_player()
-    } else {
-        None
+    let decision = hub.orchestrator().request(HostTarget::Inline);
+
+    let hide_without_resume = |app: &AppHandle, hub: &PlayerHub| {
+        let retiring = if hub.created_target().as_deref() == Some(PLAYER_WINDOW_LABEL) {
+            hub.take_player()
+        } else {
+            None
+        };
+        hub.set_target_label("main");
+        let _ = hub.take_autosave();
+        finish_stage_hide(app, hub, retiring, position, true, true, false);
     };
-    hub.set_target_label("main");
-    if let Some(id) = hub.take_hls_session() {
-        finalize_hls_session(&app, id);
+
+    match decision {
+        Decision::Coalesced { .. } => Ok(()),
+        Decision::Instant => {
+            hide_without_resume(&app, &hub);
+            Ok(())
+        }
+        Decision::Start { from, to, token } => {
+            let Some(source) = hub.source() else {
+                let _ = hub.orchestrator().fail(token);
+                hide_without_resume(&app, &hub);
+                return Ok(());
+            };
+            if hub.slot_player(from).is_none() {
+                let _ = hub.orchestrator().fail(token);
+                hide_without_resume(&app, &hub);
+                return Ok(());
+            }
+
+            // 为内嵌会话重新准备媒体（HLS 会新建代理；旧代理在提交后才收尾）。
+            let media = build_media(&app, &source.url, &source.headers).await;
+            let inline = match ensure_slot_player(&app, to).await {
+                Ok(player) => player,
+                Err(err) => {
+                    let _ = hub.orchestrator().fail(token);
+                    if let Some(id) = media.hls_id {
+                        finalize_hls_session(&app, id);
+                    }
+                    return Err(err);
+                }
+            };
+            let plan = HandoffPlan::new(
+                media.url.clone(),
+                if position > 0.0 {
+                    position
+                } else {
+                    source.position
+                },
+                desired_volume(&app, &hub, from),
+            );
+            let mut sessions = LiveSessions {
+                app: &app,
+                hub: &hub,
+                headers: media.headers.clone(),
+            };
+            emit_host(
+                &app,
+                &hub,
+                Some((slot_name(from), slot_name(to), "preloading")),
+            );
+
+            match run_handoff(&mut sessions, from, to, &plan) {
+                HandoffOutcome::Committed => {
+                    let stage_hls = hub.hls_session_id();
+                    hub.set_target_label("main");
+                    hub.activate_slot(to);
+                    apply_margins(&app, &hub);
+                    if let Err(err) = crate::plugins::apply_render(&app) {
+                        crate::logs::push("warn", format!("应用画质增强/插件失败：{err}"));
+                    }
+                    // 收起独立窗口等价于「离开这一集的弹窗」：与旧行为一致，取消本集自动保存。
+                    let _ = hub.take_autosave();
+                    // 目标代理登记为当前会话；旧 stage 代理在提交后收尾。
+                    adopt_media(&app, &hub, &media, stage_hls);
+                    hub.apply_state(&app, inline.snapshot());
+                    let _ = hub.orchestrator().complete(token);
+                    // 保留策略：releaseOnHide 释放 stage，keep5m/always 只隐藏；
+                    // 状态与 HLS 已由上面的交接处理，这里不再重复重置。
+                    finish_stage_hide(&app, &hub, None, position, false, false, true);
+                    emit_host(
+                        &app,
+                        &hub,
+                        Some((slot_name(from), slot_name(to), "committed")),
+                    );
+                    Ok(())
+                }
+                HandoffOutcome::RolledBack(err) => {
+                    let _ = hub.orchestrator().fail(token);
+                    if let Some(id) = media.hls_id {
+                        finalize_hls_session(&app, id);
+                    }
+                    let message = err.message();
+                    crate::logs::push("warn", format!("收回内嵌失败：{message}"));
+                    let _ = app.emit(
+                        "playback:error",
+                        serde_json::json!({
+                            "scope": "handoff",
+                            "message": message,
+                            "recoverable": true,
+                        }),
+                    );
+                    emit_host(
+                        &app,
+                        &hub,
+                        Some((slot_name(from), slot_name(to), "rolledBack")),
+                    );
+                    Err(message)
+                }
+            }
+        }
     }
-    let _ = hub.take_autosave();
-    hub.apply_state(&app, PlayerSnapshot::default());
-    finish_stage_hide(&app, &hub, retiring, position);
-    Ok(())
 }
 
 /// 独立窗口收起后的统一收尾：按设置里的保留策略决定「立即释放」还是「隐藏 + 挂起」。
 ///
 /// 释放路径必须先把窗口销毁、再销毁 mpv：`terminate_destroy` 在该窗口仍持有 VO 时会阻塞，
 /// 所以 mpv 的 drop 一律丢到后台线程，UI 线程永不等待。
+///
+/// `finalize_hls` / `reset_state` / `resumed` 供「交接成功」路径关闭副作用：
+/// 代理与播放状态已切到内嵌会话，不能再把刚恢复的状态重置成 idle。
 fn finish_stage_hide(
     app: &AppHandle,
     hub: &PlayerHub,
     retiring: Option<Arc<Player>>,
     position: f64,
+    finalize_hls: bool,
+    reset_state: bool,
+    resumed: bool,
 ) {
     let policy = crate::player_host::retention(app);
     let retention = vbox_session::RetentionPolicy::parse(&policy)
         .unwrap_or(vbox_session::RetentionPolicy::ReleaseOnHide);
     let released = retention == vbox_session::RetentionPolicy::ReleaseOnHide;
 
+    if finalize_hls {
+        if let Some(id) = hub.take_hls_session() {
+            finalize_hls_session(app, id);
+        }
+    }
+
     if released {
         if let Some(player) = retiring {
-            let _ = player.stop();
-            std::thread::spawn(move || drop(player));
+            release_player_async(player);
         }
         if let Some(player) = hub.take_parked(PLAYER_WINDOW_LABEL) {
-            let _ = player.stop();
-            std::thread::spawn(move || drop(player));
+            release_player_async(player);
         }
-        if let Some(window) = app.get_webview_window(PLAYER_WINDOW_LABEL) {
-            let _ = window.hide();
-        }
-        // 窗口销毁放到后台线程：本函数可能从 CloseRequested 回调里调用，
-        // 在事件回调内同步 destroy 有和 WebView 拆除互等的风险（表现为点关闭后卡住）。
-        let teardown = app.clone();
-        let generation = STAGE_HIDE_GEN.load(Ordering::SeqCst);
-        std::thread::spawn(move || {
-            // 先让页面卸载（撤下原生视频、停掉 rect 同步），等它 ack 后再拆 WebView2：
-            // 直接 destroy 会让 WebView2 在 HWND 消失后继续 PostMessage（日志里的
-            // “PostMessage failed ... 无效的窗口句柄”）。
-            let acked = crate::player_host::request_stage_unload(&teardown);
-            crate::logs::push(
-                "info",
-                format!("[stage] 释放前页面卸载确认：acked={acked}"),
-            );
-            // 让 WebView2 把剩余 IPC 排空；实测 120ms 仍有零星 PostMessage 告警，
-            // 这里放宽到 600ms（只在关闭窗口时发生一次，不影响交互）。
-            std::thread::sleep(std::time::Duration::from_millis(if acked { 600 } else { 120 }));
-            // 期间又被重新弹出（窗口已重建）：放弃销毁，避免误杀新窗口。
-            if STAGE_HIDE_GEN.load(Ordering::SeqCst) != generation {
-                return;
-            }
-            if let Some(window) = teardown.get_webview_window(PLAYER_WINDOW_LABEL) {
-                let _ = window.destroy();
-            }
-            crate::player_host::reset_mode();
-        });
+        // 不在这里 hide：先让页面收到卸载事件并 ack，否则隐藏后的 WebView 可能挂起事件循环。
+        destroy_stage_window_async(app);
     } else {
         let cache_mb = app
             .try_state::<crate::player_prefs::PlayerPrefsStore>()
@@ -935,10 +1526,11 @@ fn finish_stage_hide(
             let _ = player.set_mute(true);
             player.set_cache_limits(cache_mb);
             if let Err(doomed) = hub.park_player(player, PLAYER_WINDOW_LABEL.to_string()) {
-                std::thread::spawn(move || {
-                    let _ = doomed.stop();
-                });
+                release_player_async(doomed);
             }
+        }
+        if let Some(player) = hub.peek_parked(PLAYER_WINDOW_LABEL) {
+            player.set_cache_limits(cache_mb);
         }
         if let Some(window) = app.get_webview_window(PLAYER_WINDOW_LABEL) {
             let _ = window.hide();
@@ -949,10 +1541,68 @@ fn finish_stage_hide(
     if let Ok(mut guard) = hub.window_pending.lock() {
         *guard = None;
     }
-    // 通知主窗：独立窗口已收起，详情页恢复内嵌播放（带上收起时的进度）
+    if reset_state {
+        hub.apply_state(app, PlayerSnapshot::default());
+    }
+    // 通知主窗：独立窗口已收起；`resumed=true` 表示内嵌会话已由后端接续，
+    // 详情页不要再 loadfile 一次（否则会多等一个首帧）。
     let _ = app.emit(
         "player-window-closed",
-        serde_json::json!({ "positionSec": position, "released": released }),
+        serde_json::json!({
+            "positionSec": position,
+            "released": released,
+            "resumed": resumed,
+        }),
+    );
+}
+
+/// 后台销毁 stage 窗口（先让页面卸载并 ack，再拆 WebView2，避免 PostMessage 告警）。
+fn destroy_stage_window_async(app: &AppHandle) {
+    let teardown = app.clone();
+    let generation = STAGE_HIDE_GEN.load(Ordering::SeqCst);
+    std::thread::spawn(move || {
+        let acked = crate::player_host::request_stage_unload(&teardown);
+        crate::logs::push(
+            "info",
+            format!("[stage] 释放前页面卸载确认：acked={acked}"),
+        );
+        // 页面已收到卸载事件（或 400ms 超时）：立刻隐藏，避免最后一帧继续悬在内嵌画面上。
+        if STAGE_HIDE_GEN.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        if let Some(window) = teardown.get_webview_window(PLAYER_WINDOW_LABEL) {
+            let _ = window.hide();
+        }
+        // 让 WebView2 把剩余 IPC 排空；实测 120ms 仍有零星 PostMessage 告警，
+        // 这里统一放宽到 600ms（窗口在 ack/超时后已经隐藏，不影响观感）。
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        // 期间又被重新弹出（窗口已重建）：放弃销毁，避免误杀新窗口。
+        if STAGE_HIDE_GEN.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        if let Some(window) = teardown.get_webview_window(PLAYER_WINDOW_LABEL) {
+            let _ = window.destroy();
+        }
+        crate::player_host::reset_mode();
+    });
+}
+
+/// 弹窗交接失败：撤掉这次新建的 stage 会话与窗口，主窗保持原样。
+fn abort_stage_open(app: &AppHandle, hub: &PlayerHub, message: &str) {
+    hub.set_target_label("main");
+    if hub.created_target().as_deref() == Some(PLAYER_WINDOW_LABEL) {
+        if let Some(player) = hub.take_player() {
+            release_player_async(player);
+        }
+    }
+    if let Some(player) = hub.take_parked(PLAYER_WINDOW_LABEL) {
+        release_player_async(player);
+    }
+    // window 仍保持可见，等页面 ack 完再隐藏 + destroy，避免 WebView2 在隐藏后不再处理事件。
+    destroy_stage_window_async(app);
+    let _ = app.emit(
+        "player-window-handoff-failed",
+        serde_json::json!({ "message": message }),
     );
 }
 
@@ -982,31 +1632,35 @@ fn schedule_stage_release(app: &AppHandle, policy: &str) {
 fn release_stage_after_idle(app: &AppHandle) {
     let hub = app.state::<PlayerHub>();
     if let Some(player) = hub.take_parked(PLAYER_WINDOW_LABEL) {
-        let _ = player.stop();
-        std::thread::spawn(move || drop(player));
+        release_player_async(player);
     }
-    if let Some(window) = app.get_webview_window(PLAYER_WINDOW_LABEL) {
-        let _ = window.hide();
-    }
-    let teardown = app.clone();
-    std::thread::spawn(move || {
-        // 与「立即释放」相同：先让页面卸载并 ack，再拆窗口。
-        let acked = crate::player_host::request_stage_unload(&teardown);
-        std::thread::sleep(std::time::Duration::from_millis(if acked { 120 } else { 60 }));
-        if let Some(window) = teardown.get_webview_window(PLAYER_WINDOW_LABEL) {
-            let _ = window.destroy();
-        }
-        crate::player_host::reset_mode();
-    });
+    // 先让页面卸载并 ack，再隐藏 + 拆窗口（与「立即释放」同一条路径）。
+    destroy_stage_window_async(app);
     let _ = app.emit("player-window-released", serde_json::json!({ "reason": "idle" }));
 }
 
 /// 关闭当前播放：停止、状态回到 idle（保留 mpv 实例，便于下次快速起播）。
 #[tauri::command]
-pub fn player_close(app: AppHandle) -> Result<(), String> {
+pub async fn player_close(app: AppHandle) -> Result<(), String> {
     // 先把当前音量写回 player.json：下次启动仍是用户上次调节的值（支持 0 / 100）。
     remember_volume(&app);
     let hub = app.state::<PlayerHub>();
+    // 与交接命令串行：离开页面时不能和「收回内嵌」的预滚同时改会话。
+    let _guard = hub.handoff_lock.lock().await;
+
+    if hub.created_target().as_deref() == Some(PLAYER_WINDOW_LABEL) {
+        // 详情页离开：不需要再做反向预滚，直接按保留策略收尾 stage，
+        // 再停掉挂起的内嵌实例（页面已经不在，继续解码只会占内存）。
+        let position = hub.snapshot().position_sec;
+        hub.set_target_label("main");
+        let retiring = hub.take_player();
+        finish_stage_hide(&app, &hub, retiring, position, true, true, false);
+        if let Some(player) = hub.take_parked("main") {
+            release_player_async(player);
+        }
+        return Ok(());
+    }
+
     if let Some(player) = hub.player() {
         let _ = player.stop();
     }
@@ -1016,6 +1670,10 @@ pub fn player_close(app: AppHandle) -> Result<(), String> {
     }
     // 没有会话也要清掉可能残留的自动保存目标
     let _ = hub.take_autosave();
+    // 隐藏但保留的 stage 也要释放：离开详情页后不应继续占着解码器。
+    if let Some(player) = hub.take_parked(PLAYER_WINDOW_LABEL) {
+        release_player_async(player);
+    }
     hub.apply_state(&app, PlayerSnapshot::default());
     Ok(())
 }

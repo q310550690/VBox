@@ -7,9 +7,14 @@
 
 #![forbid(unsafe_code)]
 
+pub mod handoff;
 pub mod host;
 pub mod retention;
 
+pub use handoff::{
+    run_handoff, HandoffError, HandoffOutcome, HandoffPlan, HandoffSessions, WaitOutcome,
+    DEFAULT_TIMEOUT,
+};
 pub use host::{
     Decision, Error, HostState, HostTarget, Next, Orchestrator, SlotId, StageMode,
 };

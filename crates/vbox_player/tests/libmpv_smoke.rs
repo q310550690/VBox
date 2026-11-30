@@ -19,6 +19,20 @@ fn api_or_skip() -> Option<MpvApi> {
     }
 }
 
+/// 测试临时目录：受限环境（AppContainer / 受控文件夹）写不了 `%TEMP%` 时回落到工作区 `target`。
+fn test_temp_dir(tag: &str) -> std::path::PathBuf {
+    let prefer = std::env::temp_dir().join(format!("vbox-{tag}-{}", std::process::id()));
+    if std::fs::create_dir_all(&prefer).is_ok() {
+        return prefer;
+    }
+    let fallback = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join("test-tmp")
+        .join(format!("vbox-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&fallback).expect("创建测试临时目录失败（%TEMP% 与工作区均不可写）");
+    fallback
+}
+
 #[test]
 fn libmpv_can_load_and_initialize() {    let Some(api) = api_or_skip() else { return };
     let handle = unsafe { (api.create)() };
@@ -55,7 +69,7 @@ fn libmpv_can_play_network_hls() {
     let Some(api) = api_or_skip() else { return };
     let handle = unsafe { (api.create)() };
     assert!(!handle.is_null());
-    let log_path = std::env::temp_dir().join("vbox-mpv-test.log");
+    let log_path = test_temp_dir("mpv-test").join("vbox-mpv-test.log");
     let _ = std::fs::remove_file(&log_path);
     for (name, value) in [
         ("log-file", log_path.to_str().unwrap_or("vbox-mpv-test.log")),
@@ -133,7 +147,7 @@ fn silent_wav() -> Vec<u8> {
 #[test]
 fn libmpv_can_add_external_subtitle() {
     let Some(api) = api_or_skip() else { return };
-    let dir = std::env::temp_dir().join(format!("vbox-sub-smoke-{}", std::process::id()));
+    let dir = test_temp_dir("sub-smoke");
     std::fs::create_dir_all(&dir).expect("创建临时目录失败");
     let media = dir.join("media.wav");
     let subtitle = dir.join("sample.srt");

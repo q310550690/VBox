@@ -7,6 +7,7 @@
 pub mod event; // 播放事件模型
 pub mod ffi; // libmpv 动态加载的 C API 子集
 pub mod mpv; // 播放器实例与命令
+pub mod ready; // 事件驱动的就绪信号（交接等待首帧）
 pub mod render; // 渲染目标抽象
 
 // 顶层再导出常用类型，方便上层直接 `use vbox_player::Player;`
@@ -16,4 +17,5 @@ pub use mpv::{
     STATUS_BUFFERING, STATUS_ENDED, STATUS_ERROR, STATUS_IDLE, STATUS_OPENING, STATUS_PAUSED,
     STATUS_PLAYING,
 };
+pub use ready::ReadyOutcome;
 pub use render::RenderTarget;
