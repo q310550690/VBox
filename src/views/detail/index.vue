@@ -1294,6 +1294,20 @@ function goBack() {
   stopProgressTimer()
   resetPlayback()
 
+  // 详情页 URL 固定挂在 /vod/search 下，但进入详情页的入口可能是首页、搜索、
+  // 历史或收藏，静态 meta.back 只能表示“搜索进入”这一种来源。这里优先跟随真实
+  // 浏览器历史返回（从首页继续观看点进来就回首页），没有可返回的应用内历史
+  //（直接打开详情链接 / 应用重启）时才用 meta.back 兜底。
+  const previous = (window.history.state as { back?: unknown } | null)?.back
+  if (typeof previous === 'string' && previous.startsWith('/')) {
+    const off = router.afterEach(() => {
+      off()
+      evictDetailView()
+    })
+    router.back()
+    return
+  }
+
   const back = route.meta.back
   const target = typeof back === 'string' && back.startsWith('/') ? back : '/vod'
   void router.push(target).then(() => {
