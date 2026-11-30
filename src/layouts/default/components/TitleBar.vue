@@ -5,6 +5,7 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import SolarIcon from '@/components/SolarIcon.vue'
+import MorphIcon from '@/components/MorphIcon.vue'
 import { useUiStore } from '@/store/ui'
 import { isTauri } from '@/api'
 
@@ -90,7 +91,7 @@ onUnmounted(() => {
         :aria-expanded="!ui.sidebarCollapsed"
         @click.stop="ui.toggleSidebar()"
       >
-        <SolarIcon
+        <MorphIcon
           :size="16"
           :name="ui.sidebarCollapsed ? 'panel-left-open' : 'panel-left-close'"
         />
@@ -115,8 +116,10 @@ onUnmounted(() => {
         :aria-label="isMaximized ? '还原' : '最大化'"
         @click.stop="onToggleMaximize"
       >
-        <SolarIcon v-if="isMaximized" :size="13" name="minimize-square" />
-        <SolarIcon v-else :size="13" name="maximize-square" />
+        <MorphIcon
+          :size="13"
+          :name="isMaximized ? 'minimize-square' : 'maximize-square'"
+        />
       </button>
       <button
         class="tb-btn tb-btn-close"

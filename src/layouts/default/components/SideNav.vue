@@ -148,7 +148,12 @@ function targetFor(nav: string, fallback: string): string {
             :aria-current="isActive(item.nav) ? 'page' : undefined"
             :title="item.label"
           >
-            <SolarIcon class="nav-icon" :size="18" :name="item.icon" />
+            <SolarIcon
+              class="nav-icon"
+              :size="18"
+              :name="item.icon"
+              :weight="isActive(item.nav) ? 'line-duotone' : 'linear'"
+            />
             <span class="nav-label">{{ item.label }}</span>
           </RouterLink>
         </section>
@@ -201,7 +206,11 @@ function targetFor(nav: string, fallback: string): string {
             aria-label="设置"
             title="设置"
           >
-            <SolarIcon :size="18" name="settings" />
+            <SolarIcon
+              :size="18"
+              name="settings"
+              :weight="isActive('settings') ? 'line-duotone' : 'linear'"
+            />
           </RouterLink>
         </div>
 

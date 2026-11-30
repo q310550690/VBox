@@ -46,6 +46,8 @@ const DownloadsView = () => import('@/views/downloads/index.vue')
 const LogWindowView = () => import('@/views/log-window/index.vue')
 const PlayerWindowView = () => import('@/views/player-window/index.vue')
 const SettingsView = () => import('@/views/settings/index.vue')
+/** 仅开发环境：图标墨迹审计（测完删除） */
+const IconAuditView = () => import('@/views/icon-audit/index.vue')
 
 const routes: RouteRecordRaw[] = [
   { path: '/', redirect: '/vod' },
@@ -194,6 +196,16 @@ const routes: RouteRecordRaw[] = [
     component: LogWindowView,
     meta: { title: '运行日志', nav: 'settings' },
   },
+  ...(import.meta.env.DEV
+    ? [
+        {
+          path: '/icon-audit',
+          name: 'icon-audit',
+          component: IconAuditView,
+          meta: { title: '图标审计' },
+        } satisfies RouteRecordRaw,
+      ]
+    : []),
   { path: '/:pathMatch(.*)*', redirect: '/vod' },
 ]
 

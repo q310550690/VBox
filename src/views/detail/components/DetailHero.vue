@@ -200,6 +200,7 @@ const facts = computed(() => {
             <SolarIcon
               name="star"
               :size="14"
+              :weight="favorited ? 'line-duotone' : 'linear'"
             />
           </template>
           {{ favorited ? '已收藏' : '收藏' }}

@@ -8,6 +8,7 @@
     "dev": "node scripts/clean-artifacts.mjs --quick && vite",
     "build": "node scripts/clean-artifacts.mjs --quick && vue-tsc --noEmit && vite build",
     "preview": "vite preview",
+    "test:flow": "node --test tests/playback-flow.test.ts",
     "tauri": "node scripts/clean-artifacts.mjs --quick && tauri",
     "tauri:build": "node scripts/clean-artifacts.mjs --quick && node scripts/build.mjs",
     "tauri:mock": "node scripts/tauri-mock.mjs",
@@ -17,11 +18,13 @@
   },
   "dependencies": {
     "@element-plus/icons-vue": "^2.3.2",
+    "@solar-icons/vue": "^2.8.0",
     "@tauri-apps/api": "^2.0.0",
     "@tauri-apps/plugin-opener": "^2.0.0",
     "@tauri-apps/plugin-process": "^2.4.0",
     "@tauri-apps/plugin-updater": "^2.14.1",
     "element-plus": "^2.14.7",
+    "morphicons": "2.0.2",
     "pinia": "^2.2.0",
     "vue": "^3.5.44",
     "vue-router": "^4.4.0"

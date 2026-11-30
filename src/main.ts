@@ -1,5 +1,5 @@
 // 应用入口：Vue 3 + Pinia + Vue Router + Element Plus
-// 图标统一使用 src/assets/solar-linear/ 的 Solar Linear（经 components/SolarIcon.vue 渲染）；
+// 图标统一使用 @solar-icons/vue v2 的 Linear / LineDuotone（经 components/SolarIcon.vue 渲染）；
 // 颜色/字体全部由 styles/theme.scss（听墨主题）提供
 import { createApp } from 'vue'
 import { createPinia } from 'pinia'

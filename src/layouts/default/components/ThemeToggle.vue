@@ -4,7 +4,7 @@
      - 图标统一来自 src/icons/solar.ts（Solar Linear），颜色只用 tokens.css 变量 -->
 <script setup lang="ts">
 import { computed } from 'vue'
-import SolarIcon from '@/components/SolarIcon.vue'
+import MorphIcon from '@/components/MorphIcon.vue'
 import type { SolarIconName } from '@/icons/solar'
 import type { ThemeMode } from '@/types'
 
@@ -46,7 +46,7 @@ const ariaLabel = computed<string>(() => `切换主题（当前：${modeLabel.va
     :title="ariaLabel"
     @click="emit('toggle')"
   >
-    <SolarIcon class="tt-icon" :size="18" :name="modeIcon" />
+    <MorphIcon class="tt-icon" :size="18" :name="modeIcon" />
     <span v-if="!collapsed" class="tt-label">{{ modeLabel }}</span>
   </button>
 </template>

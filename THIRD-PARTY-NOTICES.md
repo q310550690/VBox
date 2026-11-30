@@ -43,3 +43,11 @@ VBox 本体以 **AGPL-3.0-only** 发布。jar 蜘蛛车道（`jvm/`、`crates/vb
 ## 6. 参考实现（未取代码）
 
 - MisaTV（GPL-3.0）仅作行为参考，未复制其代码；如后续引入其 shell-shim，需在本文追加 GPL-3.0 声明与源码获取方式。
+
+## 7. 前端图标
+
+| 组件 | 版本 | 许可 | 说明 |
+|---|---|---|---|
+| `@solar-icons/vue` | 2.8.0 | MIT（图标 CC BY 4.0，作者 480 Design） | Solar Icons v2，Linear / LineDuotone 按需导入 |
+| `morphicons` | 2.0.2 | MIT | 图标之间的弹簧形变（`MorphIcon.vue`） |
+
