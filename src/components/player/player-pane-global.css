@@ -1,0 +1,20 @@
+/* 播放器「真·全屏」时隐藏应用外壳（标题栏 / 侧栏），只保留视频与控制条浮层。
+   标记写在 <html data-player-fullscreen> 上（不是 class）：ui store 的 applyTheme 会整体重写
+   <html class="...">，用 class 会在切主题时丢失。这里不改 layout 组件，避免跨模块耦合。 */
+html[data-player-fullscreen] .titlebar,
+html[data-player-fullscreen] .sidebar {
+  display: none !important;
+}
+
+html[data-player-fullscreen] .app-shell {
+  background: #000;
+}
+
+/* 全屏视口不需要内容区圆角与滚动条 */
+html[data-player-fullscreen] .app-content {
+  border-radius: 0 !important;
+}
+
+html[data-player-fullscreen] .page-scroll .el-scrollbar__bar {
+  display: none !important;
+}

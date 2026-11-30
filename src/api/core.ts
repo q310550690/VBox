@@ -320,6 +320,10 @@ export function playerClose() {
 export function playerPlay() {
   return invoke<void>('player_play')
 }
+// 重播当前媒体（EOF 后重新 loadfile；普通播放中也可用）
+export function playerReplay() {
+  return invoke<void>('player_replay')
+}
 // 暂停
 export function playerPause() {
   return invoke<void>('player_pause')

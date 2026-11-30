@@ -1,0 +1,73 @@
+/* PlayerPane 自身布局与独立窗口 chrome（窗格内部由 PlayerSurface / PlayerChrome 负责） */
+
+.player-pane {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+}
+
+/* ---------------- 全屏（窗格全屏） ---------------- */
+
+.player-pane.is-fullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+}
+
+/* ---------------- 小窗：只保留播放器窗格（铺满窗口，其它界面全部盖住） ---------------- */
+
+.player-pane.is-mini {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  background: #000;
+}
+
+/* ---------------- 独立播放器窗口模式（player-window） ---------------- */
+
+.player-pane.is-window {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+}
+
+/* 窗口右上角的 chrome（关闭按钮 + HDR 标识），跟随控制条显隐 */
+.window-chrome {
+  position: fixed;
+  top: 12px;
+  right: 14px;
+  z-index: 2147483000;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  transition: opacity 0.25s ease;
+}
+
+.window-chrome.is-hidden {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.hdr-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.4px;
+  color: #0b0d12;
+  background: linear-gradient(135deg, #f5d76e, #e8b84b);
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.35);
+}

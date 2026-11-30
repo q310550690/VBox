@@ -615,6 +615,12 @@ export async function playerPlay(): Promise<void> {
   await core.playerPlay()
 }
 
+/** 重播当前媒体：EOF 后重新 loadfile（保留当前音量/倍速）。 */
+export async function playerReplay(): Promise<void> {
+  if (!isTauri) return
+  await core.playerReplay()
+}
+
 export async function playerPause(): Promise<void> {
   if (!isTauri) return
   await core.playerPause()

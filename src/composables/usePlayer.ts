@@ -8,10 +8,11 @@
 // - 组件卸载时自动解绑事件、断开 rect 监听并隐藏原生窗口。
 // 后端契约见 src/types/index.ts 的 PlayerState / PlayerStatus。
 // ============================================================
-import { onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { UnlistenFn } from '@tauri-apps/api/event'
 import { listen } from '@tauri-apps/api/event'
 import * as api from '@/api'
+import { usePlaybackStore, type HostEventPayload } from '@/store/playback'
 import type { PlayerState, PlayerStatus, PlayerTrack } from '@/types'
 
 /** 合法状态集合（后端新增状态时前端保守回退到 idle） */
@@ -122,40 +123,65 @@ function pageScrollWrap(el: HTMLElement): HTMLElement | null {
 }
 
 export function usePlayer() {
-  /** 播放器状态（初始 idle；Tauri 下由 player-state 事件驱动） */
-  const state = ref<PlayerState>(api.playerIdleState())
+  const playback = usePlaybackStore()
+  /** 播放器状态（唯一真相在 playback store；Tauri 下由 player-state 事件驱动） */
+  const state = computed(() => playback.snapshot)
 
   /** 当前「视频洞」矩形（CSS px / 视口坐标）；null = 洞关闭（无原生画面） */
   const videoRect = ref<CssRect | null>(null)
 
-  let unlisten: UnlistenFn | null = null
+  let unlisteners: UnlistenFn[] = []
   let disposed = false
 
   /* ---------------- 事件订阅 ---------------- */
 
   onMounted(() => {
     if (!api.isTauri) return
+    const track = (fn: UnlistenFn) => {
+      if (disposed) fn()
+      else unlisteners.push(fn)
+    }
     void listen<PlayerState>('player-state', (event) => {
       if (disposed) return
-      state.value = normalizeState(event.payload)
+      playback.applySnapshot(normalizeState(event.payload))
     })
-      .then((fn) => {
-        if (disposed) {
-          fn()
-          return
-        }
-        unlisten = fn
-      })
+      .then(track)
       .catch(() => {
         // 事件总线不可用：保留本地乐观状态，不阻塞页面
+      })
+    void listen('playback:host', (event) => {
+      if (!disposed) playback.applyHost((event.payload ?? null) as HostEventPayload | null)
+    })
+      .then(track)
+      .catch(() => {
+        // 旧版后端没有该事件：忽略
+      })
+    void listen<{ scope?: string; message?: string; recoverable?: boolean }>(
+      'playback:error',
+      (event) => {
+        if (disposed) return
+        const scope = event.payload?.scope
+        playback.setError({
+          scope: scope === 'session' || scope === 'host' ? scope : 'handoff',
+          message: event.payload?.message || '播放器错误',
+          recoverable: Boolean(event.payload?.recoverable),
+        })
+      },
+    )
+      .then(track)
+      .catch(() => {
+        // 同上
       })
   })
 
   onUnmounted(() => {
     disposed = true
-    if (unlisten) {
-      unlisten()
-      unlisten = null
+    for (const off of unlisteners.splice(0)) {
+      try {
+        off()
+      } catch {
+        // 解绑失败不影响页面卸载
+      }
     }
     stopRectSync()
   })
@@ -164,7 +190,7 @@ export function usePlayer() {
 
   /** 乐观更新本地状态（事件到达后会被后端状态覆盖） */
   function patch(patchState: Partial<PlayerState>) {
-    state.value = { ...state.value, ...patchState }
+    playback.patch(patchState)
   }
 
   /** 演示模式 / 未就绪时的失败兜底：只降级为 error 态，不抛出 */
@@ -215,7 +241,7 @@ export function usePlayer() {
     } catch {
       // 关闭失败不影响页面离开
     } finally {
-      state.value = api.playerIdleState()
+      playback.reset()
     }
   }
 
@@ -249,6 +275,27 @@ export function usePlayer() {
       const paused = !state.value.paused
       patch({ paused, status: paused ? 'paused' : 'playing' })
     }
+  }
+
+  /**
+   * 重播：EOF 后必须重新 loadfile（keep-open=no 已卸载媒体，seek/play 无效）；
+   * 普通播放中仍用 seek(0)+play，避免 HLS 重新拉流。
+   */
+  async function replay(): Promise<void> {
+    if (!api.isTauri) {
+      patch({ status: 'playing', positionSec: 0, paused: false })
+      return
+    }
+    if (state.value.status === 'ended') {
+      try {
+        await api.playerReplay()
+        return
+      } catch {
+        // 没有可用 source（极端情况）：退回 seek+play
+      }
+    }
+    await seek(0)
+    await play()
   }
 
   async function seek(sec: number): Promise<void> {
@@ -521,6 +568,7 @@ export function usePlayer() {
     play,
     pause,
     togglePause,
+    replay,
     seek,
     setVolume,
     setMute,

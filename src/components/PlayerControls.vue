@@ -7,6 +7,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { CSSProperties } from 'vue'
 import SolarIcon from '@/components/SolarIcon.vue'
+import MorphIcon from '@/components/MorphIcon.vue'
 import type { SolarIconName } from '@/icons/solar'
 import { formatDuration } from '@/utils/format'
 import type { Episode, PlayerState, PlayerTrack, PluginInfo } from '@/types'
@@ -713,14 +714,8 @@ function episodeText(episode: Episode, index: number): string {
           :title="isPlaying ? '暂停' : '播放'"
           @click="emit('toggle')"
         >
-          <SolarIcon
-            v-if="isPlaying"
-            name="pause"
-            :size="22"
-          />
-          <SolarIcon
-            v-else
-            name="play"
+          <MorphIcon
+            :name="isPlaying ? 'pause' : 'play'"
             :size="22"
           />
         </button>
@@ -785,6 +780,7 @@ function episodeText(episode: Episode, index: number): string {
             <SolarIcon
               name="repeat"
               :size="18"
+              :weight="loop ? 'line-duotone' : 'linear'"
             />
           </button>
         </el-tooltip>
@@ -852,7 +848,7 @@ function episodeText(episode: Episode, index: number): string {
           @keydown.space.prevent="!disabled && emit('set-intro')"
         >
           <span class="mark-icon" :class="{ 'is-active': introSet }">
-            <SolarIcon name="flag" :size="18" />
+            <SolarIcon name="flag" :size="18" :weight="introSet ? 'line-duotone' : 'linear'" />
           </span>
           <template v-if="introSet">
             <span class="mark-time">{{ introLabel }}</span>
@@ -883,7 +879,7 @@ function episodeText(episode: Episode, index: number): string {
           @keydown.space.prevent="!disabled && emit('set-outro')"
         >
           <span class="mark-icon" :class="{ 'is-active': outroSet }">
-            <SolarIcon name="flag-2" :size="18" />
+            <SolarIcon name="flag-2" :size="18" :weight="outroSet ? 'line-duotone' : 'linear'" />
           </span>
           <template v-if="outroSet">
             <span class="mark-time">{{ outroLabel }}</span>
@@ -991,6 +987,7 @@ function episodeText(episode: Episode, index: number): string {
             <SolarIcon
               name="chat-round-line"
               :size="18"
+              :weight="danmaku ? 'line-duotone' : 'linear'"
             />
           </button>
         </el-tooltip>
@@ -1114,7 +1111,7 @@ function episodeText(episode: Episode, index: number): string {
               title="音轨"
             >
               <SolarIcon
-                name="music-notes"
+                name="music-note-slider"
                 :size="18"
               />
             </button>
@@ -1174,6 +1171,7 @@ function episodeText(episode: Episode, index: number): string {
               <SolarIcon
                 name="high-quality"
                 :size="18"
+                :weight="currentEnhance !== 'off' ? 'line-duotone' : 'linear'"
               />
             </button>
           </template>
@@ -1264,6 +1262,7 @@ function episodeText(episode: Episode, index: number): string {
               <SolarIcon
                 name="playback-speed"
                 :size="18"
+                :weight="Math.abs(state.rate - 1) > 0.01 ? 'line-duotone' : 'linear'"
               />
               <span class="rate-text">{{ Number(currentRate) }}x</span>
             </button>
@@ -1348,7 +1347,7 @@ function episodeText(episode: Episode, index: number): string {
             aria-label="小窗播放"
             @click="emit('toggle-mini')"
           >
-            <SolarIcon
+            <MorphIcon
               :name="mini ? 'quit-pip' : 'pip'"
               :size="18"
             />
@@ -1371,7 +1370,7 @@ function episodeText(episode: Episode, index: number): string {
             :aria-label="pip ? '放大窗口' : '小窗播放'"
             @click="emit('toggle-pip')"
           >
-            <SolarIcon
+            <MorphIcon
               :name="pip ? 'square-arrow-right-up' : 'to-pip'"
               :size="18"
             />
@@ -1392,7 +1391,7 @@ function episodeText(episode: Episode, index: number): string {
             :aria-label="allowPopIn ? '收回内嵌播放' : '小窗播放'"
             @click="onPopToggle"
           >
-            <SolarIcon
+            <MorphIcon
               :name="allowPopIn ? 'quit-pip' : 'to-pip'"
               :size="18"
             />
@@ -1411,7 +1410,7 @@ function episodeText(episode: Episode, index: number): string {
             :aria-label="fullscreen ? '退出全屏' : '全屏'"
             @click="emit('fullscreen')"
           >
-            <SolarIcon
+            <MorphIcon
               :name="fullscreen ? 'quit-full-screen' : 'full-screen'"
               :size="18"
             />

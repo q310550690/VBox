@@ -7,7 +7,11 @@ import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { emit, listen, type UnlistenFn } from '@tauri-apps/api/event'
 import * as api from '@/api'
 import PlayerPane from '@/components/PlayerPane.vue'
+import { useUiStore } from '@/store/ui'
+import { createPlaybackFlow } from '@/services/playback-flow'
 import type { Episode, PlayerState, PlayerTrack } from '@/types'
+
+const ui = useUiStore()
 
 /** 本窗口待播请求（含完整播放上下文） */
 const request = ref<api.PlayerWindowRequest | null>(null)
@@ -52,10 +56,9 @@ function applyRequest(req: api.PlayerWindowRequest) {
   loadingText.value = '正在打开播放器…'
   void (async () => {
     try {
+      // 后端在 player_open 内完成「预滚 → 等首帧 → 切换」；命令返回即代表首帧已就绪，
+      // 这里只需立刻结束入场动画，不再在前端轮询 videoReady。
       await paneRef.value?.open(req.url, req.headers, req.startSec)
-      // 等首帧真正出来再结束「从内嵌孔位长出来」的入场动画：
-      // 建会话 + loadfile 已经花掉大部分时间，剩下的靠动画盖住，避免先黑一段再变形。
-      await waitFirstFrame()
       await api.playerWindowSettle()
       // 打开形态由后端 pending mode 决定（详情页「小窗播放」= pip），同步给控制条。
       await paneRef.value?.syncStageMode?.()
@@ -67,26 +70,6 @@ function applyRequest(req: api.PlayerWindowRequest) {
   })()
 }
 
-/** 本文档状态：idle / error 之外都算“已开始” */
-function waitFirstFrame(timeoutMs = 1500): Promise<void> {
-  const started = Date.now()
-  return new Promise((resolve) => {
-    const tick = () => {
-      const state = paneRef.value?.state
-      const ready =
-        Boolean(state) &&
-        (state!.status === 'playing' || state!.status === 'paused') &&
-        (state!.width > 0 || state!.positionSec > 0)
-      if (ready || Date.now() - started >= timeoutMs) {
-        resolve()
-        return
-      }
-      window.setTimeout(tick, 60)
-    }
-    tick()
-  })
-}
-
 /* ---------------- 播放器窗口 → 主窗口事件 ---------------- */
 
 function onSelectEpisode(index: number) {
@@ -94,14 +77,18 @@ function onSelectEpisode(index: number) {
   void emit('player-window-episode', { index })
 }
 
+const playbackFlow = createPlaybackFlow({
+  episodeCount: () => episodes.value.length,
+  activeIndex: () => activeEpisode.value,
+  playAt: (index) => onSelectEpisode(index),
+})
+
 function onPrev() {
-  if (activeEpisode.value > 0) onSelectEpisode(activeEpisode.value - 1)
+  playbackFlow.prev()
 }
 
 function onNext() {
-  if (activeEpisode.value >= 0 && activeEpisode.value < episodes.value.length - 1) {
-    onSelectEpisode(activeEpisode.value + 1)
-  }
+  playbackFlow.next()
 }
 
 function onRetry() {
@@ -118,8 +105,13 @@ function onError(message: string) {
   void emit('player-window-mpv-error', { message })
 }
 
-function onCloseWindow() {
-  void api.playerWindowClose()
+async function onCloseWindow() {
+  try {
+    // 后端会先预滚内嵌会话，首帧就绪后才隐藏窗口；失败时保持窗口继续播放。
+    await api.playerWindowClose()
+  } catch (e) {
+    ui.notify('收回内嵌失败：' + api.formatError(e), 'error')
+  }
 }
 
 /* ---------------- 生命周期 ---------------- */
