@@ -252,6 +252,9 @@ export const solarOpticalScale: Partial<Record<SolarIconName, number>> = {
   pip: 1.05,
   'quit-pip': 1.05,
   'to-pip': 1.05,
+  'download-minimalistic': 1.1,
+  'trash-bin-minimalistic': 1.05,
+  videocamera: 1.05,
 }
 
 /**
