@@ -13,7 +13,7 @@ import type { UnlistenFn } from '@tauri-apps/api/event'
 import { listen } from '@tauri-apps/api/event'
 import * as api from '@/api'
 import { usePlaybackStore, type HostEventPayload } from '@/store/playback'
-import type { PlayerState, PlayerStatus, PlayerTrack } from '@/types'
+import type { DownloadFileInfo, PlayerState, PlayerStatus, PlayerTrack } from '@/types'
 
 /** 合法状态集合（后端新增状态时前端保守回退到 idle） */
 const PLAYER_STATUSES: readonly PlayerStatus[] = [
@@ -203,6 +203,8 @@ export function usePlayer() {
     url: string,
     headers?: Record<string, string>,
     startSec?: number,
+    mediaInfo?: DownloadFileInfo | null,
+    forceDirect?: boolean,
   ): Promise<void> {
     // 浏览器预览没有原生窗口：保留 idle，由 PlayerPane 展示占位说明
     // （Tauri mock 演示模式下 demoMode 同样为 true，但播放走真实 mpv，不能在这里拦）
@@ -228,7 +230,7 @@ export function usePlayer() {
       error: '',
     })
     try {
-      await api.playerOpen(url, headers, startSec)
+      await api.playerOpen(url, headers, startSec, mediaInfo ?? undefined, forceDirect)
     } catch (e) {
       fail(e)
     }

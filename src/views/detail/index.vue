@@ -130,7 +130,10 @@ function startPlayerWindowListeners() {
       Number(event.payload?.positionSec) || playerSnapshot.value?.positionSec || 0,
     )
     void nextTick(() => {
-      void playerPane.value?.open(url, playingHeaders.value, start)
+      void playerPane.value?.open(url, playingHeaders.value, start, {
+        forceDirect: playingOfflineCache.value,
+        info: playerSaveInfo.value ?? undefined,
+      })
     })
   }).then((off) => unlistenPlayerWindow.push(off))
 }
@@ -188,6 +191,10 @@ const parseErrorText = ref('')
 const playingFromCache = ref(false)
 /** 本次起播是否在播放已下载的本地成品（重试时重新判定本地/在线，而不是重开同一路径） */
 const playingLocal = ref(false)
+/** 本次起播是否是完整缓存生成的本地离线 m3u8（重开/弹窗时必须 forceDirect） */
+const playingOfflineCache = ref(false)
+/** 离线缓存播放失败后跳过一次缓存查询，直接走在线解析（避免反复打开坏缓存） */
+const bypassCacheOnce = ref(false)
 /** 复用缓存时对应的 cache key（失败回退时精确清理） */
 const playingCacheKey = ref('')
 /** 独立播放器窗口是否已弹出（「弹窗播放」按钮切换；离开页面时按需关闭） */
@@ -375,6 +382,8 @@ function resetPlayback() {
   playing.value = null
   playingFromCache.value = false
   playingLocal.value = false
+  playingOfflineCache.value = false
+  bypassCacheOnce.value = false
   playingCacheKey.value = ''
   parseErrorText.value = ''
 }
@@ -583,23 +592,27 @@ function writebackProgress() {
  * 后端校验「completed 且文件仍存在」；命中返回绝对路径，供直接本地播放，
  * 避免已下载的集从历史记录点进来又走一遍在线解析 + HLS 缓存。
  */
-async function findLocalPlaybackFile(
+function downloadInfoFor(
   target: VideoDetail,
   gIndex: number,
   epTitle: string,
   line: string,
-): Promise<string | null> {
+): DownloadFileInfo {
+  return {
+    siteKey: siteKey.value,
+    siteName: siteName.value,
+    line,
+    vodId: target.id || videoId.value,
+    epIndex: gIndex,
+    name: target.name,
+    epTitle,
+    cover: target.cover ?? undefined,
+  }
+}
+
+async function findLocalPlaybackFile(info: DownloadFileInfo): Promise<string | null> {
   try {
-    const task = await api.downloadLocalFile({
-      siteKey: siteKey.value,
-      siteName: siteName.value,
-      line,
-      vodId: target.id || videoId.value,
-      epIndex: gIndex,
-      name: target.name,
-      epTitle,
-      cover: target.cover ?? undefined,
-    })
+    const task = await api.downloadLocalFile(info)
     return task?.filePath || null
   } catch {
     return null
@@ -618,6 +631,8 @@ function playerWindowContext(epTitle: string, index: number) {
     activeEpisode: index,
     cover: detail.value?.cover ?? undefined,
     autoSave: autoSaveOverride.value ?? downloads.settings.autoSave,
+    // 写入播放缓存 manifest：缓存页 / 离线播放 / 历史优先命中都依赖它
+    mediaInfo: playerSaveInfo.value ?? undefined,
   }
 }
 
@@ -644,6 +659,7 @@ async function onPopOutWindow() {
       startSec,
       title: playingTitle.value,
       originRect,
+      forceDirect: playingOfflineCache.value,
       // 默认「小窗播放」：独立无边框、置顶、右下角；需要大窗时在播放器里点「放大」。
       stageMode: 'pip',
       ...(played ? playerWindowContext(played.epTitle, played.index) : {}),
@@ -710,20 +726,42 @@ async function playEpisode(
   //    历史续播点进来时尤其重要：已下载的集不应再走一遍 resolve + 新缓存。
   if (localLookupBusy) return
   localLookupBusy = true
+  const downloadInfo = downloadInfoFor(target, gIndex, epTitle, line)
   let localPath: string | null = null
+  let cachedOfflineUrl: string | null = null
   try {
-    localPath = await findLocalPlaybackFile(target, gIndex, epTitle, line)
+    localPath = await findLocalPlaybackFile(downloadInfo)
+    // 本地成品没有时，优先查播放缓存；完整缓存直接走离线 m3u8。
+    // 不完整时让正常解析路径去建 HLS 会话（缺的分片再补），不在这里强行打开。
+    if (!localPath) {
+      if (!bypassCacheOnce.value) {
+        try {
+          const cached = await api.playbackCacheLookup(downloadInfo)
+          if (cached?.offline) cachedOfflineUrl = cached.url
+        } catch {
+          // 缓存查询失败不影响在线播放
+        }
+      }
+      bypassCacheOnce.value = false
+    }
   } finally {
     localLookupBusy = false
   }
-  if (localPath) {
+  if (localPath || cachedOfflineUrl) {
+    // 本地成品也走本地 HTTP（/file + Range）：moov 在尾部的 MP4 能快速起播/拖动。
+    // 本地服务不可用时退回绝对路径，保证仍能播放；离线缓存 URL 已经是本地 HTTP，直接用。
+    const localMedia =
+      cachedOfflineUrl ??
+      (localPath ? await api.localMediaUrl(localPath).catch(() => localPath) : '')
     lastAttempt.value = { ep, index }
     cancelRequested.value = false
     parseErrorText.value = ''
     playingFromCache.value = false
     playingCacheKey.value = ''
-    playingLocal.value = true
-    playingUrl.value = localPath
+    playingLocal.value = Boolean(localPath)
+    // 本地文件（尤其是 m3u8）也直接交给 mpv，不再包一层 HLS 代理。
+    playingOfflineCache.value = Boolean(cachedOfflineUrl || localPath)
+    playingUrl.value = localMedia
     playingHeaders.value = {}
     playingTitle.value = epTitle
     playing.value = {
@@ -754,20 +792,30 @@ async function playEpisode(
       if (poppedOut.value) {
         // 已弹出独立窗口：继续在窗口里播
         await api.playerWindowOpen({
-          url: localPath,
+          url: localMedia,
           startSec,
           title: target.name,
+          forceDirect: playingOfflineCache.value,
           ...playerWindowContext(epTitle, index),
         })
       } else {
         // 默认：页内左上内嵌窗格直接播放
-        await playerPane.value?.open(localPath, {}, startSec)
+        await playerPane.value?.open(localMedia, {}, startSec, {
+          info: downloadInfo,
+          forceDirect: playingOfflineCache.value,
+        })
       }
-      ui.notify(`播放本地已下载文件：${epTitle}`, 'success')
+      ui.notify(
+        cachedOfflineUrl
+          ? `播放缓存内容：${epTitle}`
+          : `播放本地已下载文件：${epTitle}`,
+        'success',
+      )
       return
     } catch (openError) {
-      // 本地文件打不开（被删 / 损坏 / 编码不支持）：回退在线解析，不影响观看
+      // 本地文件/缓存打不开（被删 / 损坏 / 编码不支持）：回退在线解析，不影响观看
       playingLocal.value = false
+      playingOfflineCache.value = false
       ui.notify('本地文件播放失败，改为在线解析：' + api.formatError(openError), 'warning')
     }
   }
@@ -791,6 +839,8 @@ async function playEpisode(
   parseErrorText.value = ''
   playingFromCache.value = false
   playingCacheKey.value = ''
+  playingOfflineCache.value = false
+  playingLocal.value = false
   try {
     // 解析结果 TTL 缓存：同一集 30 分钟内再次进入直接复用上次的直链 + 请求头，跳过 resolve/抓包
     const cached = getResolveCache(cacheKey)
@@ -1261,7 +1311,10 @@ function onPlayerRetry() {
     }
   }
   if (playingUrl.value) {
-    void playerPane.value?.open(playingUrl.value, playingHeaders.value)
+    void playerPane.value?.open(playingUrl.value, playingHeaders.value, undefined, {
+      forceDirect: playingOfflineCache.value,
+      info: playerSaveInfo.value ?? undefined,
+    })
     return
   }
   const attempt = lastAttempt.value
@@ -1277,6 +1330,16 @@ function onPlayerRetry() {
  * 只对「本次起播复用了缓存」生效；清掉标记后不会再次自动重试，避免死循环。
  */
 function onPlayerError() {
+  // 离线缓存损坏/被外部删掉：跳过缓存直接重新解析一次，避免反复打开同一个坏 m3u8。
+  if (playingOfflineCache.value) {
+    const attempt = lastAttempt.value
+    playingOfflineCache.value = false
+    bypassCacheOnce.value = true
+    if (!attempt) return
+    ui.notify('本地/缓存播放失败，正在重新在线获取…', 'info')
+    void playEpisode(attempt.ep, attempt.index)
+    return
+  }
   if (!playingFromCache.value) return
   const attempt = lastAttempt.value
   clearResolveCache(playingCacheKey.value)

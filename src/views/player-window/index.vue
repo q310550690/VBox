@@ -9,7 +9,7 @@ import * as api from '@/api'
 import PlayerPane from '@/components/PlayerPane.vue'
 import { useUiStore } from '@/store/ui'
 import { createPlaybackFlow } from '@/services/playback-flow'
-import type { Episode, PlayerState, PlayerTrack } from '@/types'
+import type { DownloadFileInfo, Episode, PlayerState, PlayerTrack } from '@/types'
 
 const ui = useUiStore()
 
@@ -22,6 +22,8 @@ const episodes = ref<Episode[]>([])
 const activeEpisode = ref(-1)
 const cover = ref<string | null>(null)
 const autoSave = ref(false)
+const saveInfo = ref<DownloadFileInfo | null>(null)
+const forceDirect = ref(false)
 const hasMedia = ref(false)
 const loading = ref(true)
 const loadingText = ref('正在打开播放器…')
@@ -50,6 +52,8 @@ function applyRequest(req: api.PlayerWindowRequest) {
   activeEpisode.value = typeof req.activeEpisode === 'number' ? req.activeEpisode : -1
   cover.value = req.cover ?? null
   autoSave.value = Boolean(req.autoSave)
+  saveInfo.value = req.mediaInfo ?? null
+  forceDirect.value = Boolean(req.forceDirect)
   hasMedia.value = true
   errorText.value = ''
   loading.value = true
@@ -58,7 +62,10 @@ function applyRequest(req: api.PlayerWindowRequest) {
     try {
       // 后端在 player_open 内完成「预滚 → 等首帧 → 切换」；命令返回即代表首帧已就绪，
       // 这里只需立刻结束入场动画，不再在前端轮询 videoReady。
-      await paneRef.value?.open(req.url, req.headers, req.startSec)
+      await paneRef.value?.open(req.url, req.headers, req.startSec, {
+        info: saveInfo.value,
+        forceDirect: forceDirect.value,
+      })
       await api.playerWindowSettle()
       // 打开形态由后端 pending mode 决定（详情页「小窗播放」= pip），同步给控制条。
       await paneRef.value?.syncStageMode?.()
@@ -219,6 +226,7 @@ onBeforeUnmount(() => {
       :loading-text="loadingText"
       :error-text="errorText"
       :auto-save="autoSave"
+      :save-info="saveInfo"
       @retry="onRetry"
       @prev="onPrev"
       @next="onNext"

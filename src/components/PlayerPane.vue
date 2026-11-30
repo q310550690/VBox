@@ -323,7 +323,12 @@ watch(status, (next, prev) => {
 /* ---------------- 对外 API（详情页通过 ref 调用） ---------------- */
 
 /** 打开媒体：应用片头标记（起始位置早于片头时直接跳到片头）。 */
-async function open(url: string, headers?: Record<string, string>, startSec?: number) {
+async function open(
+  url: string,
+  headers?: Record<string, string>,
+  startSec?: number,
+  options?: { info?: DownloadFileInfo | null; forceDirect?: boolean },
+) {
   // 起播后 mpv 接管主窗口表面：外壳改用不透明主题色，避免亚克力透出视频表面的黑色
   markSurfaceOwned()
   // 起播瞬间先亮出控制条，之后由鼠标静止计时自动收起
@@ -331,7 +336,13 @@ async function open(url: string, headers?: Record<string, string>, startSec?: nu
   resetOutro()
   const intro = introSec.value
   const start = startSec ?? 0
-  await playerOpen(url, headers, intro !== null && start < intro ? intro : startSec)
+  await playerOpen(
+    url,
+    headers,
+    intro !== null && start < intro ? intro : startSec,
+    options?.info ?? saveInfo.value ?? undefined,
+    options?.forceDirect,
+  )
   // 起播后按开关补拉弹幕（player-state 稍后回填 url 时由 watch 兜底）
   void loadDanmakuForCurrent()
 }

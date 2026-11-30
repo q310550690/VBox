@@ -1,8 +1,9 @@
 <!-- 下载页（frontend-design.md §6.7）：一部剧一张卡片，头部显示整组总进度/状态，可折叠展开每集进度
      数据来自 Rust 下载引擎（浏览器预览走 mock + localStorage，1s ticker 推进演示状态）。 -->
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onActivated, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import { ElMessageBox } from 'element-plus'
 import SolarIcon from '@/components/SolarIcon.vue'
 import * as api from '@/api'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
@@ -10,6 +11,7 @@ import HintBar from '@/components/HintBar.vue'
 import StatusTabs from '@/components/StatusTabs.vue'
 import PageHead from '@/components/PageHead.vue'
 import DownloadGroup from './components/DownloadGroup.vue'
+import CacheList from './components/CacheList.vue'
 import { buildDownloadGroups } from './components/downloadGroups'
 import EmptyState from '@/components/EmptyState.vue'
 import ErrorState from '@/components/ErrorState.vue'
@@ -18,7 +20,7 @@ import SkeletonGrid from '@/components/SkeletonGrid.vue'
 import { useDownloadsStore } from '@/store/downloads'
 import { useUiStore } from '@/store/ui'
 import { formatSpeed } from '@/utils/format'
-import type { DownloadAction, DownloadTask } from '@/types'
+import type { CachedEpisode, DownloadAction, DownloadTask } from '@/types'
 
 defineOptions({ name: 'DownloadsView' })
 
@@ -44,6 +46,81 @@ const TABS: { value: StatusTab; label: string }[] = [
 ]
 
 const activeTab = ref<StatusTab>('all')
+
+/** 下载 / 缓存 视图切换（放在页头右侧工具栏） */
+type ViewMode = 'downloads' | 'cache'
+const viewMode = ref<ViewMode>('downloads')
+const VIEW_OPTIONS: { label: string; value: ViewMode }[] = [
+  { label: '下载', value: 'downloads' },
+  { label: '缓存', value: 'cache' },
+]
+
+/** 播放缓存列表 */
+const cacheEntries = ref<CachedEpisode[]>([])
+const cacheLoading = ref(false)
+const cacheError = ref('')
+
+async function loadCache() {
+  cacheLoading.value = true
+  cacheError.value = ''
+  try {
+    cacheEntries.value = await api.playbackCacheList()
+  } catch (e) {
+    cacheError.value = api.formatError(e)
+  } finally {
+    cacheLoading.value = false
+  }
+}
+
+function cacheTitle(entry: CachedEpisode): string {
+  if (!entry.name) return '未知缓存'
+  return entry.epTitle ? `${entry.name} · ${entry.epTitle}` : entry.name
+}
+
+/** 缓存播放：进入本地播放页，由该页调用后端生成/打开离线 m3u8 */
+function onCachePlay(entry: CachedEpisode) {
+  void router.push({
+    path: `/local/${encodeURIComponent(entry.id)}`,
+    query: { cache: entry.id, title: cacheTitle(entry) },
+  })
+}
+
+/** 从缓存下载：完整缓存走离线导出，不完整则回退 source 补流 */
+async function onCacheDownload(entry: CachedEpisode) {
+  try {
+    const task = await api.playbackCacheDownload(entry.id)
+    ui.notify(task.status === 'completed' ? '已有可用成品' : '已加入下载任务', 'success')
+    viewMode.value = 'downloads'
+    activeTab.value =
+      task.status === 'completed'
+        ? 'completed'
+        : task.status === 'paused'
+          ? 'paused'
+          : 'downloading'
+    await store.refresh()
+  } catch (e) {
+    ui.notify('缓存下载失败：' + api.formatError(e), 'error')
+  }
+}
+
+async function onCacheRemove(entry: CachedEpisode) {
+  try {
+    await ElMessageBox.confirm(
+      `确认删除「${cacheTitle(entry)}」的播放缓存？删除后需要重新在线拉流才能观看。`,
+      '删除播放缓存',
+      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  try {
+    await api.playbackCacheRemove(entry.id)
+    ui.notify('已删除播放缓存', 'success')
+    await loadCache()
+  } catch (e) {
+    ui.notify('删除缓存失败：' + api.formatError(e), 'error')
+  }
+}
 
 /** 先按状态过滤任务，再聚合成剧集卡片（卡片统计随筛选变化） */
 const filteredTasks = computed<DownloadTask[]>(() => {
@@ -84,6 +161,10 @@ watch(
 function onToggleGroup(key: string) {
   expanded.value = { ...expanded.value, [key]: !expanded.value[key] }
 }
+
+watch(viewMode, (mode) => {
+  if (mode === 'cache') void loadCache()
+})
 
 /** 删除时是否同时删除本地文件（默认关闭，防止误删） */
 const removeFile = ref(false)
@@ -244,6 +325,11 @@ onMounted(() => {
   // store.load() 内部会启动 1s 演示进度 ticker（演示状态机）
   void store.load()
 })
+
+onActivated(() => {
+  // 从缓存播放页返回时缓存列表可能已变化
+  if (viewMode.value === 'cache') void loadCache()
+})
 </script>
 
 <template>
@@ -252,14 +338,23 @@ onMounted(() => {
     <!-- 页头：标题 + 状态筛选 tab + 统计/目录 + 全局圆形操作 -->
     <PageHead class="downloads-head" wrap>
       <div class="header-left">
-        <StatusTabs v-model="activeTab" :items="TABS" aria-label="下载状态筛选" />
+        <StatusTabs
+          v-if="viewMode === 'downloads'"
+          v-model="activeTab"
+          :items="TABS"
+          aria-label="下载状态筛选"
+        />
+        <span v-else class="cache-mode-label">播放缓存</span>
       </div>
       <template #tools>
       <div class="toolbar">
         <span class="stats">
-          共 {{ groups.length }} 部 · 下载中 {{ store.counts.downloading }} · 已完成
-          {{ store.counts.completed }} · 失败 {{ store.counts.failed }}
-          <template v-if="totalSpeedText"> · <span class="stats-speed">{{ totalSpeedText }}</span></template>
+          <template v-if="viewMode === 'downloads'">
+            共 {{ groups.length }} 部 · 下载中 {{ store.counts.downloading }} · 已完成
+            {{ store.counts.completed }} · 失败 {{ store.counts.failed }}
+            <template v-if="totalSpeedText"> · <span class="stats-speed">{{ totalSpeedText }}</span></template>
+          </template>
+          <template v-else>缓存 {{ cacheEntries.length }} 集</template>
         </span>
         <span class="dir" :title="store.settings.dir">
           目录：{{ store.settings.dir || '加载中…' }}
@@ -273,7 +368,7 @@ onMounted(() => {
         <el-tooltip content="全部下载（继续暂停 / 重试失败）" placement="bottom">
           <el-button
             circle
-            :disabled="!canDownloadAll"
+            :disabled="viewMode === 'cache' || !canDownloadAll"
             aria-label="全部下载"
             @click="onDownloadAll"
           >
@@ -284,7 +379,7 @@ onMounted(() => {
           <el-button
             circle
             type="warning"
-            :disabled="!canPauseAll"
+            :disabled="viewMode === 'cache' || !canPauseAll"
             aria-label="全部暂停"
             @click="onPauseAll"
           >
@@ -296,6 +391,13 @@ onMounted(() => {
             <template #icon><SolarIcon name="folder-open" :size="16" /></template>
           </el-button>
         </el-tooltip>
+        <el-segmented
+          v-model="viewMode"
+          :options="VIEW_OPTIONS"
+          size="small"
+          class="view-switch"
+          aria-label="切换下载或缓存视图"
+        />
       </div>
       </div>
       </template>
@@ -306,48 +408,61 @@ onMounted(() => {
       浏览器预览模式：以下为本地演示数据，不会真实下载；桌面端由 Rust 下载引擎执行。
     </HintBar>
 
-    <SkeletonGrid v-if="store.loading && !store.initialized" variant="row" :count="4" />
+    <template v-if="viewMode === 'downloads'">
+      <SkeletonGrid v-if="store.loading && !store.initialized" variant="row" :count="4" />
 
-    <ErrorState
-      v-else-if="store.error && !store.tasks.length"
-      :message="store.error"
-      @retry="store.load"
-    />
+      <ErrorState
+        v-else-if="store.error && !store.tasks.length"
+        :message="store.error"
+        @retry="store.load"
+      />
 
-    <EmptyState
-      v-else-if="store.isEmpty"
-      title="暂无下载任务"
-      desc="在详情页点「下载」或「下载全部」加入下载任务"
-      action-text="去点播"
-      @action="goVod"
-    />
+      <EmptyState
+        v-else-if="store.isEmpty"
+        title="暂无下载任务"
+        desc="在详情页点「下载」或「下载全部」加入下载任务"
+        action-text="去点播"
+        @action="goVod"
+      />
 
-    <EmptyState
-      v-else-if="filterEmpty"
-      title="当前筛选下没有任务"
-      desc="换「全部」或其它状态看看。"
-      action-text="查看全部"
-      @action="activeTab = 'all'"
-    />
+      <EmptyState
+        v-else-if="filterEmpty"
+        title="当前筛选下没有任务"
+        desc="换「全部」或其它状态看看。"
+        action-text="查看全部"
+        @action="activeTab = 'all'"
+      />
+
+      <template v-else>
+        <HintBar v-if="store.error" variant="error">刷新失败：{{ store.error }}</HintBar>
+
+        <!-- 一部剧一张卡片：头部总进度 + 可折叠的每集进度 -->
+        <div class="series-list" aria-label="下载剧集列表">
+          <DownloadGroup
+            v-for="group in groups"
+            :key="group.key"
+            :group="group"
+            :expanded="expanded[group.key] === true"
+            @toggle="onToggleGroup"
+            @control="onControl"
+            @remove="onRemove"
+            @play="onPlay"
+            @open-location="onOpenLocation"
+            @bulk="onGroupBulk"
+          />
+        </div>
+      </template>
+    </template>
 
     <template v-else>
-      <HintBar v-if="store.error" variant="error">刷新失败：{{ store.error }}</HintBar>
-
-      <!-- 一部剧一张卡片：头部总进度 + 可折叠的每集进度 -->
-      <div class="series-list" aria-label="下载剧集列表">
-        <DownloadGroup
-          v-for="group in groups"
-          :key="group.key"
-          :group="group"
-          :expanded="expanded[group.key] === true"
-          @toggle="onToggleGroup"
-          @control="onControl"
-          @remove="onRemove"
-          @play="onPlay"
-          @open-location="onOpenLocation"
-          @bulk="onGroupBulk"
-        />
-      </div>
+      <HintBar v-if="cacheError" variant="error">读取缓存失败：{{ cacheError }}</HintBar>
+      <CacheList
+        :entries="cacheEntries"
+        :loading="cacheLoading"
+        @play="onCachePlay"
+        @download="onCacheDownload"
+        @remove="onCacheRemove"
+      />
     </template>
 
     <!-- 删除已结束任务前的确认 -->
@@ -388,6 +503,17 @@ onMounted(() => {
   justify-content: flex-end;
   gap: var(--space-2);
   min-width: 0;
+}
+
+/* 下载 / 缓存切换放在右侧工具栏最末端 */
+.view-switch {
+  margin-left: var(--space-1);
+}
+
+.cache-mode-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-muted);
 }
 
 /* 左上角状态筛选 tab 样式在通用组件 StatusTabs 中 */
