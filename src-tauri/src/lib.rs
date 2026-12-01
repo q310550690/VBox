@@ -253,6 +253,7 @@ pub fn run() {
             commands::run_action,
             commands::search,
             commands::search_page,
+            commands::cancel_search,
             commands::jvm_prewarm,
             commands::jvm_prepare,
             commands::local_media_url,

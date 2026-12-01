@@ -190,6 +190,10 @@ export function searchPage(params: SearchParams & { page?: number; pageSize?: nu
     pageSize: params.pageSize,
   })
 }
+// 取消正在进行的跨源搜索：离开搜索页/进入详情时调用，停止派发剩余站点。
+export function cancelSearch() {
+  return invoke<void>('cancel_search')
+}
 
 // 预热 JVM 宿主：把 10–15s 的宿主冷启动藏到 App 启动阶段，第一次搜索直接走热路径。
 // 返回预热成功的站点 key 列表（按配置顺序，最多 VBOX_JVM_PREWARM_HOSTS 个）。

@@ -7,13 +7,23 @@
 //! CLI 等不传时使用 [`DEFAULT_SEARCH_THREADS`]。
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::error::Result;
 use crate::model::{SearchHit, Site, TvConfig, VideoItem};
+
+/// 当前搜索批次号：`cancel_all()` 递增后，正在跑的跨源搜索会停止派发新站点。
+/// 已经发出去的 JVM/HTTP 请求无法真正中断（协议没有 cancel），但不会再开新站，
+/// 用户从搜索页点进详情时 CPU/宿主池不会被后台搜索继续拖住。
+static SEARCH_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// 取消当前搜索（前端离开搜索页 / 进入详情时调用）。
+pub fn cancel_all() {
+    SEARCH_EPOCH.fetch_add(1, Ordering::SeqCst);
+}
 
 /// 默认跨源搜索线程数（与设置页默认值保持一致）
 ///
@@ -123,6 +133,7 @@ pub fn search_all_with_threads(
 
     let total = sites.len();
     let workers = threads.clamp(1, MAX_SEARCH_THREADS).min(total);
+    let epoch = SEARCH_EPOCH.load(Ordering::SeqCst);
     // 任务队列 + 结果通道：固定 worker 数从队列取任务，避免一次打满全部站点。
     let queue: Arc<Mutex<VecDeque<(usize, Site)>>> =
         Arc::new(Mutex::new(sites.into_iter().enumerate().collect()));
@@ -136,7 +147,7 @@ pub fn search_all_with_threads(
         let queue = Arc::clone(&queue);
         let cancelled = Arc::clone(&cancelled);
         std::thread::spawn(move || loop {
-            if cancelled.load(Ordering::Relaxed) {
+            if cancelled.load(Ordering::Relaxed) || SEARCH_EPOCH.load(Ordering::SeqCst) != epoch {
                 break;
             }
             let job = {
@@ -171,21 +182,28 @@ pub fn search_all_with_threads(
     let mut done = 0usize;
     while done < total {
         let now = Instant::now();
-        if now >= deadline {
+        if now >= deadline || SEARCH_EPOCH.load(Ordering::SeqCst) != epoch {
             // 停止派发后续站点；已在请求中的 worker 会在当前请求返回后退出。
             cancelled.store(true, Ordering::Relaxed);
             queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
             break;
         }
-        match rx.recv_timeout(deadline.saturating_duration_since(now)) {
+        // 250ms 轮询：既能及时响应 cancel_all()，又不会空转。
+        let wait = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(250));
+        match rx.recv_timeout(wait) {
             Ok((idx, hits)) => {
                 done += 1;
                 collected.push((idx, hits));
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                cancelled.store(true, Ordering::Relaxed);
-                queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
-                break;
+                if Instant::now() >= deadline {
+                    cancelled.store(true, Ordering::Relaxed);
+                    queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    break;
+                }
+                // 未到总超时：回到循环顶部重新检查取消批次。
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }

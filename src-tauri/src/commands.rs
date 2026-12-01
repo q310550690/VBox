@@ -791,10 +791,26 @@ pub async fn get_detail(
     let cfg = config_snapshot(&state)?;
     let label = site_label(&cfg, &site);
     let site_key = site.clone();
+    let id_for_log = id.clone();
+    let started = Instant::now();
     let result = run_blocking("详情加载", move || {
         wrap(vbox_core::get_detail(&cfg, &site, &id))
     })
     .await;
+    // 详情慢时先看这行：区分「后端/宿主慢」还是前端等待。
+    crate::logs::push(
+        "info",
+        format!(
+            "详情 {} / {}：{} ms{}",
+            site_key,
+            id_for_log,
+            started.elapsed().as_millis(),
+            match &result {
+                Ok(_) => String::new(),
+                Err(e) => format!("（失败：{e}）"),
+            }
+        ),
+    );
     record_site_health(&app, &site_key, &label, &result);
     result
 }
@@ -964,6 +980,15 @@ pub async fn search(
         collect_search(&cfg, site.as_deref(), &keyword, all, threads)
     })
     .await
+}
+
+/// 取消正在进行的跨源搜索：停止派发尚未开始的站点。
+///
+/// 已经发出的 JVM/HTTP 请求无法真正中断（协议没有 cancel），但用户从搜索页
+/// 点进详情时，不会再让后台继续开新站，避免 CPU/宿主池被搜索占满。
+#[tauri::command]
+pub fn cancel_search() {
+    vbox_core::search::cancel_all();
 }
 
 /// 分页搜索：供搜索页「加载更多」使用。

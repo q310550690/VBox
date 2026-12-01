@@ -344,6 +344,12 @@ export async function searchPageVideos(
   })
 }
 
+/** 取消跨源搜索的剩余站点（离开搜索页/进入详情时调用；demo/浏览器忽略） */
+export function cancelSearch(): void {
+  if (demoMode || !isTauri) return
+  void core.cancelSearch().catch(() => {})
+}
+
 /** 预热 JVM 宿主：隐藏 10–15s 冷启动，让第一次搜索直接走热路径（幂等、失败静默） */
 export async function jvmPrewarm(): Promise<string[]> {
   if (!isTauri) return []

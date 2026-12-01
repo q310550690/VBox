@@ -150,21 +150,11 @@ const siteNameByKey = computed(() => {
   return map
 })
 
-/** 左栏站点列表（对齐 TVBox FastSearch 的过滤栏语义）：
- *  - 只展示**已有命中**的站点，并按「首个结果到达顺序」排列；
- *  - 没有命中的源不占位（TVBox 的搜索源过滤栏同样只在有结果时加入站点名）；
- *  - 当前选中站点即使暂时 0 命中也要保留，避免点击后从列表消失。 */
-const sidebarGroups = computed(() => {
-  // 常规搜索页保持原样：配置顺序、全部站点
-  if (!compactMode.value) return searchStore.groups
-  // 紧凑模式（msearch 进入）：按到达顺序、只列有命中的站点
-  const ordered = searchStore.orderedGroups
-  const hit = ordered.filter((group) => group.hits.length > 0)
-  if (searchStore.selectedKey === 'all') return hit
-  const selected = ordered.find((group) => group.key === searchStore.selectedKey)
-  if (selected && !hit.some((group) => group.key === selected.key)) return [...hit, selected]
-  return hit
-})
+/** 左栏站点列表：
+ *  - 搜索开始时就列出**全部可搜索站点**（配置顺序），每个站点在自己的请求返回前显示转圈；
+ *  - 结果只追加到对应站点，不改变左栏结构，避免「站点一个个冒出来」造成漏站和等待错觉。
+ *  注：TVBox 的 msearch 过滤栏只显示有结果的源，但桌面搜索页保留「全量源 + 进度」更直观。 */
+const sidebarGroups = computed(() => searchStore.groups)
 
 /** 是否正在浏览子分类（folder / cover 条目打开） */
 const inFolder = computed(() => folderPath.value.length > 0)
@@ -290,6 +280,8 @@ onActivated(() => {
 
 onDeactivated(() => {
   pageActive = false
+  // 点进详情 / 切走时停止继续派发剩余站点，避免后台搜索继续吃 CPU 和宿主池。
+  api.cancelSearch()
 })
 
 /**
