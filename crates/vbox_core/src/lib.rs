@@ -49,6 +49,16 @@ pub use config::{inspect_config, load_config, load_config_shallow, load_config_w
 pub use search::{search_all, search_site};
 pub use source::{get_detail, list_categories, list_videos, resolve_play_url, run_action};
 
+/// Windows GUI 进程启动控制台程序（python / node / reg 等）时隐藏新控制台窗口。
+#[cfg(windows)]
+pub(crate) fn hide_console(cmd: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+}
+
+#[cfg(not(windows))]
+pub(crate) fn hide_console(_cmd: &mut std::process::Command) {}
+
 /// 当前 JVM 宿主池存活数（探针/诊断用）。
 pub fn jvm_live_hosts() -> usize {
     spider::catvod::jvm::live_hosts()

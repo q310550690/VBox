@@ -876,7 +876,9 @@ impl PansouEnv {
 
 /// 运行一个外部命令，成功（exit=0）时返回 trim 后的 stdout；不在错误信息中回显命令行。
 fn run_quiet(program: &str, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new(program)
+    let mut command = std::process::Command::new(program);
+    crate::hide_console(&mut command);
+    let output = command
         .args(args)
         .output()
         .ok()?;

@@ -378,7 +378,9 @@ fn run_java(
     timeout: Duration,
     mut on_stderr: impl FnMut(&str) + Send + 'static,
 ) -> Result<(bool, String)> {
-    let mut child = Command::new(runtime.java_bin())
+    let mut command = Command::new(runtime.java_bin());
+    crate::hide_console(&mut command);
+    let mut child = command
         .arg(format!("-Djava.io.tmpdir={}", plain_path(tmpdir).display()))
         // 子进程把 stderr 写到管道：显式钉 UTF-8，否则 Windows 控制台代码页会把
         // 中文日志变成乱码（`.d2j.log` 里就没法看了）。
@@ -489,7 +491,9 @@ fn repair_new_sites(
     // 同 ensure_loadable：把 JDK 临时目录固定到可写缓存下（否则 DexJarRepair 创建临时目录被拒）。
     let repair_tmp = opts.cache_dir.join("tmpdir");
     let _ = std::fs::create_dir_all(&repair_tmp);
-    let out = Command::new(&java)
+    let mut command = Command::new(&java);
+    crate::hide_console(&mut command);
+    let out = command
         .arg(format!("-Djava.io.tmpdir={}", plain_path(&repair_tmp).display()))
         .arg("-Xmx1g")
         .arg("-cp")

@@ -34,6 +34,16 @@ mod window_effect;
 
 use tauri::Manager;
 
+/// Windows GUI 进程启动控制台程序（docker / ffmpeg / curl 等）时隐藏新控制台窗口。
+#[cfg(windows)]
+pub(crate) fn hide_console(cmd: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+}
+
+#[cfg(not(windows))]
+pub(crate) fn hide_console(_cmd: &mut std::process::Command) {}
+
 /// 调试构建下的无界面抓包自检：`VBOX_SNIFF_PROBE=<播放页 URL>` 启动后，
 /// 创建一个隐藏 WebView 跑完整的抓包链路，把结果打到 stderr 然后退出。
 ///

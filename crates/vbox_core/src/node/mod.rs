@@ -192,7 +192,9 @@ fn detect_node() -> std::result::Result<NodeCmd, String> {
 }
 
 fn probe_node(cmd: &NodeCmd) -> std::result::Result<String, String> {
-    let output = Command::new(&cmd.program)
+    let mut command = Command::new(&cmd.program);
+    crate::hide_console(&mut command);
+    let output = command
         .arg("--version")
         .stdin(Stdio::null())
         .stderr(Stdio::piped())
@@ -328,7 +330,9 @@ fn tail(text: &str) -> String {
 }
 
 fn run_node(cmd: &NodeCmd, host: &Path, request: &str) -> Result<(String, String)> {
-    let mut child = Command::new(&cmd.program)
+    let mut command = Command::new(&cmd.program);
+    crate::hide_console(&mut command);
+    let mut child = command
         .arg(host)
         .current_dir(host.parent().unwrap_or(Path::new(".")))
         .stdin(Stdio::piped())

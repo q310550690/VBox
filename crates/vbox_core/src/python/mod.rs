@@ -504,7 +504,9 @@ import importlib.util, json
 mods = [("requests","requests"),("bs4","bs4"),("lxml","lxml"),("pycryptodome","Crypto"),("pyquery","pyquery")]
 print(json.dumps([{"name": n, "module": m, "available": importlib.util.find_spec(m) is not None} for n, m in mods], ensure_ascii=False))
 "#;
-    let output = Command::new(&cmd.program)
+    let mut command = Command::new(&cmd.program);
+    crate::hide_console(&mut command);
+    let output = command
         .args(&cmd.prefix)
         .args(["-c", SCRIPT])
         .stdin(Stdio::null())
@@ -749,6 +751,7 @@ fn windows_py_launcher_candidates() -> Vec<PathBuf> {
 
 fn probe_python(cmd: &PythonCmd) -> std::result::Result<String, String> {
     let mut command = Command::new(&cmd.program);
+    crate::hide_console(&mut command);
     command
         .args(&cmd.prefix)
         .args(["-c", "import sys;print(sys.version.split()[0])"])
@@ -1040,6 +1043,7 @@ fn run_sidecar(
     let workdir = script.parent().unwrap_or_else(|| Path::new("."));
 
     let mut command = Command::new(&python.program);
+    crate::hide_console(&mut command);
     command
         .args(&python.prefix)
         .arg(host)

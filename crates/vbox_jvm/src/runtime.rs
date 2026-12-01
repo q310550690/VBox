@@ -435,7 +435,9 @@ impl Runtime {
         args.push("SpiderHost".into());
         args.push("--probe".into());
         let java = self.java_runtime()?.java;
-        let mut child = Command::new(java)
+        let mut command = Command::new(java);
+        crate::hide_console(&mut command);
+        let mut child = command
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -626,7 +628,9 @@ fn java_exe_name() -> &'static str {
 
 /// 解析 `java -version` 输出里的版本号（它写 stderr）。
 pub fn read_java_version(java: &Path) -> Option<String> {
-    let out = Command::new(java)
+    let mut command = Command::new(java);
+    crate::hide_console(&mut command);
+    let out = command
         .arg("-version")
         .stdin(Stdio::null())
         .stdout(Stdio::null())

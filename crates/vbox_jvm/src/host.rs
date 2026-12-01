@@ -675,7 +675,9 @@ impl HostProcess {
         }
         let java = rt.java_runtime()?.java;
         let java_display = java.display().to_string();
-        let mut child = Command::new(&java)
+        let mut command = Command::new(&java);
+        crate::hide_console(&mut command);
+        let mut child = command
             .args(&args)
             .current_dir(&work)
             .stdin(Stdio::piped())

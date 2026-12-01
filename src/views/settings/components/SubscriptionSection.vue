@@ -274,24 +274,16 @@ function stageText(it: JvmPrepareSnapshot['jars'][number]): string {
 
 function stageIconName(it: JvmPrepareSnapshot['jars'][number]) {
   if (it.done) return it.ok ? 'check-circle' : 'close-circle'
-  switch (it.stage) {
-    case 'download':
-      return 'download-minimalistic'
-    case 'convert':
-    case 'convert-cached':
-      return 'settings'
-    case 'warm':
-      return 'play'
-    case 'payload':
-      return 'box'
-    default:
-      return 'clock-circle'
-  }
+  // 进行中的行统一用「刷新」图标旋转；下载 / 转换 / 预热等阶段由右侧文字说明。
+  // 不要把下载、齿轮、播放、盒子这类语义图标旋转起来。
+  if (prepareSnapshot.value?.running && it.stage !== 'pending') return 'refresh'
+  return 'clock-circle'
 }
 
 function rowState(it: JvmPrepareSnapshot['jars'][number]): string {
   if (it.done) return it.ok ? 'is-ok' : 'is-error'
-  return prepareSnapshot.value?.running ? 'is-running' : 'is-pending'
+  if (prepareSnapshot.value?.running && it.stage !== 'pending') return 'is-running'
+  return 'is-pending'
 }
 
 async function loadPrepareProgress() {
@@ -772,7 +764,7 @@ onUnmounted(() => {
             <SolarIcon
               :name="stageIconName(it)"
               :size="15"
-              :spin="!!prepareSnapshot.running && !it.done"
+              :spin="!!prepareSnapshot.running && !it.done && it.stage !== 'pending'"
               aria-hidden="true"
             />
           </span>

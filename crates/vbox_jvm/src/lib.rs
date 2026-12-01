@@ -20,6 +20,16 @@ pub mod proxyurl;
 mod proto;
 mod runtime;
 
+/// Windows GUI 进程启动控制台程序（java.exe 等）时隐藏新控制台窗口。
+#[cfg(windows)]
+pub(crate) fn hide_console(cmd: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+}
+
+#[cfg(not(windows))]
+pub(crate) fn hide_console(_cmd: &mut std::process::Command) {}
+
 pub use dex::{
     active_conversions, cached_product, class_total, convert_progress, ensure_loadable, extract_zip,
     needs_conversion, progress_begin, progress_finish, progress_line, sha256_file,

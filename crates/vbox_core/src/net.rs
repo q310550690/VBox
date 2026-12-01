@@ -151,7 +151,9 @@ fn windows_registry_proxy() -> Option<String> {
 #[cfg(windows)]
 fn reg_value(name: &str) -> Option<String> {
     use std::process::Command;
-    let output = Command::new("reg")
+    let mut command = Command::new("reg");
+    crate::hide_console(&mut command);
+    let output = command
         .args([
             "query",
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
