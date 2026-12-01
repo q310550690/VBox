@@ -267,6 +267,49 @@ pub fn get_play_with_progress(
 }
 
 /// 把 spider.playerContent 返回的 JSON 归一成播放页/直链
+/// 播放地址是否是播放器能直接处理的传输形态（http(s)/magnet/ed2k/…）。
+/// 非这类值（如 `NBY-...` 加密令牌）不要当成直链交给播放器。
+fn is_transport_url(url: &str) -> bool {
+    let u = url.trim().to_ascii_lowercase();
+    u.starts_with("http://")
+        || u.starts_with("https://")
+        || u.starts_with("//")
+        || u.starts_with("magnet:")
+        || u.starts_with("ed2k:")
+        || u.starts_with("thunder:")
+        || u.starts_with("ftp://")
+        || u.starts_with("rtmp")
+        || u.starts_with("rtsp")
+        || u.starts_with("rtp://")
+        || u.starts_with("udp://")
+        || u.starts_with("p2p://")
+        || u.starts_with("smb://")
+        || u.starts_with("webdav://")
+        || u.starts_with("file:")
+        || u.starts_with("content:")
+}
+
+/// 已知需要 jar 内 Go 服务解析的令牌前缀（加固壳常见）。
+fn is_known_native_token(raw: &str) -> bool {
+    let s = raw.trim().to_ascii_lowercase();
+    s.starts_with("nby-") || s.starts_with("qsvip-") || s.starts_with("xmyaes")
+}
+
+/// 桌面端没有 Android/Go 运行时；把这类令牌转成可操作的错误，而不是交给播放器黑屏。
+fn unsupported_play_token(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if !is_known_native_token(s) && is_transport_url(s) {
+        return None;
+    }
+    Some(format!(
+        "该线路返回的是加密令牌（{}…），需要 jar 内置 Go 服务解析；桌面端不支持，请换线路或点『换源』",
+        shorten(s, 32)
+    ))
+}
+
 fn play_result_from_spider_json(
     cfg: &TvConfig,
     site: &Site,
@@ -279,17 +322,25 @@ fn play_result_from_spider_json(
     // 不是 JSON 对象；TVBox 对这两种形态都按直链处理。
     if let Some(raw) = json.as_str() {
         let raw = raw.trim();
-        if !raw.is_empty() {
-            return Ok(PlayResult {
-                url: raw.to_string(),
-                ..Default::default()
-            });
+        if raw.is_empty() {
+            return Err(CoreError::Config("spider playerContent 返回空字符串".into()));
         }
-        return Err(CoreError::Config("spider playerContent 返回空字符串".into()));
+        if let Some(hint) = unsupported_play_token(raw) {
+            progress.emit_detail("prepare", "fail", "播放地址不是可用的直链", Some(hint.clone()));
+            return Err(CoreError::Config(hint));
+        }
+        return Ok(PlayResult {
+            url: raw.to_string(),
+            ..Default::default()
+        });
     }
     if let Some(arr) = json.as_array() {
         if let Some(raw) = arr.iter().find_map(|v| v.as_str()).map(str::trim) {
             if !raw.is_empty() {
+                if let Some(hint) = unsupported_play_token(raw) {
+                    progress.emit_detail("prepare", "fail", "播放地址不是可用的直链", Some(hint.clone()));
+                    return Err(CoreError::Config(hint));
+                }
                 return Ok(PlayResult {
                     url: raw.to_string(),
                     ..Default::default()
@@ -347,11 +398,27 @@ fn play_result_from_spider_json(
     let jx = obj.get("jx").and_then(|v| v.as_i64()).unwrap_or(0) == 1;
     let play_flag = obj.get("flag").and_then(|v| v.as_str()).unwrap_or("");
 
+    // 有些加固壳的播放接口返回的是**加密令牌**（例如 `NBY-XMYAES...|...`），
+    // 需要 jar 内 Go 服务解析；桌面端没有 Go 运行时，播放器只会报“地址不可达”。
+    // 这里提前给出可操作的错误，避免用户对着黑屏等播放器超时。
+    // 已知前缀要先于 playUrl 拼接判断，否则令牌被拼成 https://... 后会漏检。
+    if is_known_native_token(&raw) {
+        if let Some(hint) = unsupported_play_token(&raw) {
+            progress.emit_detail("prepare", "fail", "播放地址不是可用的直链", Some(hint.clone()));
+            return Err(CoreError::Config(hint));
+        }
+    }
     let direct = if crate::parse::is_direct_media_url(&raw) {
         raw.clone()
     } else {
         format!("{play_url_prefix}{raw}")
     };
+    if !parse_flag && !jx && !is_transport_url(&direct) {
+        if let Some(hint) = unsupported_play_token(&direct) {
+            progress.emit_detail("prepare", "fail", "播放地址不是可用的直链", Some(hint.clone()));
+            return Err(CoreError::Config(hint));
+        }
+    }
     if !parse_flag && !jx {
         progress.emit_detail(
             "prepare",
@@ -414,4 +481,39 @@ fn play_result_from_spider_json(
         result.parse_name = preferred;
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_tokens_are_rejected() {
+        assert!(unsupported_play_token("NBY-XMYAES37c3|e5db").is_some());
+        assert!(unsupported_play_token("qsvip-abc123").is_some());
+        assert!(unsupported_play_token("XMYAESxxx").is_some());
+    }
+
+    #[test]
+    fn transport_urls_are_allowed() {
+        for url in [
+            "https://example.com/a.m3u8",
+            "http://example.com/a.mp4",
+            "//cdn.example.com/a.m3u8",
+            "magnet:?xt=urn:btih:abc",
+            "ed2k://|file|a.mkv|1|hash|/",
+            "thunder://QUFodHRw",
+            "rtsp://example.com/live",
+            "rtmp://example.com/live",
+            "content://media/external/video/1",
+        ] {
+            assert!(unsupported_play_token(url).is_none(), "{url}");
+        }
+    }
+
+    #[test]
+    fn random_non_url_is_rejected() {
+        assert!(unsupported_play_token("play/123").is_some());
+        assert!(unsupported_play_token("").is_none());
+    }
 }
