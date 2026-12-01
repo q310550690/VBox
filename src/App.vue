@@ -5,13 +5,14 @@ import { useRoute, useRouter } from 'vue-router'
 import DefaultLayout from '@/layouts/default/index.vue'
 import { useConfigStore } from '@/store/config'
 import { useUiStore } from '@/store/ui'
-import { checkUpdate, updatesSupported } from '@/api/update'
 import { isTauri, jvmPrewarm } from '@/api'
+import { useUpdateStore } from '@/store/update'
 
 const route = useRoute()
 const router = useRouter()
 const ui = useUiStore()
 const config = useConfigStore()
+const updates = useUpdateStore()
 
 /** 独立窗口（日志 / 播放器）：不套主布局（无侧栏 / 标题栏） */
 const standalone = computed(
@@ -45,17 +46,14 @@ function handleDrop(paths: string[]) {
 
 let unlistenDrop: (() => void) | undefined
 
-/** 启动后静默检查一次更新：有新版本只提示，不自动下载；失败静默（不打扰）。 */
+/**
+ * 启动后接管更新：先读本地已下载缓存（有就立即提示安装），
+ * 5s 后联网检查；发现新版本自动后台下载，下载完成再提示安装。
+ * 只在主窗口执行（播放器 / 日志独立窗口不参与）。
+ */
 function scheduleUpdateCheck() {
-  if (!updatesSupported) return
-  window.setTimeout(async () => {
-    try {
-      const info = await checkUpdate()
-      if (info) ui.notify(`发现新版本 v${info.version}，可在「设置 → 关于」更新`, 'info')
-    } catch {
-      // 无网络 / 发布端未配置 latest.json 时保持静默
-    }
-  }, 8000)
+  if (!updates.supported || standalone.value) return
+  void updates.init()
 }
 
 onMounted(async () => {

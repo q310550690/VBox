@@ -1,6 +1,6 @@
 [package]
 name = "vbox_player"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2021"
 description = "VBox 播放内核：libmpv 薄封装（兼容 TVBox 播放页直链）"
 

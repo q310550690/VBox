@@ -11,8 +11,8 @@ import type { SolarIconName } from '@/icons/solar'
 import { navTarget } from '@/router/navMemory'
 import ThemeToggle from './ThemeToggle.vue'
 import { useUiStore } from '@/store/ui'
-import { appVersion, checkUpdate, updatesSupported } from '@/api/update'
-import { formatError } from '@/api'
+import { appVersion, updatesSupported } from '@/api/update'
+import { useUpdateStore } from '@/store/update'
 
 interface NavItem {
   /** 对应 route.meta.nav（点播详情、搜索页都归在 vod 下） */
@@ -49,7 +49,8 @@ onMounted(async () => {
 /** 插件入口：插件加载后往这里 push 即可出现在「插件」分组，无需改模板 */
 const pluginItems: NavItem[] = []
 
-const checkingUpdate = ref(false)
+const updates = useUpdateStore()
+const checkingUpdate = computed(() => updates.phase === 'checking')
 
 /** 检查更新（桌面端真检查；浏览器预览直接告知不支持） */
 async function onCheckUpdate() {
@@ -58,16 +59,10 @@ async function onCheckUpdate() {
     ui.notify('浏览器预览模式不支持检查更新（需桌面端）', 'info')
     return
   }
-  checkingUpdate.value = true
-  try {
-    const info = await checkUpdate()
-    if (info?.version) ui.notify(`发现新版本 v${info.version}`, 'info')
-    else ui.notify('已是最新版本', 'success')
-  } catch (err) {
-    ui.notify(`检查更新失败：${formatError(err)}`, 'error')
-  } finally {
-    checkingUpdate.value = false
-  }
+  await updates.check()
+  if (updates.phase === 'latest') ui.notify('已是最新版本', 'success')
+  else if (updates.phase === 'error') ui.notify(`检查更新失败：${updates.error}`, 'error')
+  // 发现新版本 / 已下载：由 update store 负责下载提示与安装弹窗
 }
 
 /** 分享：复制 GitHub 仓库地址到剪贴板 */
@@ -177,7 +172,7 @@ function targetFor(nav: string, fallback: string): string {
           <button
             class="rail-item"
             type="button"
-            :disabled="checkingUpdate"
+            :disabled="updates.busy"
             aria-label="检查更新"
             title="检查更新"
             @click="onCheckUpdate"

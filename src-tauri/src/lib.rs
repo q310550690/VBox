@@ -1,4 +1,5 @@
 // VBox 桌面端 Tauri 应用主体
+mod app_update;
 mod capture;
 mod commands;
 mod commands_cloud;
@@ -240,6 +241,11 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             window_effect::window_backdrop,
+            // 应用更新：检查 / 后台下载 / 跨启动安装
+            app_update::update_cached,
+            app_update::update_check,
+            app_update::update_download,
+            app_update::update_install,
             commands::get_subscriptions,
             commands::get_enabled,
             commands::update_subscription,

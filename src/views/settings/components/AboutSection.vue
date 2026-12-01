@@ -1,95 +1,42 @@
 <!-- 设置页 · 关于分区：版本 / 技术栈 / 自动更新 / 不内置任何源 -->
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted } from 'vue'
 import SolarIcon from '@/components/SolarIcon.vue'
 import HintBar from '@/components/HintBar.vue'
-import { formatError } from '@/api'
 import { useConfigStore } from '@/store/config'
-import {
-  appVersion,
-  checkUpdate,
-  installUpdate,
-  updatesSupported,
-  type UpdateInfo,
-} from '@/api/update'
+import { useUpdateStore } from '@/store/update'
 
 const config = useConfigStore()
+const update = useUpdateStore()
 
-/** 当前版本：桌面端读 Tauri，浏览器预览用构建期常量兜底 */
-const version = ref('—')
-/** 更新状态机：idle / checking / latest / available / downloading / ready */
-const status = ref<'idle' | 'checking' | 'latest' | 'available' | 'downloading' | 'ready'>('idle')
-const checking = computed(() => status.value === 'checking')
-const downloading = computed(() => status.value === 'downloading')
-const updateInfo = ref<UpdateInfo | null>(null)
-const percent = ref(0)
-const error = ref('')
+const version = computed(() => update.currentVersion || '—')
 
 const statusText = computed(() => {
-  if (!updatesSupported) return '浏览器预览模式不支持自动更新（需桌面端）'
-  switch (status.value) {
+  if (!update.supported) return '浏览器预览模式不支持自动更新（需桌面端）'
+  switch (update.phase) {
     case 'checking':
       return '正在检查更新…'
     case 'latest':
       return `已是最新版本（v${version.value}）`
     case 'available':
-      return `发现新版本 v${updateInfo.value?.version ?? ''}`
+      return `发现新版本 v${update.available?.version ?? ''}，正在后台下载…`
     case 'downloading':
-      return `正在下载更新 ${percent.value}%`
+      return `正在下载更新 ${update.percent}%`
     case 'ready':
-      return '下载完成，正在重启应用…'
+      return `新版本 v${update.cached?.version ?? ''} 已下载完成，安装后会自动重启。`
+    case 'error':
+      return '更新检查或下载失败，点击「检查更新」重试。'
     default:
       return '检查更新以获取新版本；更新包会校验签名后再安装。'
   }
 })
 
-onMounted(async () => {
-  try {
-    version.value = await appVersion()
-  } catch {
-    version.value = __APP_VERSION__
-  }
+const notes = computed(() => update.available?.notes || update.cached?.notes || '')
+
+onMounted(() => {
+  // 启动后 5s 才会自动检查；提前进入设置页时这里兜底初始化（内部幂等）
+  void update.init()
 })
-
-/** 检查更新（手动触发；启动时的静默检查在 App.vue） */
-async function onCheck() {
-  if (checking.value || downloading.value) return
-  error.value = ''
-  updateInfo.value = null
-  percent.value = 0
-  status.value = 'checking'
-  try {
-    const info = await checkUpdate()
-    if (info) {
-      updateInfo.value = info
-      status.value = 'available'
-    } else {
-      status.value = 'latest'
-    }
-  } catch (e) {
-    status.value = 'idle'
-    error.value = `检查失败：${formatError(e)}`
-  }
-}
-
-/** 下载并安装更新；成功后应用会自动重启，不需要手动操作 */
-async function onInstall() {
-  if (!updateInfo.value || downloading.value) return
-  error.value = ''
-  percent.value = 0
-  status.value = 'downloading'
-  try {
-    await installUpdate((progress) => {
-      if (progress.total && progress.total > 0) {
-        percent.value = Math.min(100, Math.round((progress.downloaded / progress.total) * 100))
-      }
-    })
-    status.value = 'ready'
-  } catch (e) {
-    status.value = 'available'
-    error.value = `更新失败：${formatError(e)}`
-  }
-}
 </script>
 
 <template>
@@ -131,9 +78,9 @@ async function onInstall() {
         <el-button
           text
           class="update-check"
-          :loading="checking"
-          :disabled="!updatesSupported || downloading"
-          @click="onCheck"
+          :loading="update.phase === 'checking'"
+          :disabled="!update.supported || update.busy"
+          @click="update.check()"
         >
           <template #icon>
             <SolarIcon name="refresh" />
@@ -143,30 +90,43 @@ async function onInstall() {
       </div>
 
       <el-progress
-        v-if="downloading || status === 'ready'"
+        v-if="update.phase === 'downloading'"
         class="update-progress"
-        :percentage="percent"
+        :percentage="update.percent"
         :stroke-width="6"
       />
 
-      <div v-if="updateInfo && !downloading" class="update-available">
-        <p class="update-available-title">新版本 v{{ updateInfo.version }}</p>
-        <pre v-if="updateInfo.notes" class="update-notes">{{ updateInfo.notes }}</pre>
+      <div v-if="update.ready" class="update-available">
+        <p class="update-available-title">
+          新版本 v{{ update.cached?.version }} 已下载完成
+        </p>
+        <pre v-if="notes" class="update-notes">{{ notes }}</pre>
         <el-button
           type="primary"
-          :disabled="!updatesSupported"
-          @click="onInstall"
+          :disabled="!update.supported"
+          @click="update.install()"
         >
           <template #icon>
             <SolarIcon name="download" />
           </template>
-          下载并安装更新（完成后自动重启）
+          安装更新并重启
         </el-button>
       </div>
 
-      <p v-if="error" class="update-error">
+      <div
+        v-else-if="update.available && (update.phase === 'available' || update.phase === 'downloading')"
+        class="update-available"
+      >
+        <p class="update-available-title">新版本 v{{ update.available.version }}</p>
+        <pre v-if="notes" class="update-notes">{{ notes }}</pre>
+        <p class="update-desc">
+          正在后台下载，完成后会弹出安装提示；也可以留在此页等待「安装更新」按钮出现。
+        </p>
+      </div>
+
+      <p v-if="update.error" class="update-error">
         <SolarIcon name="danger-triangle" :size="14" aria-hidden="true" />
-        {{ error }}
+        {{ update.error }}
       </p>
     </div>
 
