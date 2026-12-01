@@ -1,7 +1,7 @@
 {
   "name": "vbox",
   "private": true,
-  "version": "0.1.2",
+  "version": "0.1.3",
   "license": "AGPL-3.0-only",
   "type": "module",
   "scripts": {
@@ -9,6 +9,8 @@
     "build": "node scripts/clean-artifacts.mjs --quick && vue-tsc --noEmit && vite build",
     "preview": "vite preview",
     "test:flow": "node --test tests/playback-flow.test.ts",
+    "fetch:tools": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-tools.ps1",
+    "ensure:tools": "node scripts/ensure-tools.mjs",
     "tauri": "node scripts/clean-artifacts.mjs --quick && tauri",
     "tauri:build": "node scripts/clean-artifacts.mjs --quick && node scripts/build.mjs",
     "tauri:mock": "node scripts/tauri-mock.mjs",

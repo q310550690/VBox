@@ -83,6 +83,12 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: pnpm
 
+      # JVM 兼容层（build-jvm.mjs）需要 JDK 17+；固定用 21，避免 runner 默认版本漂移
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
       - uses: dtolnay/rust-toolchain@stable
 
       # Rust 编译缓存（target + registry）
@@ -112,8 +118,9 @@ jobs:
             src-tauri/resources/ffmpeg
             src-tauri/resources/python
             src-tauri/resources/node
+            src-tauri/resources/jvm
             src-tauri/resources/libmpv-2.dll
-          key: vbox-tools-${{ runner.os }}-${{ hashFiles('scripts/fetch-*.ps1') }}
+          key: vbox-tools-${{ runner.os }}-${{ hashFiles('scripts/fetch-*.ps1', 'scripts/build-jvm.mjs', 'jvm/**') }}
           restore-keys: vbox-tools-${{ runner.os }}-
 
       # GitHub runner 直连 GitHub，不走 ghproxy 镜像

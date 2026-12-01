@@ -28,8 +28,10 @@ export const TOOLS = {
   },
   jvm: {
     label: 'JRE 17 (jar spiders)',
-    // jar 蛛蛛要真 JVM：先用 build-jvm.mjs 产出兼容层 jar，再下 JRE 17
-    marker: 'src-tauri/resources/jvm/marker.json',
+    // jar 蜘蛛要真 JVM：先用 build-jvm.mjs 产出兼容层 jar，再下 JRE 17。
+    // 两个产物分开判断：只装了 JRE 或只编了 jar 都不能算「已就位」。
+    buildMarker: 'src-tauri/resources/jvm/stubs.jar',
+    marker: 'src-tauri/resources/jvm/jre/bin/java.exe',
     build: 'scripts/build-jvm.mjs',
     script: 'scripts/fetch-jre.ps1',
   },
@@ -89,11 +91,15 @@ export function ensureTools(selection) {
   for (const name of selection) {
     const tool = TOOLS[name]
     const marker = path.join(root, tool.marker)
-    if (existsSync(marker)) {
+    // 有 build 步骤的工具（JVM）需要「构建产物 + 运行时」同时存在：
+    // buildMarker 缺失时先构建，marker 缺失时再下载运行时，互不掩盖。
+    const needsBuild = Boolean(tool.build && tool.buildMarker) && !existsSync(path.join(root, tool.buildMarker))
+    const needsRuntime = !existsSync(marker)
+    if (!needsBuild && !needsRuntime) {
       console.log(`[ensure-tools] ${tool.label} 已就位（随安装包分发）`)
       continue
     }
-    if (tool.build) {
+    if (needsBuild) {
       console.log(`[ensure-tools] ${tool.label} 缺兼容层 jar，先构建…`)
       const built = spawnSync(process.execPath, [path.join(root, tool.build)], {
         cwd: root,
@@ -103,6 +109,10 @@ export function ensureTools(selection) {
         console.error(`[ensure-tools] ${tool.build} 构建失败`)
         return false
       }
+    }
+    if (!needsRuntime) {
+      console.log(`[ensure-tools] ${tool.label} 运行时已就位，跳过下载`)
+      continue
     }
     console.log(`[ensure-tools] ${tool.label}的运行时缺失，开始下载…`)
     const result = run(tool.script, [])

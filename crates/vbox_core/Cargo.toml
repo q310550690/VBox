@@ -1,6 +1,6 @@
 [package]
 name = "vbox_core"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 description = "VBox 核心引擎：订阅解析 / 源站适配 / 直链解析（兼容 TVBox 源格式，纯 Rust，无 Tauri 依赖）"
 
