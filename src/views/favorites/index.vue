@@ -75,8 +75,8 @@ onMounted(() => {
 </script>
 
 <template>
-  <PageScroll>
-    <div class="page favorites-page">
+  <PageScroll fill>
+    <div class="page page--fill favorites-page">
     <PageHead class="list-toolbar" wrap>
       <StatusTabs
         :model-value="store.filter"
@@ -123,6 +123,7 @@ onMounted(() => {
 
     <EmptyState
       v-else-if="!store.items.length"
+      fill
       title="还没有收藏"
       desc="在详情页点「收藏」，喜欢的影片会出现在这里。"
       action-text="去点播"
@@ -133,6 +134,7 @@ onMounted(() => {
 
     <EmptyState
       v-else-if="!store.filteredItems.length"
+      fill
       title="当前筛选下没有收藏"
       desc="换成「全部」或「更早」再看看。"
       action-text="查看全部"

@@ -113,8 +113,8 @@ onMounted(() => {
 </script>
 
 <template>
-  <PageScroll>
-    <div class="page history-page">
+  <PageScroll fill>
+    <div class="page page--fill history-page">
     <PageHead class="list-toolbar" wrap>
       <StatusTabs
         :model-value="store.filter"
@@ -161,6 +161,7 @@ onMounted(() => {
 
     <EmptyState
       v-else-if="!store.items.length"
+      fill
       title="还没有观看记录"
       desc="去点播页逛一逛，看过的内容会自动记录在这里。"
       action-text="去点播"
@@ -169,6 +170,7 @@ onMounted(() => {
 
     <EmptyState
       v-else-if="!store.filteredItems.length"
+      fill
       title="当前筛选下没有记录"
       desc="换成「全部」或「更早」再看看。"
       action-text="查看全部"

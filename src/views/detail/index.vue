@@ -1036,6 +1036,13 @@ function onEpisodePlay(ep: Episode, index: number) {
   void playEpisode(ep, index)
 }
 
+/** 换源：带片名回搜索页（compact 模式）重新搜全部站点，让用户选其它源 */
+function findOtherSources() {
+  const name = detail.value?.name?.trim()
+  if (!name) return
+  void router.push({ path: '/vod/search', query: { q: name, mode: 'compact' } })
+}
+
 /* ---------------- 收藏 ---------------- */
 
 /** 收藏操作进行中（按钮 loading，避免重复提交） */
@@ -1402,6 +1409,17 @@ function goList() {
       <span v-if="detail?.name && siteName" class="head-sep" aria-hidden="true">·</span>
       <span v-if="siteName" class="head-site ellipsis-1">{{ siteName }}</span>
       <span class="head-spacer" />
+
+      <!-- 换源：当前线路是加密令牌/不可播时，用片名回搜索页找其它站点 -->
+      <el-button
+        v-if="detail?.name"
+        size="small"
+        :disabled="loading"
+        title="用片名在其他站点找可用源"
+        @click="findOtherSources"
+      >
+        换源
+      </el-button>
 
       <!-- 演示数据提示：收成 chip（原来独占一整条横幅），完整说明放 title -->
       <span

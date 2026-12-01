@@ -58,6 +58,11 @@ img {
   gap: var(--space-4);
 }
 
+/* 内容不足一屏时撑满滚动视口：配合 PageScroll fill，页内 flex 子项（如整页空态）才有剩余高度可居中 */
+.page--fill {
+  min-height: 100%;
+}
+
 .page-header {
   display: flex;
   align-items: center;
@@ -121,10 +126,10 @@ img {
 
 /* 信息型工具条：统计文字 + 动作按钮共用一条 40px 胶囊 */
 .page-toolbar--meta {
-  gap: 10px;
-  padding: 4px 4px 4px 14px;
-  font-size: 12px;
-  color: var(--text-muted);
+  gap: 4px;
+  padding-left: 8px;
+  /* font-size: 12px;
+  color: var(--text-muted); */
 }
 
 .page-toolbar--meta > span {

@@ -65,6 +65,8 @@ import { InfoCircleIcon as InfoCircleLinear } from '@solar-icons/vue/linear/info
 import { InfoCircleIcon as InfoCircleLineDuotone } from '@solar-icons/vue/line-duotone/info-circle'
 import { LinkRoundIcon as LinkRoundLinear } from '@solar-icons/vue/linear/link-round'
 import { LinkRoundIcon as LinkRoundLineDuotone } from '@solar-icons/vue/line-duotone/link-round'
+import { ListArrowDownIcon as ListArrowDownLinear } from '@solar-icons/vue/linear/list-arrow-down'
+import { ListArrowDownIcon as ListArrowDownLineDuotone } from '@solar-icons/vue/line-duotone/list-arrow-down'
 import { LockIcon as LockLinear } from '@solar-icons/vue/linear/lock'
 import { LockIcon as LockLineDuotone } from '@solar-icons/vue/line-duotone/lock'
 import { MagnifierIcon as MagnifierLinear } from '@solar-icons/vue/linear/magnifier'
@@ -184,6 +186,7 @@ export const solarIcons = {
   'high-quality': { linear: HighQualityLinear, lineDuotone: HighQualityLineDuotone },
   'info-circle': { linear: InfoCircleLinear, lineDuotone: InfoCircleLineDuotone },
   'link-round': { linear: LinkRoundLinear, lineDuotone: LinkRoundLineDuotone },
+  'list-arrow-down': { linear: ListArrowDownLinear, lineDuotone: ListArrowDownLineDuotone },
   lock: { linear: LockLinear, lineDuotone: LockLineDuotone },
   magnifier: { linear: MagnifierLinear, lineDuotone: MagnifierLineDuotone },
   'maximize-square': { linear: MaximizeSquareLinear, lineDuotone: MaximizeSquareLineDuotone },

@@ -9,6 +9,8 @@ defineProps<{
   desc?: string
   /** 主操作按钮文案；不传则不显示按钮 */
   actionText?: string
+  /** 撑满所在页面的剩余高度并垂直居中（配合 PageScroll fill 使用） */
+  fill?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -21,7 +23,7 @@ function handleAction() {
 </script>
 
 <template>
-  <div class="empty-state" role="status">
+  <div class="empty-state" :class="{ 'is-fill': fill }" role="status">
     <!-- 图标槽：#icon 可替换，默认使用 Solar Linear 图标（不使用 el-empty，保证主题一致） -->
     <div class="icon-wrap">
       <slot name="icon">
@@ -46,7 +48,15 @@ function handleAction() {
   justify-content: center;
   gap: var(--space-2);
   padding: var(--space-6) var(--space-4);
+  padding-top: 0;
   text-align: center;
+}
+
+/* 整页空态：吃掉页头/提示条之外的剩余高度，内容在剩余区域里垂直+水平居中。
+   需要页面用 PageScroll fill + .page--fill 撑满视口才有剩余高度可分。 */
+.empty-state.is-fill {
+  flex: 1 1 auto;
+  min-height: 240px;
 }
 
 /* 图标底托：圆形 --surface-2 底，主题切换时自动跟随 */

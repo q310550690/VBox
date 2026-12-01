@@ -8,6 +8,8 @@ import { formatBytes, formatRelativeTime } from '@/utils/format'
 const props = defineProps<{
   entries: CachedEpisode[]
   loading?: boolean
+  /** 当前筛选（非 all 时，空列表提示换成「当前筛选下没有缓存」） */
+  filter?: 'all' | 'complete' | 'partial'
 }>()
 
 const emit = defineEmits<{
@@ -45,7 +47,11 @@ const summary = computed(() => {
 
     <div v-if="loading && !entries.length" class="cache-empty">正在读取缓存…</div>
     <div v-else-if="!entries.length" class="cache-empty">
-      暂无播放缓存。播放 HLS 剧集后，看过的分片会出现在这里。
+      {{
+        filter && filter !== 'all'
+          ? '当前筛选下没有缓存，换「全部」看看。'
+          : '暂无播放缓存。播放 HLS 剧集后，看过的分片会出现在这里。'
+      }}
     </div>
 
     <article

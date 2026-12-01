@@ -20,6 +20,7 @@ import SkeletonGrid from '@/components/SkeletonGrid.vue'
 import { useDownloadsStore } from '@/store/downloads'
 import { useUiStore } from '@/store/ui'
 import { formatSpeed } from '@/utils/format'
+import type { SolarIconName } from '@/icons/solar'
 import type { CachedEpisode, DownloadAction, DownloadTask } from '@/types'
 
 defineOptions({ name: 'DownloadsView' })
@@ -47,18 +48,36 @@ const TABS: { value: StatusTab; label: string }[] = [
 
 const activeTab = ref<StatusTab>('all')
 
-/** 下载 / 缓存 视图切换（放在页头右侧工具栏） */
-type ViewMode = 'downloads' | 'cache'
-const viewMode = ref<ViewMode>('downloads')
-const VIEW_OPTIONS: { label: string; value: ViewMode }[] = [
-  { label: '下载', value: 'downloads' },
-  { label: '缓存', value: 'cache' },
+/** 播放缓存筛选：全部 / 完整 / 部分（与下载页共用 StatusTabs 样式） */
+type CacheTab = 'all' | 'complete' | 'partial'
+
+const CACHE_TABS: { value: CacheTab; label: string }[] = [
+  { value: 'all', label: '全部' },
+  { value: 'complete', label: '完整' },
+  { value: 'partial', label: '部分' },
 ]
 
-/** 播放缓存列表 */
+const cacheTab = ref<CacheTab>('all')
+
+/** 下载 / 缓存 视图切换（圆形按钮，放在工具栏最左侧） */
+type ViewMode = 'downloads' | 'cache'
+const viewMode = ref<ViewMode>('downloads')
+const VIEW_OPTIONS: { tip: string; value: ViewMode; icon: SolarIconName }[] = [
+  { tip: '下载任务', value: 'downloads', icon: 'list-arrow-down' },
+  { tip: '播放缓存', value: 'cache', icon: 'box' },
+]
+
+/** 缓存播放列表 */
 const cacheEntries = ref<CachedEpisode[]>([])
 const cacheLoading = ref(false)
 const cacheError = ref('')
+
+/** 按「完整 / 部分」筛选后的缓存列表（统计仍用全量 cacheEntries） */
+const filteredCacheEntries = computed<CachedEpisode[]>(() => {
+  if (cacheTab.value === 'complete') return cacheEntries.value.filter((entry) => entry.complete)
+  if (cacheTab.value === 'partial') return cacheEntries.value.filter((entry) => !entry.complete)
+  return cacheEntries.value
+})
 
 async function loadCache() {
   cacheLoading.value = true
@@ -187,11 +206,6 @@ const canDownloadAll = computed(() =>
 
 /** 当前筛选下是否一个任务都没有 */
 const filterEmpty = computed(() => !store.isEmpty && groups.value.length === 0)
-
-/** 打开当前下载目录（demo 无本地目录，仅提示） */
-function onLocalFileTips() {
-  ui.notify('把视频或音频文件拖到窗口任意位置即可直接播放', 'info')
-}
 
 async function onOpenDir() {
   if (isDemo) {
@@ -333,8 +347,8 @@ onActivated(() => {
 </script>
 
 <template>
-  <PageScroll>
-    <div class="page downloads-page">
+  <PageScroll fill>
+    <div class="page page--fill downloads-page">
     <!-- 页头：标题 + 状态筛选 tab + 统计/目录 + 全局圆形操作 -->
     <PageHead class="downloads-head" wrap>
       <div class="header-left">
@@ -344,62 +358,79 @@ onActivated(() => {
           :items="TABS"
           aria-label="下载状态筛选"
         />
-        <span v-else class="cache-mode-label">播放缓存</span>
-      </div>
-      <template #tools>
-      <div class="toolbar">
-        <span class="stats">
-          <template v-if="viewMode === 'downloads'">
-            共 {{ groups.length }} 部 · 下载中 {{ store.counts.downloading }} · 已完成
-            {{ store.counts.completed }} · 失败 {{ store.counts.failed }}
-            <template v-if="totalSpeedText"> · <span class="stats-speed">{{ totalSpeedText }}</span></template>
-          </template>
-          <template v-else>缓存 {{ cacheEntries.length }} 集</template>
-        </span>
-        <span class="dir" :title="store.settings.dir">
-          目录：{{ store.settings.dir || '加载中…' }}
-        </span>
-        <div class="page-toolbar">
-        <el-tooltip content="播放本地文件：把视频/音频拖到窗口任意位置" placement="bottom">
-          <el-button circle aria-label="播放本地文件" @click="onLocalFileTips">
-            <template #icon><SolarIcon name="play" :size="16" /></template>
-          </el-button>
-        </el-tooltip>
-        <el-tooltip content="全部下载（继续暂停 / 重试失败）" placement="bottom">
-          <el-button
-            circle
-            :disabled="viewMode === 'cache' || !canDownloadAll"
-            aria-label="全部下载"
-            @click="onDownloadAll"
-          >
-            <template #icon><SolarIcon name="download" :size="16" /></template>
-          </el-button>
-        </el-tooltip>
-        <el-tooltip content="全部暂停" placement="bottom">
-          <el-button
-            circle
-            type="warning"
-            :disabled="viewMode === 'cache' || !canPauseAll"
-            aria-label="全部暂停"
-            @click="onPauseAll"
-          >
-            <template #icon><SolarIcon name="pause" :size="16" /></template>
-          </el-button>
-        </el-tooltip>
-        <el-tooltip content="打开下载目录" placement="bottom">
-          <el-button circle aria-label="打开目录" @click="onOpenDir">
-            <template #icon><SolarIcon name="folder-open" :size="16" /></template>
-          </el-button>
-        </el-tooltip>
-        <el-segmented
-          v-model="viewMode"
-          :options="VIEW_OPTIONS"
-          size="small"
-          class="view-switch"
-          aria-label="切换下载或缓存视图"
+        <StatusTabs
+          v-else
+          v-model="cacheTab"
+          :items="CACHE_TABS"
+          aria-label="播放缓存筛选"
         />
       </div>
-      </div>
+      <template #tools>
+        <div class="page-toolbar page-toolbar--meta">
+            <span class="stats">
+              <template v-if="viewMode === 'downloads'">
+                共 {{ groups.length }} 部 · 下载中 {{ store.counts.downloading }} · 已完成
+                {{ store.counts.completed }} · 失败 {{ store.counts.failed }}
+                <template v-if="totalSpeedText"> · <span class="stats-speed">{{ totalSpeedText }}</span></template>
+              </template>
+              <template v-else>缓存 {{ cacheEntries.length }} 集</template>
+            </span>
+            <!-- <span class="dir" :title="store.settings.dir">
+              目录：{{ store.settings.dir || '加载中…' }}
+            </span> -->
+          <span class="page-toolbar__sep" aria-hidden="true" />
+          <!-- 下载 / 缓存 视图切换：圆形按钮，位于工具栏最左侧 -->
+          <div class="view-switch" role="group" aria-label="切换下载或缓存视图">
+            <el-tooltip
+              v-for="option in VIEW_OPTIONS"
+              :key="option.value"
+              :content="option.tip"
+              placement="bottom"
+            >
+              <el-button
+                circle
+                :type="viewMode === option.value ? 'primary' : 'default'"
+                :aria-label="option.tip"
+                :aria-pressed="viewMode === option.value"
+                @click="viewMode = option.value"
+              >
+                <template #icon><SolarIcon :name="option.icon" :size="16" /></template>
+              </el-button>
+            </el-tooltip>
+          </div>
+          <span class="page-toolbar__sep" aria-hidden="true" />
+          <!-- <el-tooltip content="播放本地文件：把视频/音频拖到窗口任意位置" placement="bottom">
+            <el-button circle aria-label="播放本地文件" @click="onLocalFileTips">
+              <template #icon><SolarIcon name="play" :size="16" /></template>
+            </el-button>
+          </el-tooltip> -->
+          <el-tooltip content="全部下载（继续暂停 / 重试失败）" placement="bottom">
+            <el-button
+              circle
+              :disabled="viewMode === 'cache' || !canDownloadAll"
+              aria-label="全部下载"
+              @click="onDownloadAll"
+            >
+              <template #icon><SolarIcon name="download" :size="16" /></template>
+            </el-button>
+          </el-tooltip>
+          <el-tooltip content="全部暂停" placement="bottom">
+            <el-button
+              circle
+              type="warning"
+              :disabled="viewMode === 'cache' || !canPauseAll"
+              aria-label="全部暂停"
+              @click="onPauseAll"
+            >
+              <template #icon><SolarIcon name="pause" :size="16" /></template>
+            </el-button>
+          </el-tooltip>
+          <el-tooltip content="打开下载目录" placement="bottom">
+            <el-button circle aria-label="打开目录" @click="onOpenDir">
+              <template #icon><SolarIcon name="folder-open" :size="16" /></template>
+            </el-button>
+          </el-tooltip>
+        </div>
       </template>
     </PageHead>
 
@@ -419,6 +450,7 @@ onActivated(() => {
 
       <EmptyState
         v-else-if="store.isEmpty"
+        fill
         title="暂无下载任务"
         desc="在详情页点「下载」或「下载全部」加入下载任务"
         action-text="去点播"
@@ -427,6 +459,7 @@ onActivated(() => {
 
       <EmptyState
         v-else-if="filterEmpty"
+        fill
         title="当前筛选下没有任务"
         desc="换「全部」或其它状态看看。"
         action-text="查看全部"
@@ -457,7 +490,8 @@ onActivated(() => {
     <template v-else>
       <HintBar v-if="cacheError" variant="error">读取缓存失败：{{ cacheError }}</HintBar>
       <CacheList
-        :entries="cacheEntries"
+        :entries="filteredCacheEntries"
+        :filter="cacheTab"
         :loading="cacheLoading"
         @play="onCachePlay"
         @download="onCacheDownload"
@@ -496,24 +530,30 @@ onActivated(() => {
   min-width: 0;
 }
 
-.toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: var(--space-2);
-  min-width: 0;
-}
-
-/* 下载 / 缓存切换放在右侧工具栏最末端 */
+/* 下载 / 缓存切换：圆形按钮组（位于工具栏最左侧），与统计文字、操作按钮之间用 page-toolbar__sep 分隔 */
 .view-switch {
-  margin-left: var(--space-1);
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: var(--space-1);
 }
 
-.cache-mode-label {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text-muted);
+/* 工具条胶囊首项是圆形按钮，左右留白对称（--meta 默认给左侧文字留 14px）；
+   窄窗口时允许胶囊收缩，让文字省略而不是把页头撑出横向滚动 */
+.page-toolbar--meta {
+  flex: 0 1 auto;
+  min-width: 0;
+  padding-left: 8px;
+}
+
+/* 胶囊是 flex 行：统计/目录用块级排版，避免 --meta 的 inline-flex 把插值文本拆成多个带 4px 间距的 flex 项 */
+.page-toolbar--meta > .stats,
+.page-toolbar--meta > .dir {
+  display: block;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* 左上角状态筛选 tab 样式在通用组件 StatusTabs 中 */
