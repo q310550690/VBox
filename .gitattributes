@@ -1,0 +1,3 @@
+# 跨平台换行符：macOS/Linux 的 shell 脚本必须保持 LF，
+# 否则 checkout 到 macOS 后 shebang 变成 `#!/usr/bin/env bash\r`，执行时报 127。
+*.sh text eol=lf

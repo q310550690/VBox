@@ -119,6 +119,7 @@ jobs:
             src-tauri/resources/python
             src-tauri/resources/node
             src-tauri/resources/jvm
+            jvm/vendor
             src-tauri/resources/libmpv-2.dll
           key: vbox-tools-${{ runner.os }}-${{ hashFiles('scripts/fetch-*.ps1', 'scripts/build-jvm.mjs', 'jvm/**') }}
           restore-keys: vbox-tools-${{ runner.os }}-

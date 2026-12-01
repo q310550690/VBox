@@ -107,6 +107,29 @@ const MAVEN_LIBS = [
   { name: 'core-3.5.3.jar', path: 'com/google/zxing/core/3.5.3/core-3.5.3.jar', sha256: '8d8064c1636fdaef7189dd9055c7d59950a8940a12f2293956446ec3c109fd82', bytes: 607650 },
 ]
 
+// ---- dex2jar（编译 jvm/compat/tvbox/dex/*，运行时把 dex 样本转成 class）----
+// 本地开发通常已有 jvm/vendor/dex2jar；CI / 新克隆没有，按固定版本 + SHA-256 补齐。
+const DEX2JAR_VENDOR = path.join(VENDOR, 'dex2jar')
+const DEX2JAR_LIBS = [
+  { name: 'asm-9.7.jar', path: 'org/ow2/asm/asm/9.7/asm-9.7.jar', sha256: 'adf46d5e34940bdf148ecdd26a9ee8eea94496a72034ff7141066b3eea5c4e9d', bytes: 125428 },
+  { name: 'asm-analysis-9.7.jar', path: 'org/ow2/asm/asm-analysis/9.7/asm-analysis-9.7.jar', sha256: '7bc6bcbc21379948a0c8c467fb0f864206e5b818f6bc0b546872f5c9f941556f', bytes: 34776 },
+  { name: 'asm-commons-9.7.jar', path: 'org/ow2/asm/asm-commons/9.7/asm-commons-9.7.jar', sha256: '389bc247958e049fc9a0408d398c92c6d370c18035120395d4cba1d9d9304b7a', bytes: 73426 },
+  { name: 'asm-tree-9.7.jar', path: 'org/ow2/asm/asm-tree/9.7/asm-tree-9.7.jar', sha256: '62f4b3bc436045c1acb5c3ba2d8ec556ec3369093d7f5d06c747eb04b56d52b1', bytes: 51934 },
+  { name: 'asm-util-9.7.jar', path: 'org/ow2/asm/asm-util/9.7/asm-util-9.7.jar', sha256: '37a6414d36641973f1af104937c95d6d921b2ddb4d612c66c5a9f2b13fc14211', bytes: 93784 },
+  { name: 'commons-cli-1.5.0.jar', path: 'commons-cli/commons-cli/1.5.0/commons-cli-1.5.0.jar', sha256: 'bc8bb01fc0fad250385706e20f927ddcff6173f6339b387dc879237752567ac6', bytes: 58284 },
+  { name: 'd2j-base-cmd-2.4.28.jar', path: 'de/femtopedia/dex2jar/d2j-base-cmd/2.4.28/d2j-base-cmd-2.4.28.jar', sha256: '603c5c5cca1e0145f833823afd8511a1cde013013a7126e3531802d422bf4e8c', bytes: 13936 },
+  { name: 'd2j-external-2.4.28.jar', path: 'de/femtopedia/dex2jar/d2j-external/2.4.28/d2j-external-2.4.28.jar', sha256: '394814c8def817c0972df7bb811257c9f0de7a9ab04c597e9086f912d0e6e9b2', bytes: 1149790 },
+  { name: 'd2j-jasmin-2.4.28.jar', path: 'de/femtopedia/dex2jar/d2j-jasmin/2.4.28/d2j-jasmin-2.4.28.jar', sha256: '24a94876abf199a9f67116f69f67edc8ebb9602c796096104a42a35f48b9331f', bytes: 169689 },
+  { name: 'd2j-smali-2.4.28.jar', path: 'de/femtopedia/dex2jar/d2j-smali/2.4.28/d2j-smali-2.4.28.jar', sha256: '173f0976dee21e41f516ac1da0766ee738eee477e1044ace16f570c2dc466702', bytes: 200838 },
+  { name: 'dex-ir-2.4.28.jar', path: 'de/femtopedia/dex2jar/dex-ir/2.4.28/dex-ir-2.4.28.jar', sha256: 'c85a1f826fc61a308e4da4492d6d5b791ba7c27a840b93a193cd2a6e15e6af5c', bytes: 228347 },
+  { name: 'dex-reader-2.4.28.jar', path: 'de/femtopedia/dex2jar/dex-reader/2.4.28/dex-reader-2.4.28.jar', sha256: 'c419dfe50c06360b610e69699b452c6feeb40a20e66f6033f24bb42e4147b287', bytes: 67827 },
+  { name: 'dex-reader-api-2.4.28.jar', path: 'de/femtopedia/dex2jar/dex-reader-api/2.4.28/dex-reader-api-2.4.28.jar', sha256: 'a2a38c66f767d5acbac5518b37b798b7570bd1947dce09cc2f9cbe44d3a6c8e4', bytes: 73111 },
+  { name: 'dex-tools-2.4.28.jar', path: 'de/femtopedia/dex2jar/dex-tools/2.4.28/dex-tools-2.4.28.jar', sha256: 'ae3b13bbe4f7021dab321a939587ac029a6f0b09cbfaf7ddc145e1b253fc790c', bytes: 160735 },
+  { name: 'dex-translator-2.4.28.jar', path: 'de/femtopedia/dex2jar/dex-translator/2.4.28/dex-translator-2.4.28.jar', sha256: '08be804ec4bf07d36593d8f56b79a3f3308888ea6545d727772399de16eb4b72', bytes: 122028 },
+  { name: 'dex-writer-2.4.28.jar', path: 'de/femtopedia/dex2jar/dex-writer/2.4.28/dex-writer-2.4.28.jar', sha256: '57075df65e28b33c4f6c5f642246940bdafe1560509817198ebef60fe042ef0d', bytes: 103930 },
+  { name: 'guava-33.2.1-jre.jar', path: 'com/google/guava/guava/33.2.1-jre/guava-33.2.1-jre.jar', sha256: '452b2d9787b7d366fa8cf5ed9a1c40404542d05effa7a598da03bbbbb76d9f31', bytes: 3051356 },
+]
+
 
 // ---- unidbg（ARM32/AArch64 .so 模拟执行，Win-box 的 native bridge 依赖它）----
 // 版本钉 0.9.9：Win-box 的 native-bridge 就是按这个版本的 API 写的。
@@ -207,8 +230,39 @@ async function ensureVendor() {
   }
 }
 
+async function ensureDex2jarVendor() {
+  mkdirSync(DEX2JAR_VENDOR, { recursive: true })
+  const missing = DEX2JAR_LIBS.filter((lib) => {
+    const target = path.join(DEX2JAR_VENDOR, lib.name)
+    if (!existsSync(target)) return true
+    if (statSync(target).size !== lib.bytes) return true
+    return sha256File(target) !== lib.sha256
+  })
+  if (missing.length === 0) return
+  log(`补齐 dex2jar 依赖：${missing.map((l) => l.name).join('、')}`)
+  for (const lib of missing) {
+    const target = path.join(DEX2JAR_VENDOR, lib.name)
+    let done = false
+    for (const base of MAVEN_BASES) {
+      const url = `${base}/${lib.path}`
+      try {
+        const res = await fetch(url, { redirect: 'follow' })
+        if (!res.ok) continue
+        const buf = Buffer.from(await res.arrayBuffer())
+        if (crypto.createHash('sha256').update(buf).digest('hex') !== lib.sha256) continue
+        writeFileSync(target, buf)
+        log(`  ${lib.name} ✓ ${Math.round(buf.length / 1024)} KB`)
+        done = true
+        break
+      } catch { /* 换镜像 */ }
+    }
+    if (!done) die(`dex2jar 依赖下载失败：${lib.name}`)
+  }
+}
+
 await ensureVendor()
 await ensureUnidbgVendor()
+await ensureDex2jarVendor()
 
 const libJars = existsSync(VENDOR)
   ? readdirSync(VENDOR).filter((n) => n.endsWith('.jar')).map((n) => path.join(VENDOR, n)).sort()
