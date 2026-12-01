@@ -189,6 +189,67 @@ public class SpiderHost {
     out.flush();
   }
 
+  /**
+   * 多宿主隔离（JVM 侧兜底，老启动器也生效）：
+   * 加固壳 `Init.init` 会把内层 jar 写死到 `<spiderCacheDir>/files/aowu/woshinidie.jar(.tmp)`；
+   * 原生桥/壳也会往 `native/`、`native-patch/`、`java.io.tmpdir` 写固定文件名。
+   * 多个宿主共享同一目录会互相覆盖/删除 → 随机 `md5 mismatch` / `delete temp failed` /
+   * `InputStream == null` / `载荷桥未就绪` → 站点随机 init_failed。
+   * 每个宿主进程用自己的子目录；统一放 `<work>/hosts/`，避开 Rust 侧清理规则。
+   */
+  private static void isolateHostDirs() {
+    String token = "host-" + ProcessHandle.current().pid() + "-" + System.currentTimeMillis();
+    String[] keys = {
+        "tvbox.spiderCacheDir", "tvbox.native.work", "tvbox.native.patch", "java.io.tmpdir"
+    };
+    for (String key : keys) {
+      String raw = System.getProperty(key);
+      if (raw == null || raw.trim().isEmpty()) continue;
+      File rawDir = new File(raw.trim());
+      File parent = rawDir.getParentFile();
+      // 原始布局是 <work>/spider、<work>/native…；统一挂到 <work>/hosts/ 下。
+      File dir = parent == null
+          ? new File(rawDir, token)
+          : new File(new File(parent, "hosts"), token + "-" + rawDir.getName());
+      try {
+        if (!dir.isDirectory() && !dir.mkdirs()) {
+          // 受限环境（安全软件/沙箱）可能拒绝在 work/hosts 下建目录：
+          // 退到 java.io.tmpdir 下的同名隔离目录（仍然每个宿主独立）。
+          File alt = new File(System.getProperty("java.io.tmpdir", "."), token + "-" + rawDir.getName());
+          if (alt.isDirectory() || alt.mkdirs()) dir = alt;
+        }
+        if (dir.isDirectory()) {
+          System.setProperty(key, dir.getAbsolutePath());
+        } else {
+          System.err.println("[host-dirs] 创建失败（沿用共享目录）: " + dir);
+        }
+      } catch (Throwable t) {
+        System.err.println("[host-dirs] 创建失败（沿用共享目录）: " + dir + "（" + t + "）");
+      }
+      cleanupOldHostDirs(dir.getParentFile());
+    }
+  }
+
+  /** 清理 24h 前的宿主隔离目录（<work>/hosts/host-*）；常驻宿主留足时间，不误删。 */
+  private static void cleanupOldHostDirs(File hostsRoot) {
+    if (hostsRoot == null || !hostsRoot.isDirectory()) return;
+    File[] list = hostsRoot.listFiles();
+    if (list == null) return;
+    long cutoff = System.currentTimeMillis() - 24L * 60 * 60 * 1000;
+    for (File f : list) {
+      if (f.getName().startsWith("host-") && f.lastModified() < cutoff) {
+        deleteTree(f);
+      }
+    }
+  }
+
+  private static void deleteTree(File f) {
+    File[] kids = f.listFiles();
+    if (kids != null) for (File k : kids) deleteTree(k);
+    //noinspection ResultOfMethodCallIgnored
+    f.delete();
+  }
+
   public static void main(String[] args) {
     // stdout 专供「结果/信封」：蜘蛛自己的 System.out.println 会与结果/信封共用同一管道，
     //   打印碎片（不带换行的半行）+ 信封 → 整行 JSON 解析失败 → 常驻池侧挂起到超时
@@ -196,6 +257,13 @@ public class SpiderHost {
     //   结果与信封一律走 realOut（stderr 由宿主消费，既防管道写满也保留 SpiderLog 诊断）。
     PrintStream realOut = System.out;
     System.setOut(System.err);
+
+    // 多宿主隔离（JVM 侧兜底，老启动器也生效）：加固壳 `Init.init` 会把内层 jar 写死到
+    // `<spiderCacheDir>/files/aowu/woshinidie.jar(.tmp)`；原生桥/壳也会往
+    // `native/`、`native-patch/`、`java.io.tmpdir` 写固定文件名。多个宿主共享同一目录
+    // 会互相覆盖/删除 → 随机 `md5 mismatch` / `delete temp failed` / `InputStream == null`
+    // / `载荷桥未就绪` → 站点随机 init_failed。每个宿主进程用自己的子目录。
+    isolateHostDirs();
 
     // P0 探针：只验证 JRE / class 版本 / stubs / libs 可见性。
     // 必须排在 ensureHostProxy() 之前——探针不该顺手 bind 一个代理端口，
@@ -329,6 +397,7 @@ public class SpiderHost {
           String data = "";
           String errCode = null;
           Object sp = null;
+          long tCall = System.currentTimeMillis();
           try {
             sp = SpiderPool.acquire(env, fCls, fArgs);
             data = dispatchMethod(sp, fMethod, fArgs);
@@ -343,6 +412,10 @@ public class SpiderHost {
             // 复用实例（异常时丢弃：可能已被打断到不可用状态，下次重建更稳）
             if (sp != null) SpiderPool.release(fCls, fArgs, sp, !ok);
           }
+          // 单次调用耗时：详情慢时先看这里，区分「蜘蛛本身慢」还是前端/网络/池排队。
+          System.err.println("[jvm-call] " + fMethod + " " + (ok ? "ok" : "fail")
+              + " " + (System.currentTimeMillis() - tCall) + "ms"
+              + (fArgs.length > 0 ? " ext=" + fArgs[0] : ""));
           writeEnvelope(realOut, gson, fId, ok, data, errCode);
         }
       });
@@ -693,6 +766,151 @@ public class SpiderHost {
     }
   }
 
+  /** 诊断：用 AppV7 的 key 字段尝试解 NBY-XMYAES 令牌（MyCrypto.aesCbcDecrypt）。 */
+  private static String v7dec(Object sp, String token) throws Exception {
+    Object inner = innerSpider(sp);
+    if (inner == null) return "{\"err\":\"no inner spider\"}";
+    ClassLoader cl = inner.getClass().getClassLoader();
+    Class<?> cls = inner.getClass();
+    byte[] k1 = null;
+    byte[] k2 = null;
+    try { k1 = (byte[]) cls.getField("oO0o0O0O0o0o0oOo0o").get(inner); } catch (Throwable ignored) { }
+    try { k2 = (byte[]) cls.getField("o0o0oO0o0O0O0OoOo0").get(inner); } catch (Throwable ignored) { }
+    String s = token == null ? "" : token.trim();
+    if (s.startsWith("NBY-")) s = s.substring(4);
+    if (s.startsWith("XMYAES")) s = s.substring(6);
+    int bar = s.indexOf('|');
+    String ctHex = bar >= 0 ? s.substring(0, bar) : s;
+    String ivHex = bar >= 0 ? s.substring(bar + 1) : "";
+    byte[] ct = hexToBytes(ctHex);
+    byte[] iv = hexToBytes(ivHex);
+    StringBuilder sb = new StringBuilder(1024);
+    sb.append("{\"inner\":\"").append(escJson(cls.getName())).append('"');
+    sb.append(",\"k1\":\"").append(k1 == null ? "" : toHex(k1)).append('"');
+    sb.append(",\"k2\":\"").append(k2 == null ? "" : toHex(k2)).append('"');
+    sb.append(",\"ct\":\"").append(ct == null ? "" : toHex(ct)).append('"');
+    sb.append(",\"iv\":\"").append(iv == null ? "" : toHex(iv)).append('"');
+    String nonce = "";
+    try {
+      Class<?> nc = Class.forName("com.github.catvod.spider.merge.oOo0o0oO0O0O0oO0oO.oO0o0o0O0O0oOoOo0o", true, cl);
+      Object n = nc.getMethod("o0o0oO0o0O0O0OoOo0").invoke(null);
+      if (n != null) nonce = String.valueOf(n);
+    } catch (Throwable ignored) { }
+    sb.append(",\"nonce\":\"").append(escJson(nonce)).append('"');
+    sb.append(",\"tries\":[");
+    boolean first = true;
+    try {
+      Class<?> mc = Class.forName("com.github.catvod.spider.MyCrypto", true, cl);
+      Object rr = mc.getMethod("v7d", byte[].class, byte[].class, String.class, String.class, String.class)
+          .invoke(null, k1, k2, ctHex, ivHex, nonce);
+      System.err.println("[v7dec] v7d direct -> " + (rr instanceof byte[] ? ((byte[]) rr).length : rr));
+    } catch (Throwable t) {
+      System.err.println("[v7dec] v7d direct err: " + t);
+    }
+    if (ct != null && iv != null) {
+      first = appendAesTry(sb, first, cl, "aes(k1,iv)", ct, k1, iv);
+      first = appendAesTry(sb, first, cl, "aes(k2,iv)", ct, k2, iv);
+      first = appendAesTry(sb, first, cl, "aes(k1,zero)", ct, k1, new byte[16]);
+      first = appendAesTry(sb, first, cl, "aes(k2,zero)", ct, k2, new byte[16]);
+      // 站点真实的 v7d 自定义解密：两把 key + data 串 + IV/header + nonce。
+      String[] p2s = new String[] {
+          ctHex,
+          ctHex + "|" + ivHex,
+          "XMYAES" + ctHex + "|" + ivHex,
+          s,
+          token == null ? "" : token.trim(),
+          java.util.Base64.getEncoder().encodeToString(ct),
+          new String(ct, java.nio.charset.StandardCharsets.ISO_8859_1),
+      };
+      String[] p3s = new String[] { ivHex, nonce, "" };
+      String[] p4s = new String[] { nonce, ivHex, "" };
+      for (String p2 : p2s) {
+        for (String p3 : p3s) {
+          for (String p4 : p4s) {
+            first = appendV7dTry(sb, first, cl, k1, k2, p2, p3, p4);
+          }
+        }
+      }
+    }
+    sb.append("]}");
+    return sb.toString();
+  }
+
+  private static boolean appendAesTry(StringBuilder sb, boolean first, ClassLoader cl, String name,
+                                      byte[] data, byte[] key, byte[] iv) {
+    if (key == null || data == null || iv == null) return first;
+    try {
+      Class<?> mc = Class.forName("com.github.catvod.spider.MyCrypto", true, cl);
+      Object r = mc.getMethod("aesCbcDecrypt", byte[].class, byte[].class, byte[].class)
+          .invoke(null, data, key, iv);
+      if (!(r instanceof byte[])) return first;
+      byte[] out = (byte[]) r;
+      if (!first) sb.append(',');
+      sb.append("{\"name\":\"").append(name).append("\",\"len\":").append(out.length)
+          .append(",\"hex\":\"").append(toHex(out)).append('"')
+          .append(",\"text\":\"").append(escJson(printable(out))).append("\"}");
+      return false;
+    } catch (Throwable ignored) {
+      return first;
+    }
+  }
+
+  private static boolean appendV7dTry(StringBuilder sb, boolean first, ClassLoader cl,
+                                      byte[] k1, byte[] k2, String p2, String p3, String p4) {
+    try {
+      Class<?> mc = Class.forName("com.github.catvod.spider.MyCrypto", true, cl);
+      Object r = mc.getMethod("v7d", byte[].class, byte[].class, String.class, String.class, String.class)
+          .invoke(null, k1, k2, p2, p3, p4);
+      if (!(r instanceof byte[])) return first;
+      byte[] out = (byte[]) r;
+      if (!first) sb.append(',');
+      sb.append("{\"name\":\"v7d\",\"p2\":\"").append(escJson(printable(p2.getBytes())))
+          .append("\",\"p3\":\"").append(escJson(printable(p3.getBytes())))
+          .append("\",\"p4\":\"").append(escJson(printable(p4.getBytes())))
+          .append("\",\"len\":").append(out.length)
+          .append(",\"text\":\"").append(escJson(printable(out))).append("\"}");
+      return false;
+    } catch (Throwable t) {
+      if (first) {
+        sb.append("{\"name\":\"v7d-err\",\"err\":\"").append(escJson(String.valueOf(t))).append("\"}");
+        return false;
+      }
+      return first;
+    }
+  }
+
+  private static byte[] hexToBytes(String hex) {
+    if (hex == null || hex.isEmpty() || (hex.length() & 1) != 0) return null;
+    byte[] out = new byte[hex.length() / 2];
+    for (int i = 0; i < out.length; i++) {
+      int hi = Character.digit(hex.charAt(i * 2), 16);
+      int lo = Character.digit(hex.charAt(i * 2 + 1), 16);
+      if (hi < 0 || lo < 0) return null;
+      out[i] = (byte) ((hi << 4) | lo);
+    }
+    return out;
+  }
+
+  private static String toHex(byte[] data) {
+    if (data == null) return "";
+    StringBuilder sb = new StringBuilder(data.length * 2);
+    for (byte b : data) {
+      sb.append(Character.forDigit((b >> 4) & 0xf, 16));
+      sb.append(Character.forDigit(b & 0xf, 16));
+    }
+    return sb.toString();
+  }
+
+  private static String printable(byte[] data) {
+    if (data == null) return "";
+    StringBuilder sb = new StringBuilder(data.length);
+    for (byte b : data) {
+      int v = b & 0xff;
+      sb.append(v >= 32 && v < 127 ? (char) v : '.');
+    }
+    return sb.toString();
+  }
+
   /** 极简 JSON 字符串转义（诊断输出用，不引入额外依赖）。 */
   private static String escJson(Object v) {
     if (v == null) return "null";
@@ -889,6 +1107,30 @@ public class SpiderHost {
       catch (NoSuchMethodException ig) { }
       catch (Throwable ig) { System.err.println("[InitOrigin.init] " + ig); }
     } catch (ClassNotFoundException ig) { }
+
+    // 载荷上下文单例：不写死类名。Init.init(Context) 已经建好内层 DexClassLoader
+    // （Init.loader()）；BaseDexClassLoader 构造时已自动扫描并 init 它（AwInit / BwInit /
+    // 任意 `*Init`，只要提供 static init(Context)+context()）。这里再显式触发一次，
+    // 兼容「DexClassLoader 在旧路径提前建好」或加载器实现不同的情况。
+    if (!shellShim) {
+      try {
+        Class<?> ic = Class.forName("com.github.catvod.spider.Init", true, cl);
+        Object inner = ic.getMethod("loader").invoke(null);
+        if (inner instanceof ClassLoader) {
+          try {
+            inner.getClass().getMethod("ensurePayloadContext").invoke(inner);
+          } catch (NoSuchMethodException ig) {
+            // 非 BaseDexClassLoader（普通 jar）：没有上下文单例可初始化
+          } catch (Throwable ig) {
+            System.err.println("[payload-init] " + unwrap(ig));
+          }
+        }
+      } catch (ClassNotFoundException ig) {
+      } catch (NoSuchMethodException ig) {
+      } catch (Throwable ig) {
+        System.err.println("[payload-init] 触发失败: " + unwrap(ig));
+      }
+    }
 
     // 某第三方源壳 Rc 加密分支开关：merge.cn.yq 默认推翻为 true（HideUtils 占位）
     try {
@@ -1151,6 +1393,17 @@ public class SpiderHost {
           + "\",\"declaringLoader\":\"" + escJson(m.getDeclaringClass().getClassLoader())
           + "\",\"input\":\"" + escJson(url)
           + "\",\"token\":\"" + escJson(token) + "\"}";
+    }
+    if ("__v7dec__".equals(method)) {
+      return v7dec(sp, r.length > 0 ? r[0] : "");
+    }
+    if ("__o0o0__".equals(method)) {
+      Object inner = innerSpider(sp);
+      if (inner == null) return "{\"err\":\"no inner spider\"}";
+      Object out = inner.getClass()
+          .getMethod("o0OoO0oO0oOoO0O0oO", String.class, org.json.JSONObject.class)
+          .invoke(inner, r.length > 0 ? r[0] : "", new org.json.JSONObject());
+      return String.valueOf(out);
     }
     if ("homeContent".equals(method)) {
       return (String) sp.getClass().getMethod("homeContent", boolean.class).invoke(sp, true);

@@ -4,12 +4,17 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Enumeration;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -84,10 +89,15 @@ public class BaseDexClassLoader extends ClassLoader {
      */
     private final List<File> selfDirs = new ArrayList<File>();
     private final List<File> selfJars = new ArrayList<File>();
+    /** 原始 parent（外壳加载器）：用于反射取 `Init.context()`；构造后被 trim 成框架加载器。 */
+    private final ClassLoader shellParent;
+    /** 载荷上下文单例是否已初始化（避免重复扫描/重复 init）。 */
+    private volatile boolean payloadContextReady;
 
     public BaseDexClassLoader(String dexPath, File optimizedDirectory,
                               String librarySearchPath, ClassLoader parent) {
         super(trimShellParent(parent));
+        this.shellParent = parent;
         this.dexPath = dexPath == null ? "" : dexPath;
         this.optimizedDirectory = optimizedDirectory;
         this.librarySearchPath = librarySearchPath;
@@ -99,7 +109,7 @@ public class BaseDexClassLoader extends ClassLoader {
         // （壳通解）：把本加载器登记给原生桥 —— 壳的 native 会用 JNI 调用「解密 dex 里的
         //   真实蜘蛛类」的静态方法（实测 某第三方源：`InitOrigin.init(Context)`），而 unidbg 的反射代理按类名
         //   只在壳加载器里找 → CNFE。登记后桥的类工厂会兜底来这里找（原生桥不在时静默跳过）。
-        registerWithBridge(this.delegate);
+        registerWithBridge(this.delegate, parent);
     }
 
     /**
@@ -144,13 +154,160 @@ public class BaseDexClassLoader extends ClassLoader {
         }
     }
 
-    private static void registerWithBridge(ClassLoader loader) {
+    private void registerWithBridge(ClassLoader loader, ClassLoader shellLoader) {
         if (loader == null) return;
         try {
             Class<?> nb = Class.forName("com.winbox.nativebridge.NativeBridge");
             nb.getMethod("registerExtraLoader", ClassLoader.class).invoke(null, loader);
         } catch (Throwable ignored) {
             // 普通源（无原生桥）不影响
+        }
+        ensurePayloadContext();
+    }
+
+    /**
+     * 自动发现并初始化载荷的「上下文单例」——**不写死类名**。
+     *
+     * <p>不同加固壳的内层单例叫法不同（AwInit / InitOrigin / 以后可能叫 BwInit），但契约一致：
+     * <pre>
+     *   public static void init(android.content.Context)   // 或 Application
+     *   public static Context context()                     // 或 public static Context 字段
+     * </pre>
+     * 这里扫描载荷 jar/目录（只读 zip 条目名，不触发类初始化），按**签名**筛选，命中一个就调用
+     * `init(Context)`。这样新壳只要保持同样的上下文单例接口，就不需要改代码适配。
+     *
+     * <p>时机很重要：`Init.init(Context)` → `NativeAmns.getLoader` → 壳 native 解密 dex 并
+     * `new DexClassLoader` 之后，**同一次调用里**还会继续执行 `NativeAmns.<clinit>` / 载荷
+     * `merge.*` 的静态初始化；这些 clinit 会直接调上下文单例。必须在 DexClassLoader
+     * 构造完成时立即 init，不能等宿主 setupEnv 后面再补。
+     */
+    public void ensurePayloadContext() {
+        if (payloadContextReady) return;
+        Object ctx = shellContext(shellParent);
+        if (ctx == null) ctx = shellContext(this);
+        if (ctx == null) return;
+        for (String name : contextCandidates()) {
+            Class<?> c;
+            try {
+                c = Class.forName(name, false, this);
+            } catch (Throwable ignored) {
+                continue;
+            }
+            Method init = findContextInit(c);
+            if (init == null || !hasContextAccessor(c)) continue;
+            payloadContextReady = true;
+            try {
+                init.invoke(null, ctx);
+                System.err.println("[payload-init] " + name + ".init OK");
+            } catch (Throwable t) {
+                System.err.println("[payload-init] " + name + ".init 失败: " + t);
+            }
+            return; // 命中上下文单例即停止，不继续试其它类
+        }
+    }
+
+    /** 外壳 `Init.context()`（Application）；载荷自己的 Init 作为兜底。 */
+    private static Object shellContext(ClassLoader loader) {
+        if (loader == null) return null;
+        try {
+            Class<?> init = Class.forName("com.github.catvod.spider.Init", false, loader);
+            return init.getMethod("context").invoke(null);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /** static init(Context|Application) */
+    private static Method findContextInit(Class<?> c) {
+        try {
+            for (Method m : c.getDeclaredMethods()) {
+                if (!"init".equals(m.getName()) || !Modifier.isStatic(m.getModifiers())) continue;
+                Class<?>[] p = m.getParameterTypes();
+                if (p.length == 1
+                        && (p[0] == android.content.Context.class
+                            || p[0] == android.app.Application.class)) {
+                    return m;
+                }
+            }
+        } catch (Throwable ignored) {
+            // 参数类型缺类等：跳过
+        }
+        return null;
+    }
+
+    /** static Context context() 或 static Context/Application 字段 */
+    private static boolean hasContextAccessor(Class<?> c) {
+        try {
+            Method m = c.getDeclaredMethod("context");
+            if (Modifier.isStatic(m.getModifiers()) && m.getParameterTypes().length == 0
+                    && android.content.Context.class.isAssignableFrom(m.getReturnType())) {
+                return true;
+            }
+        } catch (Throwable ignored) {
+            // 没有 context()
+        }
+        try {
+            for (Field f : c.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())
+                        && android.content.Context.class.isAssignableFrom(f.getType())) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+            // 字段类型缺类等：跳过
+        }
+        return false;
+    }
+
+    /**
+     * 候选类名：已知的 AwInit/InitOrigin 放最前；其余扫描载荷里 simple name 含 init/context 的类。
+     * 只读 zip 条目/目录名，不 `Class.forName(..., true)`，不会提前触发 clinit。
+     */
+    private List<String> contextCandidates() {
+        LinkedHashSet<String> names = new LinkedHashSet<String>();
+        names.add("com.github.catvod.spider.AwInit");
+        names.add("com.github.catvod.spider.InitOrigin");
+        String prefix = "com/github/catvod/spider/";
+        for (File jar : new ArrayList<File>(selfJars)) {
+            try (ZipFile zf = new ZipFile(jar)) {
+                Enumeration<? extends ZipEntry> it = zf.entries();
+                while (it.hasMoreElements()) {
+                    String n = it.nextElement().getName();
+                    if (!n.startsWith(prefix) || !n.endsWith(".class") || n.indexOf('$') >= 0) continue;
+                    String simple = n.substring(prefix.length(), n.length() - 6);
+                    if (simple.indexOf('/') >= 0 || simple.equals("Init")) continue;
+                    String lower = simple.toLowerCase();
+                    if (lower.indexOf("init") < 0 && lower.indexOf("context") < 0) continue;
+                    names.add("com.github.catvod.spider." + simple);
+                }
+            } catch (Throwable ignored) {
+                // jar 读不了：跳过
+            }
+        }
+        for (File dir : new ArrayList<File>(selfDirs)) {
+            walkContextCandidates(dir, prefix, names);
+        }
+        return new ArrayList<String>(names);
+    }
+
+    private static void walkContextCandidates(File dir, String prefix, Set<String> out) {
+        File[] kids = dir.listFiles();
+        if (kids == null) return;
+        for (File f : kids) {
+            if (f.isDirectory()) {
+                walkContextCandidates(f, prefix, out);
+                continue;
+            }
+            String name = f.getName();
+            if (!name.endsWith(".class") || name.indexOf('$') >= 0) continue;
+            String rel = f.getPath().replace('\\', '/');
+            int idx = rel.indexOf(prefix);
+            if (idx < 0) continue;
+            String simple = rel.substring(idx + prefix.length(), rel.length() - 6);
+            if (simple.indexOf('/') >= 0) continue;
+            String lower = simple.toLowerCase();
+            if (lower.indexOf("init") < 0 && lower.indexOf("context") < 0) continue;
+            out.add("com.github.catvod.spider." + simple);
         }
     }
 

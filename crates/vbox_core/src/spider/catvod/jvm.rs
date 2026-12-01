@@ -368,11 +368,15 @@ fn invoke(cfg: &TvConfig, site: &Site, call: &Call, play: bool) -> Result<Value,
         match outcome {
             Ok(reply) => {
                 host_pool().record_call(reply.ok);
-                // 加固壳首次解密成功后：把 Java 侧导出的内层载荷自动安装成 payload，
-                // 并淘汰这只「还在走原生桥」的宿主 —— 下一次请求会以 shim 快路径重建。
-                if !play && slot.with(|process| process.harvest_payload()).is_some() {
+                // 加固壳首次解密成功后：把 Java 侧导出的内层载荷自动安装成 payload。
+                // 只有「载荷能走纯 Java shim（不含 native）」时才淘汰旧宿主，下一次请求
+                // 才会真正改走 shim 快路径。载荷含 native 时淘汰后仍要重新启 unidbg 原生桥，
+                // 反而丢掉已经热好的宿主 —— 实测「搜索后点详情」要等 1 分钟的主要来源。
+                if let Some(payload) = (!play).then(|| slot.with(|process| process.harvest_payload())).flatten() {
                     drop(lease);
-                    host_pool().evict(&key);
+                    if !vbox_jvm::shell::payload_needs_native(&payload) {
+                        host_pool().evict(&key);
+                    }
                     return reply.data_json().map_err(|e| map_err(site, e));
                 }
                 if std::env::var("VBOX_JVM_TRACE").is_ok() {
@@ -391,14 +395,18 @@ fn invoke(cfg: &TvConfig, site: &Site, call: &Call, play: bool) -> Result<Value,
             }
             Err(err) => {
                 host_pool().record_call(false);
-                let retryable = matches!(
-                    err,
-                    JvmError::Timeout { .. } | JvmError::Exit { .. } | JvmError::Protocol { .. }
-                );
+                // 详情/播放是用户直接等待的请求：超时后再自动重试一次只会把 1 次 30s
+                // 拖成 2 次（60s），且第二次通常还是同一个慢站。让用户手动刷新更可控。
+                let user_visible_slow = call.method == "detailContent" || call.method == "playerContent";
+                let retryable = match &err {
+                    JvmError::Timeout { .. } => !user_visible_slow,
+                    JvmError::Exit { .. } | JvmError::Protocol { .. } => true,
+                    _ => false,
+                };
                 // 进程退出/协议错 = 宿主已经不可用，必须淘汰重建；超时只放弃本次调用，
                 // **不整体淘汰**（池默认按 jar 共享，一个慢站不能连累同 jar 的其它站点）。
                 let must_evict = matches!(
-                    err,
+                    &err,
                     JvmError::Exit { .. } | JvmError::Protocol { .. }
                 );
                 // 先归还租约再淘汰，避免把正在使用的宿主拔掉。

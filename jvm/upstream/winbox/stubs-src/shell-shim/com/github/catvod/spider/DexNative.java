@@ -95,46 +95,32 @@ public class DexNative {
 
     private static boolean originInitialized;
 
-    /** 初始化真实实现的 InitOrigin（若有），把宿主 Application 塞进去。 */
+    /** 初始化真实实现的宿主上下文单例（兼容兜底）。 */
     private static void initOrigin(Object context) {
         if (context == null) return;
-        // VBox 本地补丁（2026-11-23）：不同加固壳的「宿主上下文单例」类名不同，一律按
-        //   `init(android.content.Context)` 反射初始化。实测：aowu 的内层实现用的是
-        //   `com.github.catvod.spider.AwInit`（其 merge.* 类的 <clinit> 会直接调
-        //   `AwInit.context().getFilesDir()`，不初始化就 NPE）；有的壳叫 `InitOrigin`。
-        java.util.List<String> names = new java.util.ArrayList<>();
-        names.add("com.github.catvod.spider.InitOrigin");
-        if (!"true".equalsIgnoreCase(System.getProperty("tvbox.shellShim.skipAwInit", "false"))) {
-            names.add("com.github.catvod.spider.AwInit");
-        }
-        for (String name : names) {
-            try {
-                Class<?> c = Class.forName(name, true, loader);
-                c.getMethod("init", android.content.Context.class).invoke(null, context);
-                log(name + ".init OK");
-            } catch (ClassNotFoundException ignored) {
-                // 该壳没有这个上下文单例（其它壳 / 普通 jar），无影响
-            } catch (Throwable t) {
-                // VBox 本地补丁（2026-11-23）：InvocationTargetException 的外层没有信息量，
-                //   把 cause 链整串打出来（调试 aowu 的 AwInit.init 失败时加）。
-                StringBuilder sb = new StringBuilder(name + ".init 失败: " + t);
-                Throwable c = t;
-                int depth = 0;
-                while (c != null && depth < 6) {
-                    c = (c instanceof java.lang.reflect.InvocationTargetException)
-                            ? ((java.lang.reflect.InvocationTargetException) c).getTargetException()
-                            : c.getCause();
-                    if (c != null) {
-                        sb.append("\n    cause[").append(depth).append("]: ").append(c);
-                    }
-                    depth++;
+        // 载荷里的上下文单例现在由 BaseDexClassLoader 构造时**按签名自动发现**并 init：
+        //   任意 `*Init`（AwInit / BwInit / …）只要提供 static init(Context)+context() 即可，
+        //   不需要在这里追加类名。这里只保留旧壳 InitOrigin 的兼容兜底。
+        try {
+            Class<?> c = Class.forName("com.github.catvod.spider.InitOrigin", true, loader);
+            c.getMethod("init", android.content.Context.class).invoke(null, context);
+            log("InitOrigin.init OK");
+        } catch (ClassNotFoundException ignored) {
+            // 普通 jar / 其它壳
+        } catch (Throwable t) {
+            StringBuilder sb = new StringBuilder("InitOrigin.init 失败: " + t);
+            Throwable c = t;
+            int depth = 0;
+            while (c != null && depth < 6) {
+                c = (c instanceof java.lang.reflect.InvocationTargetException)
+                        ? ((java.lang.reflect.InvocationTargetException) c).getTargetException()
+                        : c.getCause();
+                if (c != null) {
+                    sb.append("\n    cause[").append(depth).append("]: ").append(c);
                 }
-                log(sb.toString());
-                // 临时诊断：把 cause 的栈打全（定位 NoSuchFieldError 的引用点）。
-                Throwable root = t;
-                while (root.getCause() != null) root = root.getCause();
-                root.printStackTrace();
+                depth++;
             }
+            log(sb.toString());
         }
     }
 

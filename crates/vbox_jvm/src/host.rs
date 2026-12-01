@@ -21,7 +21,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::errors::{JvmError, Result};
 use crate::proto::Envelope;
@@ -340,6 +340,44 @@ fn payload_run_token() -> String {
     format!("{}-{}-{}", std::process::id(), millis, seq)
 }
 
+/// 每个 JVM 宿主独立的 work 子目录（native / native-patch / tmp / spider）：
+/// - 加固壳 `Init.init` 会写死 `<spiderCacheDir>/files/aowu/woshinidie.jar(.tmp)`；
+/// - 原生桥会在 `native/` 下落 `.awenso*`、解压 rootfs、登记载荷库；
+/// - 壳/蜘蛛也会往 `java.io.tmpdir` 写临时文件。
+/// 多宿主共享同一目录时，这些固定文件名会互相覆盖/删除，症状是随机
+/// `md5 mismatch` / `delete temp failed` / `InputStream == null` /
+/// `载荷桥未就绪或未登记方法`，最终表现为站点随机 `init_failed`。
+/// `runtime-dex` 仍共享（产物按内容寻址 + 原子改名，不需要隔离）。
+fn host_work_dir(work: &Path) -> std::io::Result<PathBuf> {
+    let root = work.join("hosts");
+    std::fs::create_dir_all(&root)?;
+    // 宿主是常驻的：只清理 24h 前的旧目录，避免误删仍在播放的宿主。
+    let now = SystemTime::now();
+    if let Ok(rd) = std::fs::read_dir(&root) {
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            if !name.to_string_lossy().starts_with("host-") {
+                continue;
+            }
+            let stale = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| now.duration_since(t).ok())
+                .map(|age| age > Duration::from_secs(24 * 60 * 60))
+                .unwrap_or(false);
+            if stale {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+    let dir = root.join(format!("host-{}", payload_run_token()));
+    for sub in ["native", "native-patch", "tmp", "spider"] {
+        std::fs::create_dir_all(dir.join(sub))?;
+    }
+    Ok(dir)
+}
+
 /// 把 jar 列表拼成宿主 `--serve` 的单个参数（`;` 分隔）。
 /// 选一个真的能写的宿主工作目录：缓存目录 → 系统临时目录 → 当前目录下的 `.vbox-jvm-work`。
 ///
@@ -489,7 +527,7 @@ impl HostProcess {
 
         // 蜘蛛（Push/PikPak 一类）会往 CWD 和 Context 目录写 cookie/缓存；给每个运行时
         // 一个固定工作目录，既不污染安装目录，也避免只读目录在 init 阶段直接失败。
-        let (work, spider_cache) = match opts.work_dir.clone() {
+        let (work, _spider_root) = match opts.work_dir.clone() {
             Some(dir) => {
                 let spider = dir.join("spider");
                 std::fs::create_dir_all(&spider).map_err(|e| {
@@ -510,6 +548,18 @@ impl HostProcess {
                 ))
             })?,
         };
+        // 每个宿主独立 native/patch/tmp/spider：加固壳与原生桥都写固定文件名，
+        // 共享目录会跨 JVM 互相覆盖/删除（详见 `host_work_dir` 注释）。
+        // 创建失败时沿用共享目录（JVM 侧 `isolateHostDirs` 还会再兜底一次），
+        // 不能让受限环境直接把整条 JVM 车道判死。
+        let host_root = match host_work_dir(&work) {
+            Ok(dir) => dir,
+            Err(e) => {
+                eprintln!("[jvm] 创建宿主独立工作目录失败，沿用共享目录（JVM 侧兜底）：{e}");
+                work.clone()
+            }
+        };
+        let spider_cache = host_root.join("spider");
         // 自动清理历史宿主在 work 目录累积的 native 库（.awenso*/.pvideo-load*）与内层载荷 jar。
         // 每宿主启动最多跑一次；规则/环境变量见 `crate::cleanup`。best-effort：任何失败都只提示
         // 一行，绝不阻断宿主启动。
@@ -569,21 +619,21 @@ impl HostProcess {
             }
         }
         // unidbg 通过 scijava nativelib 落地 native 库；受限环境下默认 java.io.tmpdir 不可写。
-        let _ = std::fs::create_dir_all(work.join("tmp"));
+        let _ = std::fs::create_dir_all(host_root.join("tmp"));
         args.insert(
             0,
-            format!("-Djava.io.tmpdir={}", work.join("tmp").to_string_lossy()),
+            format!("-Djava.io.tmpdir={}", host_root.join("tmp").to_string_lossy()),
         );
         args.insert(
             0,
-            format!("-Dtvbox.native.work={}", work.join("native").to_string_lossy()),
+            format!("-Dtvbox.native.work={}", host_root.join("native").to_string_lossy()),
         );
         // 加固壳 jar 内自带 ARM .so 时，SpiderHost 走「静态改写」路径（nativeJarOf →
         // prepareNativeBridge）；这条路径要求 tvbox.native.patch 指向可写目录，
         // 否则改写产物不生成、classpath 里没有覆盖目录 → 仍走原始 DexNative（加载 ARM .so 失败）。
         args.insert(
             0,
-            format!("-Dtvbox.native.patch={}", work.join("native-patch").to_string_lossy()),
+            format!("-Dtvbox.native.patch={}", host_root.join("native-patch").to_string_lossy()),
         );
         // 加固壳首次解密成功后：Java 侧（BaseDexClassLoader）把内层 jar 导出到
         // `<work>/inner-payload-*.jar`，Rust 侧 `harvest_payload()` 自动安装成

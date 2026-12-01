@@ -1,16 +1,16 @@
 {
-  "rev": "abff1ed67d7e",
-  "builtAt": "2026-11-30T09:56:55.694Z",
+  "rev": "8de70e31198f",
+  "builtAt": "2026-12-01T01:24:38.859Z",
   "release": 17,
   "javac": "javac 21.0.13",
   "stubs": {
-    "bytes": 405742,
-    "sha256": "88d937f696cc1131d2741108a36ade67233c49d1c2848153313fce497a4edb37",
-    "classes": 348
+    "bytes": 406501,
+    "sha256": "d59936e011e3dfa9517bd6f9ce5f2faa580a810f785675bce0bd41b6b4b8a236",
+    "classes": 347
   },
   "host": {
-    "bytes": 25879,
-    "sha256": "4015049614402b63316332a427d98610eb625aacc7a45a1f9264699645cdacf9",
+    "bytes": 29487,
+    "sha256": "247139805ec8bdf80e7cbb0ddc5f389417a20a7664d289700ffff1575cd85a46",
     "classes": 9
   },
   "libs": [
@@ -92,12 +92,12 @@
   ],
   "tools": {
     "bytes": 20731,
-    "sha256": "e2a132605f5451a122fdd92448416a96d4dac84549879f502ed754d050ca5897",
+    "sha256": "686bee1594c64498e14aed2559bca3727d5d0425c47c2aca87921f09241af51d",
     "classes": 13
   },
   "nativeBridge": {
     "bytes": 101142,
-    "sha256": "61b98910300a3318d47b93d8858aa1cfd1beacdc0a1bb335ab224153dd2f51c7",
+    "sha256": "13ea8e7eb5ea1514149f6da4b0e264204a8504a23cc0dbc9ca536cf7284c05ca",
     "classes": 42,
     "unidbg": [
       {
@@ -163,8 +163,8 @@
     ]
   },
   "shellShim": {
-    "bytes": 6340,
-    "sha256": "96680b2fd1e454cc6feac37d76ec34e2cb1c5452faa703c371c0b0ecf8082a14",
+    "bytes": 6170,
+    "sha256": "92bff5ef0689087635c08b1b88aa6f1a46ef9a8ab50803c3c7332e3a0e7d0528",
     "classes": 1
   }
 }
