@@ -21,13 +21,13 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use vbox_core::cloudsearch::{
+    CloudSearchSource, SearchPage, SearchProvider, SearchQuery, SortBy, SourceKind, SourceStatus,
     builtin_channels, builtin_sources_json,
     cache::DiskCache,
     kernel::SearchKernel,
-    manifest::{channels_from_manifest, verify_sources_manifest, MAX_MANIFEST_BYTES},
+    manifest::{MAX_MANIFEST_BYTES, channels_from_manifest, verify_sources_manifest},
     pansou::{CheckLinkItem, CheckLinkResult, PanSouSource},
     tg::TgKernelSource,
-    CloudSearchSource, SearchPage, SearchProvider, SearchQuery, SortBy, SourceKind, SourceStatus,
 };
 
 use crate::commands::AppState;
@@ -878,19 +878,12 @@ impl PansouEnv {
 fn run_quiet(program: &str, args: &[&str]) -> Option<String> {
     let mut command = std::process::Command::new(program);
     crate::hide_console(&mut command);
-    let output = command
-        .args(args)
-        .output()
-        .ok()?;
+    let output = command.args(args).output().ok()?;
     if !output.status.success() {
         return None;
     }
     let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if text.is_empty() {
-        None
-    } else {
-        Some(text)
-    }
+    if text.is_empty() { None } else { Some(text) }
 }
 
 /// 解析 `docker --version`（例如 `Docker version 27.3.1, build ...`）。
@@ -1107,9 +1100,11 @@ mod tests {
     fn source_set_rejects_unknown_kind_and_bad_url() {
         let state = CloudState::new(&state_dir("reject"));
         assert!(state.set_source("pd", None, None).is_err());
-        assert!(state
-            .set_source("pansou", Some("ftp://x".to_string()), None)
-            .is_err());
+        assert!(
+            state
+                .set_source("pansou", Some("ftp://x".to_string()), None)
+                .is_err()
+        );
     }
 
     #[test]
@@ -1118,9 +1113,11 @@ mod tests {
         let err = state.update_sources(None).expect_err("缺少 URL 应失败");
         assert!(err.contains("未配置频道清单地址"), "{err}");
         // 只配置 URL、没有公钥时，也应给出明确指引（且不访问网络）。
-        assert!(state
-            .set_sources_config(Some("http://127.0.0.1:9/manifest.json".to_string()), None)
-            .is_ok());
+        assert!(
+            state
+                .set_sources_config(Some("http://127.0.0.1:9/manifest.json".to_string()), None)
+                .is_ok()
+        );
         let err = state.update_sources(None).expect_err("缺少公钥应失败");
         assert!(err.contains("未配置频道清单公钥"), "{err}");
         // 非 http(s) 地址直接拒绝。

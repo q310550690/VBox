@@ -61,12 +61,7 @@ pub fn push(level: &str, text: impl Into<String>) {
 ///
 /// 给轮询 / 重试这类**会连续失败**的路径用（下载工作线程、HLS 分片重试…），
 /// 否则一条持续失败会在几秒内刷满 500 条环形缓冲，把有用的历史挤掉。
-pub fn push_throttled(
-    key: &'static str,
-    level: &str,
-    text: impl Into<String>,
-    interval: Duration,
-) {
+pub fn push_throttled(key: &'static str, level: &str, text: impl Into<String>, interval: Duration) {
     {
         let Ok(mut guard) = throttle_store().lock() else {
             return;
@@ -231,7 +226,13 @@ mod tests {
         }
         let recent = logs_recent(Some(MAX_LOGS));
         assert_eq!(recent.len(), MAX_LOGS);
-        assert!(recent.last().unwrap().text.ends_with(&format!("line {}", MAX_LOGS + 9)));
+        assert!(
+            recent
+                .last()
+                .unwrap()
+                .text
+                .ends_with(&format!("line {}", MAX_LOGS + 9))
+        );
         logs_clear();
     }
 

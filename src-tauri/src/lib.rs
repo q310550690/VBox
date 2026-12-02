@@ -82,6 +82,179 @@ fn maybe_run_sniff_probe(app: tauri::AppHandle) {
     });
 }
 
+/// `VBOX_TEST_VIDEO=/absolute/path.mp4`：打开最近一条观看历史对应的详情页，
+/// 再用内嵌播放器播这个文件。macOS 上是贴在播放洞里的 macvk 子窗口。
+///
+/// 文件不要放在 `target/` 根目录：`scripts/clean-artifacts.mjs` 会在每次 `tauri dev`
+/// 启动时把那里的杂项删掉。环境变量指向的文件不存在时，改用 `/tmp/vbox-test-playback.mp4`。
+#[cfg(debug_assertions)]
+fn schedule_test_video(app: tauri::AppHandle) {
+    let Ok(requested) = std::env::var("VBOX_TEST_VIDEO") else {
+        return;
+    };
+    let requested = requested.trim().to_string();
+    if requested.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        let path = if std::path::Path::new(&requested).is_file() {
+            requested
+        } else {
+            let fallback = "/tmp/vbox-test-playback.mp4".to_string();
+            if std::path::Path::new(&fallback).is_file() {
+                eprintln!("[vbox] 测试视频不在 {requested}，改用 {fallback}");
+                fallback
+            } else {
+                eprintln!("[vbox] 测试视频不存在: {requested}");
+                return;
+            }
+        };
+        eprintln!("[vbox] 测试视频: {path}");
+        open_last_detail(&app);
+        // 详情页会自己起播上次的片子。等窗格挂上之后再换成测试文件，并在被盖掉时重试。
+        std::thread::sleep(std::time::Duration::from_millis(4000));
+        for attempt in 1..=8 {
+            if test_video_holding(&app, &path) {
+                std::thread::sleep(std::time::Duration::from_millis(3000));
+                if test_video_holding(&app, &path) {
+                    if let Some(state) = test_snapshot(&app) {
+                        let player = app.state::<player::PlayerHub>().player();
+                        let hint = player
+                            .as_ref()
+                            .and_then(|player| player.property_string("target-colorspace-hint"))
+                            .unwrap_or_default();
+                        let context = player
+                            .as_ref()
+                            .and_then(|player| player.property_string("current-gpu-context"))
+                            .filter(|value| !value.is_empty())
+                            .or_else(|| {
+                                player
+                                    .as_ref()
+                                    .and_then(|player| player.property_string("gpu-context"))
+                            })
+                            .unwrap_or_default();
+                        eprintln!(
+                            "[vbox] 测试视频已在详情页内嵌播放 status={} size={}x{} dur={:.1}s ready={} hwdec={} gamma={} primaries={} peak={:.2} hint={} context={}",
+                            state.status,
+                            state.width,
+                            state.height,
+                            state.duration_sec,
+                            state.video_ready,
+                            if state.hwdec_current.is_empty() {
+                                "未知"
+                            } else {
+                                state.hwdec_current.as_str()
+                            },
+                            if state.video_gamma.is_empty() {
+                                "未知"
+                            } else {
+                                state.video_gamma.as_str()
+                            },
+                            if state.video_primaries.is_empty() {
+                                "未知"
+                            } else {
+                                state.video_primaries.as_str()
+                            },
+                            state.video_sig_peak,
+                            if hint.is_empty() {
+                                "未知"
+                            } else {
+                                hint.as_str()
+                            },
+                            if context.is_empty() {
+                                "未知"
+                            } else {
+                                context.as_str()
+                            },
+                        );
+                    }
+                    return;
+                }
+            }
+            let result = tauri::async_runtime::block_on(player::player_open(
+                app.clone(),
+                path.clone(),
+                None,
+                Some(0.0),
+                None,
+                Some(true),
+            ));
+            if let Err(err) = result {
+                eprintln!("[vbox] 测试视频第 {attempt} 次打开失败: {err}");
+            } else if let Some(player) = app.state::<player::PlayerHub>().player() {
+                if let Err(err) = player.set_loop_file(true) {
+                    eprintln!("[vbox] 测试视频循环播放设置失败: {err}");
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2000));
+        }
+        if let Some(state) = test_snapshot(&app) {
+            eprintln!(
+                "[vbox] 测试视频没有留在详情页 status={} size={}x{} url={} error={}",
+                state.status, state.width, state.height, state.url, state.error
+            );
+        } else {
+            eprintln!("[vbox] 测试视频没有在详情页内嵌播放器里出画");
+        }
+    });
+}
+
+#[cfg(debug_assertions)]
+fn test_snapshot(app: &tauri::AppHandle) -> Option<vbox_player::PlayerSnapshot> {
+    app.state::<player::PlayerHub>()
+        .player()
+        .map(|player| player.snapshot())
+}
+
+#[cfg(debug_assertions)]
+fn test_video_holding(app: &tauri::AppHandle, path: &str) -> bool {
+    let Some(state) = test_snapshot(app) else {
+        return false;
+    };
+    let file_name = std::path::Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(path);
+    matches!(state.status.as_str(), "playing" | "paused" | "buffering")
+        && state.width > 0
+        && state.video_ready
+        && state.error.is_empty()
+        && state.url.contains(file_name)
+}
+
+/// 切到最近一条观看历史的详情页，让测试画面落在详情页播放器窗格里。
+#[cfg(debug_assertions)]
+fn open_last_detail(app: &tauri::AppHandle) {
+    let item = app
+        .try_state::<history::HistoryStore>()
+        .and_then(|store| store.list().ok())
+        .and_then(|items| items.into_iter().next());
+    let Some(item) = item else {
+        eprintln!("[vbox] 没有观看历史，测试视频仍在主窗口内嵌播放，但详情页窗格可能还没挂上");
+        return;
+    };
+    if item.site_key.is_empty() || item.id.is_empty() {
+        return;
+    }
+    let site = serde_json::to_string(&item.site_key).unwrap_or_else(|_| "\"\"".to_string());
+    let id = serde_json::to_string(&item.id).unwrap_or_else(|_| "\"\"".to_string());
+    let script = format!(
+        "window.location.hash = '#/history/detail/' + encodeURIComponent({site}) + '/' + encodeURIComponent({id})"
+    );
+    let Some(window) = app.get_webview_window("main") else {
+        eprintln!("[vbox] 主窗口还没创建，无法打开详情页");
+        return;
+    };
+    match window.eval(&script) {
+        Ok(()) => eprintln!(
+            "[vbox] 已打开详情页: {}（{} / {}）",
+            item.name, item.site_key, item.id
+        ),
+        Err(err) => eprintln!("[vbox] 打开详情页失败: {err}"),
+    }
+}
+
 pub fn run() {
     let player_hub = player::PlayerHub::default();
 
@@ -100,14 +273,6 @@ pub fn run() {
             let _ = std::fs::create_dir_all(&data_dir);
             // drpy 运行缓存落在应用数据目录：沙箱 / 只读 HOME 下系统临时目录不可写。
             vbox_core::node::set_drpy_root(Some(data_dir.join("drpy")));
-
-            // macOS 视频输出（方案 2）：在 contentView 底部挂专用 CAMetalLayer 视图，
-            // player_open 会把它作为 mpv 的 wid。失败只记日志：播放仍会退回旧的
-            // ns_view 兜底，保证音频与播放状态可用，不会整条链路起不来。
-            #[cfg(target_os = "macos")]
-            if let Err(err) = macos_video::install(app.handle()) {
-                logs::push("error", format!("macOS 视频视图创建失败：{err}"));
-            }
 
             let state = commands::AppState::new(data_dir.clone());
 
@@ -208,6 +373,10 @@ pub fn run() {
 
             #[cfg(debug_assertions)]
             maybe_run_sniff_probe(app.handle().clone());
+
+            // 调试用：VBOX_TEST_VIDEO=/path/to.mp4 时打开最近的详情页并内嵌播放该文件。
+            #[cfg(debug_assertions)]
+            schedule_test_video(app.handle().clone());
 
             // 调试用：启动即打开独立日志窗口（VBOX_LOG_WINDOW_PROBE=1）
             #[cfg(debug_assertions)]
@@ -374,6 +543,8 @@ pub fn run() {
             subtitle_online::subtitle_download,
             player::player_set_rect,
             player::player_set_visible,
+            player::player_set_chrome_overlay,
+            player::player_drag_window,
             player::player_state,
             player_host::player_stage_state,
             player_host::player_window_set_mode,
@@ -438,7 +609,7 @@ pub fn run() {
             site_ui::site_ui_fill,
             site_ui::site_ui_submit,
             site_ui::site_ui_close,
-    site_ui::site_ui_dismiss,
+            site_ui::site_ui_dismiss,
         ])
         .build(tauri::generate_context!())
         .expect("启动 VBox 失败")

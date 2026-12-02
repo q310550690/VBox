@@ -180,7 +180,6 @@ const {
   controlsVisible,
   hideCursor,
   toggleFullscreen,
-  toggleMini,
   togglePip,
   syncStageMode,
   flashControls,
@@ -188,7 +187,6 @@ const {
   onLeave,
   onPanelToggle,
   onSurfaceClick,
-  onSurfacePointerDown,
   onOverlayClick,
   onOverlayDblClick,
   prepareRelease,
@@ -381,7 +379,7 @@ defineExpose({
   getState: (): PlayerState => playerState.value,
   /** 释放前卸载（撤下原生视频 + 停 rect 同步 + 等两帧） */
   prepareRelease,
-  /** 从后端同步形态（打开即为小窗时让控制条显示「放大窗口」） */
+  /** 从后端同步形态（打开即为小窗时，控制条用「收回内嵌」） */
   syncStageMode,
 })
 </script>
@@ -416,7 +414,6 @@ defineExpose({
       :detached="detached"
       @stage="onStage"
       @surface-click="onSurfaceClick"
-      @pointer-down="onSurfacePointerDown"
       @close-window="emit('close-window')"
     >
       <!-- 顶部条 / 控制条 / 状态浮层：唯一一份。
@@ -490,7 +487,6 @@ defineExpose({
         @toggle-plugin="onTogglePlugin"
         @select-plugin-preset="onSelectPluginPreset"
         @rate="onRate"
-        @toggle-mini="toggleMini"
         @fullscreen="toggleFullscreen"
         @pop-out="emit('pop-out')"
         @pop-in="emit('close-window')"

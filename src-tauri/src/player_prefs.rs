@@ -332,16 +332,17 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "vbox-prefs-test-{}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0),
-            seq
-        ))
-        .join(tag);
+        let dir = std::env::temp_dir()
+            .join(format!(
+                "vbox-prefs-test-{}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0),
+                seq
+            ))
+            .join(tag);
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -470,11 +471,7 @@ mod tests {
         assert_eq!(again.volume, 100.0);
 
         // 旧文件里非 80 的音量视为用户主动设置，迁移时保留。
-        std::fs::write(
-            store.path(),
-            r#"{"hwdec":"no","volume":42.0,"rate":1.5}"#,
-        )
-        .unwrap();
+        std::fs::write(store.path(), r#"{"hwdec":"no","volume":42.0,"rate":1.5}"#).unwrap();
         let kept = store.load();
         assert_eq!(kept.volume, 42.0);
         assert_eq!(kept.hwdec, "no");

@@ -9,8 +9,8 @@
 //!   （libmpv 的 handle 是线程安全的），因此不需要每条命令都排队；
 //! - 上层通过 `StateCallback` 拿到 5Hz 的状态快照（位置/时长/暂停/缓冲/错误…）。
 
-use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::ffi::{c_int, c_void};
+use std::sync::atomic::{AtomicBool, AtomicI8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -207,6 +207,12 @@ pub struct Player {
     stop: Arc<AtomicBool>,
     event_thread: Option<JoinHandle<()>>,
     callback: Option<StateCallback>,
+    /// macOS 内嵌：`vo=gpu-next` + `macvk`，由宿主把 mpv 窗口收成子窗口。
+    wants_hosted_window: bool,
+    /// `target-colorspace-hint` 上次写成功的值。-1 = 还没写过，0 = no，1 = yes。
+    colorspace_hint: AtomicI8,
+    /// 销毁 mpv 核心之前调用（释放渲染上下文）。只在 Drop 里取走一次。
+    embedded_cleanup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 // libmpv handle 本身线程安全；这里由 `Player` 统一持有，命令线程只调用 libmpv 函数。
@@ -236,8 +242,10 @@ impl Player {
             return Err(PlayerError::Api("mpv_create 失败".into()));
         }
 
-        // 选项：无内置 OSD/OSC（控制条由前端绘制）、idle 常驻
-        let defaults: [(&str, &str); 16] = [
+        // 选项：无内置 OSD/OSC（控制条由前端绘制）、idle 常驻。
+        // 视频输出按平台分开设：Windows 用 wid + d3d11；macOS 新版 mpv 没有 cocoa wid，
+        // 内嵌改走 gpu-next + macvk，由宿主把 mpv 自己的窗口收成子窗口。
+        let defaults: [(&str, &str); 12] = [
             ("idle", "yes"),
             ("keep-open", "no"),
             // 交接时按精确时间定位；点播源的 seek 精度直接影响「从内嵌切到弹窗」的观感。
@@ -249,19 +257,20 @@ impl Player {
             ("input-vo-keyboard", "no"),
             ("terminal", "no"),
             ("config", "no"),
-            // HDR / 杜比视界输出：libplacebo 的 gpu-next 才能解析 HDR10/HLG 元数据与
-            // 杜比视界 RPU；target-colorspace-hint 让 Windows 11 HDR 显示器直接按 HDR 输出。
-            // 老版本 mpv 不认识某个选项时 set_option 会失败，这里统一忽略、退回默认 vo。
-            ("vo", "gpu-next"),
-            ("gpu-api", "d3d11"),
-            ("target-colorspace-hint", "yes"),
-            ("hdr-compute-peak", "yes"),
             ("audio-client-name", "VBox"),
-            ("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"),
+            (
+                "user-agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36",
+            ),
         ];
         for (name, value) in defaults {
             // 个别选项在旧版 mpv 上可能不存在，忽略失败即可
             let _ = api.set_option(handle, name, value);
+        }
+        let wants_hosted_window = cfg!(target_os = "macos") && target.handle != 0;
+        if let Err(err) = apply_video_output(&api, handle, &target, wants_hosted_window) {
+            unsafe { (api.terminate_destroy)(handle) };
+            return Err(err);
         }
         // 影视源常见自签名证书 / 代理劫持 / 过期证书（TVBox 的 okhttp 同样放行）：
         // 关闭 TLS 校验，否则分片会全部握手失败（表现为一直缓冲、拿不到时长）
@@ -286,10 +295,7 @@ impl Player {
             // 不阻断创建：部分旧版 mpv 不认识某些白名单值，mpv 会按默认策略解码
             eprintln!("[vbox][player] 初始化 hwdec={hwdec} 失败（回退 mpv 默认）：{err}");
         }
-        if target.handle != 0 {
-            let _ = api.set_option(handle, "wid", &target.handle.to_string());
-            let _ = api.set_option(handle, "force-window", "yes");
-        }
+        // macOS 内嵌不设 wid：见 apply_video_output。Windows 在那里绑定 HWND。
 
         let rc = unsafe { (api.initialize)(handle) };
         if rc < 0 {
@@ -341,7 +347,113 @@ impl Player {
             stop,
             event_thread: Some(event_thread),
             callback,
+            wants_hosted_window,
+            colorspace_hint: AtomicI8::new(-1),
+            embedded_cleanup: Mutex::new(None),
         })
+    }
+
+    /// macOS 内嵌：mpv 用 macvk 自己建窗口，宿主负责把它收成子窗口。
+    pub fn wants_hosted_window(&self) -> bool {
+        self.wants_hosted_window
+    }
+
+    pub fn render_api(&self) -> Option<crate::ffi::RenderApi> {
+        self.api.render
+    }
+
+    /// 在**已经 current 的 OpenGL 上下文**上创建 libmpv 渲染器，并挂上出帧回调。
+    ///
+    /// 调用方必须在创建该上下文的线程（macOS 主线程）上调用。返回的上下文要在
+    /// `terminate_destroy` 之前释放，通常通过 [`Player::set_embedded_cleanup`]。
+    pub fn create_opengl_render(
+        &self,
+        get_proc: crate::ffi::RenderGetProcFn,
+        update: crate::ffi::RenderUpdateFn,
+        update_ctx: *mut c_void,
+    ) -> Result<*mut c_void, PlayerError> {
+        let render = self
+            .api
+            .render
+            .ok_or_else(|| PlayerError::Api("libmpv 缺少渲染接口，无法内嵌播放".into()))?;
+        let api_type = c"opengl";
+        let mut gl_init = crate::ffi::MpvOpenglInitParams {
+            get_proc_address: Some(get_proc),
+            get_proc_address_ctx: std::ptr::null_mut(),
+        };
+        let mut params = [
+            crate::ffi::MpvRenderParam {
+                param_type: crate::ffi::MPV_RENDER_PARAM_API_TYPE,
+                data: api_type.as_ptr() as *mut c_void,
+            },
+            crate::ffi::MpvRenderParam {
+                param_type: crate::ffi::MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
+                data: &mut gl_init as *mut _ as *mut c_void,
+            },
+            crate::ffi::MpvRenderParam {
+                param_type: 0,
+                data: std::ptr::null_mut(),
+            },
+        ];
+        let mut ctx = std::ptr::null_mut();
+        let rc = unsafe { (render.create)(&mut ctx, self.handle, params.as_mut_ptr()) };
+        if rc < 0 || ctx.is_null() {
+            return Err(PlayerError::Api(format!(
+                "创建 libmpv OpenGL 渲染上下文失败: {}",
+                self.api.error_text(rc)
+            )));
+        }
+        unsafe { (render.set_update)(ctx, Some(update), update_ctx) };
+        Ok(ctx)
+    }
+
+    /// 把一帧画进当前 OpenGL 默认帧缓冲。必须在渲染上下文所属线程上调用。
+    pub fn render_opengl_frame(
+        render: crate::ffi::RenderContextRenderFn,
+        ctx: *mut c_void,
+        width: i32,
+        height: i32,
+    ) -> Result<(), PlayerError> {
+        if ctx.is_null() || width < 1 || height < 1 {
+            return Ok(());
+        }
+        let mut flip: c_int = 1;
+        let mut fbo = crate::ffi::MpvOpenglFbo {
+            fbo: 0,
+            w: width,
+            h: height,
+            internal_format: 0,
+        };
+        let mut params = [
+            crate::ffi::MpvRenderParam {
+                param_type: crate::ffi::MPV_RENDER_PARAM_OPENGL_FBO,
+                data: &mut fbo as *mut _ as *mut c_void,
+            },
+            crate::ffi::MpvRenderParam {
+                param_type: crate::ffi::MPV_RENDER_PARAM_FLIP_Y,
+                data: &mut flip as *mut _ as *mut c_void,
+            },
+            crate::ffi::MpvRenderParam {
+                param_type: 0,
+                data: std::ptr::null_mut(),
+            },
+        ];
+        let rc = unsafe { render(ctx, params.as_mut_ptr()) };
+        if rc < 0 {
+            Err(PlayerError::Api(format!(
+                "mpv_render_context_render 失败: {rc}"
+            )))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// 注册销毁前回调（释放 OpenGL 渲染上下文）。后注册的覆盖旧的，旧回调会被直接丢掉。
+    pub fn set_embedded_cleanup(&self, cleanup: impl FnOnce() + Send + 'static) {
+        *self
+            .embedded_cleanup
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some(Box::new(cleanup));
     }
 
     /// 打开媒体地址（m3u8/mp4）。`headers` 会作为 `http-header-fields` 透传给请求。
@@ -406,10 +518,7 @@ impl Player {
 
     /// 切换播放/暂停，返回切换后是否处于暂停态。
     pub fn toggle_pause(&self) -> Result<bool, PlayerError> {
-        let paused = self
-            .api
-            .get_flag(self.handle, "pause")
-            .unwrap_or(false);
+        let paused = self.api.get_flag(self.handle, "pause").unwrap_or(false);
         let next = !paused;
         self.api
             .set_property(self.handle, "pause", if next { "yes" } else { "no" })?;
@@ -417,13 +526,17 @@ impl Player {
     }
 
     pub fn seek(&self, sec: f64) -> Result<(), PlayerError> {
-        self.api
-            .command(self.handle, &["seek", &format!("{sec:.3}"), "absolute", "exact"])
+        self.api.command(
+            self.handle,
+            &["seek", &format!("{sec:.3}"), "absolute", "exact"],
+        )
     }
 
     pub fn seek_relative(&self, delta_sec: f64) -> Result<(), PlayerError> {
-        self.api
-            .command(self.handle, &["seek", &format!("{delta_sec:.3}"), "relative"])
+        self.api.command(
+            self.handle,
+            &["seek", &format!("{delta_sec:.3}"), "relative"],
+        )
     }
 
     pub fn set_volume(&self, volume: f64) -> Result<(), PlayerError> {
@@ -437,6 +550,13 @@ impl Player {
             .set_property(self.handle, "mute", if muted { "yes" } else { "no" })
     }
 
+    /// 单文件循环。`loop-file=inf` 只影响之后的播完行为，不重新加载当前文件。
+    pub fn set_loop_file(&self, enabled: bool) -> Result<(), PlayerError> {
+        self.api
+            .set_property(self.handle, "loop-file", if enabled { "inf" } else { "no" })
+            .map(|_| ())
+    }
+
     /// 把视频输出限制在窗口内的一个子矩形（0..1 比例），用于把画面只画在播放器窗格里。
     ///
     /// 依赖 mpv 的 ideo-margin-ratio-left/top/right/bottom（运行时属性，可随时改）。
@@ -447,9 +567,9 @@ impl Player {
             ("video-margin-ratio-right", right),
             ("video-margin-ratio-bottom", bottom),
         ] {
-            let _ = self
-                .api
-                .set_property(self.handle, name, &format!("{:.6}", value.clamp(0.0, 1.0)));
+            let _ =
+                self.api
+                    .set_property(self.handle, name, &format!("{:.6}", value.clamp(0.0, 1.0)));
         }
     }
 
@@ -467,10 +587,7 @@ impl Player {
         if dir.trim().is_empty() {
             return;
         }
-        for (name, value) in [
-            ("cache-dir", dir.as_str()),
-            ("cache-on-disk", "no"),
-        ] {
+        for (name, value) in [("cache-dir", dir.as_str()), ("cache-on-disk", "no")] {
             if self.api.set_option(self.handle, name, value).is_err() {
                 let _ = self.api.set_property(self.handle, name, value);
             }
@@ -508,6 +625,29 @@ impl Player {
         self.api.set_property(self.handle, "hwdec", value)
     }
 
+    /// 开关 macOS EDR 提示。SDR 必须保持关闭，否则交换链会走 BT.709 2.4 伽马。
+    ///
+    /// 返回 `true` 表示这次真正写进去了。重复写同一个值不再打到 mpv。
+    pub fn set_colorspace_hint(&self, enabled: bool) -> bool {
+        if !self.wants_hosted_window {
+            return false;
+        }
+        let next = i8::from(enabled);
+        if self.colorspace_hint.load(Ordering::Relaxed) == next {
+            return false;
+        }
+        let value = if enabled { "yes" } else { "no" };
+        if self
+            .api
+            .set_property(self.handle, "target-colorspace-hint", value)
+            .is_err()
+        {
+            return false;
+        }
+        self.colorspace_hint.store(next, Ordering::Relaxed);
+        true
+    }
+
     /// 设置用户着色器链（mpv `glsl-shaders`，例如 Anime4K 超分）。
     ///
     /// - 传空切片表示关闭全部用户着色器（属性设为空串即清空列表）；
@@ -521,8 +661,7 @@ impl Player {
             .map(|path| escape_path_list_item(path, split))
             .collect::<Vec<_>>()
             .join(&split.to_string());
-        self.api
-            .set_property(self.handle, "glsl-shaders", &joined)
+        self.api.set_property(self.handle, "glsl-shaders", &joined)
     }
 
     /// 设置视频滤镜链（mpv `vf`，空串清空）。
@@ -595,10 +734,7 @@ impl Player {
 
     /// 当前状态快照。
     pub fn snapshot(&self) -> PlayerSnapshot {
-        self.snapshot
-            .lock()
-            .map(|s| s.clone())
-            .unwrap_or_default()
+        self.snapshot.lock().map(|s| s.clone()).unwrap_or_default()
     }
 
     /// 媒体是否已加载（供上层判断是否显示视频窗口）。
@@ -647,6 +783,11 @@ impl Player {
         self.api.get_double(self.handle, name)
     }
 
+    /// 读取任意整数属性（macOS 上 `window-id` 是 mpv 的 `NSWindow` 指针）。
+    pub fn property_i64(&self, name: &str) -> Option<i64> {
+        self.api.get_i64(self.handle, name)
+    }
+
     fn lock_inner(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -679,7 +820,78 @@ impl Drop for Player {
         if let Some(thread) = self.event_thread.take() {
             let _ = thread.join();
         }
+        // 渲染上下文必须在 mpv 核心销毁之前释放（macOS 上还要回到 OpenGL 线程）。
+        if let Some(cleanup) = self
+            .embedded_cleanup
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take()
+        {
+            cleanup();
+        }
         unsafe { (self.api.terminate_destroy)(self.handle) };
+    }
+}
+
+/// 平台视频输出。
+///
+/// - Windows：`vo=gpu-next` + D3D11，非 0 句柄当作 HWND `wid` 嵌进窗口。
+/// - macOS 内嵌（句柄非 0）：`vo=gpu-next` + Vulkan `macvk`。不设 `wid`
+///   （stock mpv 的 macvk 不接受宿主图层）。窗口由宿主收成子窗口。
+///   `target-colorspace-hint` 先关着，等片源确认是 PQ/HLG 再打开。
+/// - macOS 无窗口（单测）：`vo=null`，避免 gpu 后端弹出窗口。
+/// - 其它平台保持原来的 gpu-next 选项。
+fn apply_video_output(
+    api: &crate::ffi::MpvApi,
+    handle: *mut c_void,
+    target: &RenderTarget,
+    hosted_window: bool,
+) -> Result<(), PlayerError> {
+    if hosted_window {
+        api.set_option(handle, "vo", "gpu-next")?;
+        api.set_option(handle, "gpu-api", "vulkan")?;
+        api.set_option(handle, "gpu-context", "macvk")?;
+        for (name, value) in [
+            ("force-window", "yes"),
+            ("border", "no"),
+            ("keepaspect-window", "no"),
+            ("auto-window-resize", "no"),
+            ("focus-on", "never"),
+            ("ontop", "no"),
+            // SDR 不能开。HDR 由播放中的 `set_colorspace_hint` 按 gamma 打开。
+            ("target-colorspace-hint", "no"),
+            ("hdr-compute-peak", "yes"),
+            // 窗口一出来先放到屏幕外，宿主摆到播放洞之前不会闪在桌面中央。
+            ("geometry", "160x90+12000+12000"),
+            ("title", "VBox"),
+        ] {
+            let _ = api.set_option(handle, name, value);
+        }
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = target;
+        let _ = api.set_option(handle, "vo", "null");
+        return Ok(());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        for (name, value) in [
+            ("vo", "gpu-next"),
+            ("gpu-api", "d3d11"),
+            // HDR / 杜比视界：libplacebo 的 gpu-next 才能解析 HDR10/HLG 与杜比视界 RPU。
+            // 老版本 mpv 不认识某个选项时 set_option 会失败，忽略后回退默认 vo。
+            ("target-colorspace-hint", "yes"),
+            ("hdr-compute-peak", "yes"),
+        ] {
+            let _ = api.set_option(handle, name, value);
+        }
+        if target.handle != 0 {
+            let _ = api.set_option(handle, "wid", &target.handle.to_string());
+            let _ = api.set_option(handle, "force-window", "yes");
+        }
+        Ok(())
     }
 }
 
@@ -753,7 +965,8 @@ fn event_loop(
                         drop(guard);
                         ready.ended();
                     } else if reason == ffi::MPV_END_FILE_REASON_ERROR {
-                        let message = describe_end_file_error(event.error, &api.error_text(event.error));
+                        let message =
+                            describe_end_file_error(event.error, &api.error_text(event.error));
                         guard.error = format!("播放失败: {message}");
                         eprintln!(
                             "[vbox][player] end-file reason={reason} error={} ({message})",
@@ -762,7 +975,10 @@ fn event_loop(
                         drop(guard);
                         ready.fail(format!("播放失败: {message}"));
                     } else {
-                        eprintln!("[vbox][player] end-file reason={reason} error={}", event.error);
+                        eprintln!(
+                            "[vbox][player] end-file reason={reason} error={}",
+                            event.error
+                        );
                     }
                 }
                 _ => {}
@@ -799,9 +1015,7 @@ fn build_snapshot(api: &MpvApi, handle: *mut c_void, inner: &Arc<Mutex<Inner>>) 
         )
     };
     let paused = api.get_flag(handle, "pause").unwrap_or(false);
-    let buffering = api
-        .get_flag(handle, "paused-for-cache")
-        .unwrap_or(false);
+    let buffering = api.get_flag(handle, "paused-for-cache").unwrap_or(false);
     let position = api.get_double(handle, "time-pos").unwrap_or(0.0).max(0.0);
     let duration = api.get_double(handle, "duration").unwrap_or(0.0).max(0.0);
     // 兜底：某些 HLS 源不会补发 FILE_LOADED / 事件线程启动晚了一拍；
@@ -913,7 +1127,7 @@ fn enumerate_tracks(
                 subtitle_tracks,
                 active_audio_id,
                 active_subtitle_id,
-            )
+            );
         }
     };
     // 异常源可能返回离谱的 count，做个上限兜底避免长时间循环。
@@ -1003,11 +1217,7 @@ fn escape_path_list_item(path: &str, split: char) -> String {
 /// 轨道 id 归一：空串按 `"no"`（关闭）处理。
 fn normalize_track_id(id: &str) -> &str {
     let trimmed = id.trim();
-    if trimmed.is_empty() {
-        "no"
-    } else {
-        trimmed
-    }
+    if trimmed.is_empty() { "no" } else { trimmed }
 }
 
 /// 校验外挂字幕路径：必须非空且是已存在的普通文件。
@@ -1294,20 +1504,33 @@ mod tests {
         let first = dir.join("first.glsl");
         let second = dir.join("second.glsl");
         for path in [&first, &second] {
-            std::fs::write(path, "//!HOOK MAIN\nvec4 hook(){return HOOKED_tex(HOOKED_pos);}\n")
-                .expect("写入临时着色器失败");
+            std::fs::write(
+                path,
+                "//!HOOK MAIN\nvec4 hook(){return HOOKED_tex(HOOKED_pos);}\n",
+            )
+            .expect("写入临时着色器失败");
         }
 
         let paths = vec![
             first.to_string_lossy().into_owned(),
             second.to_string_lossy().into_owned(),
         ];
-        player.set_glsl_shaders(&paths).expect("设置 glsl-shaders 失败");
+        player
+            .set_glsl_shaders(&paths)
+            .expect("设置 glsl-shaders 失败");
         let read = player.property_string("glsl-shaders").unwrap_or_default();
-        assert!(read.contains("first.glsl"), "读回值应包含第一条路径: {read}");
-        assert!(read.contains("second.glsl"), "读回值应包含第二条路径: {read}");
+        assert!(
+            read.contains("first.glsl"),
+            "读回值应包含第一条路径: {read}"
+        );
+        assert!(
+            read.contains("second.glsl"),
+            "读回值应包含第二条路径: {read}"
+        );
 
-        player.set_glsl_shaders(&[]).expect("清空 glsl-shaders 失败");
+        player
+            .set_glsl_shaders(&[])
+            .expect("清空 glsl-shaders 失败");
         let cleared = player.property_string("glsl-shaders").unwrap_or_default();
         assert!(
             cleared.trim().is_empty() || cleared.trim().eq_ignore_ascii_case("no"),
@@ -1337,5 +1560,44 @@ mod tests {
         // 目录不是文件，同样应被拒绝
         assert!(validate_subtitle_path(&dir.to_string_lossy()).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// macOS 内嵌走 gpu-next/macvk，不把句柄写成 wid（那会弹出独立窗口或被忽略）。
+    #[test]
+    fn macos_embed_uses_macvk_without_wid() {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        if crate::ffi::MpvApi::load_default().is_err() {
+            eprintln!("skip: 当前环境没有可用的 libmpv");
+            return;
+        }
+        let options = PlayerOptions {
+            hwdec: "no".to_string(),
+            volume: 0.0,
+            rate: 1.0,
+        };
+        let player =
+            Player::new_with_options(RenderTarget::from_handle(1, 640, 360), None, &options)
+                .expect("创建内嵌播放器失败");
+        assert!(player.wants_hosted_window());
+        let vo = player.property_string("vo").unwrap_or_default();
+        assert!(
+            vo == "gpu-next" || vo.is_empty(),
+            "内嵌播放的 vo 应该是 gpu-next，实际是 {vo}"
+        );
+        let context = player.property_string("gpu-context").unwrap_or_default();
+        assert!(
+            context == "macvk" || context.is_empty(),
+            "内嵌播放的 gpu-context 应该是 macvk，实际是 {context}"
+        );
+        let hint = player
+            .property_string("target-colorspace-hint")
+            .unwrap_or_default();
+        assert!(
+            hint == "no" || hint.is_empty(),
+            "创建时不应打开 HDR 提示，实际是 {hint}"
+        );
+        drop(player);
     }
 }

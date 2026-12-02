@@ -505,14 +505,12 @@ pub fn playback_cache_download(
             );
             match hls.export_cached(&cache_id, &dest_dir, &stem, Some(&control)) {
                 Ok(path) => match store.complete_local_export(&task_id, &path) {
-                    Ok(_) => crate::logs::push(
-                        "info",
-                        format!("缓存离线导出完成: {}", path.display()),
-                    ),
-                    Err(err) => crate::logs::push(
-                        "warn",
-                        format!("缓存离线导出完成但登记失败: {err}"),
-                    ),
+                    Ok(_) => {
+                        crate::logs::push("info", format!("缓存离线导出完成: {}", path.display()))
+                    }
+                    Err(err) => {
+                        crate::logs::push("warn", format!("缓存离线导出完成但登记失败: {err}"))
+                    }
                 },
                 Err(err) => {
                     let _ = store.fail_local_export(&task_id, &err);

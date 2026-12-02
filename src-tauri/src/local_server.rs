@@ -522,7 +522,11 @@ fn handle_img(request: Request, query: &str) -> Result<(), String> {
             }
         }
     } else {
-        match build_image_client(ref_header.as_deref(), ua_header.as_deref(), cookie_header.as_deref()) {
+        match build_image_client(
+            ref_header.as_deref(),
+            ua_header.as_deref(),
+            cookie_header.as_deref(),
+        ) {
             Ok(client) => client,
             Err(e) => {
                 return respond_text(
@@ -606,7 +610,10 @@ fn split_image_markers(raw: &str) -> (String, Option<String>, Option<String>, Op
     let mut cut = None;
     for (idx, _) in raw.match_indices('@') {
         let rest = &raw[idx + 1..];
-        if KEYS.iter().any(|key| rest.to_ascii_lowercase().starts_with(&key.to_ascii_lowercase())) {
+        if KEYS.iter().any(|key| {
+            rest.to_ascii_lowercase()
+                .starts_with(&key.to_ascii_lowercase())
+        }) {
             cut = Some(idx);
             break;
         }
@@ -681,7 +688,11 @@ fn is_fetchable_image_url(url: &str) -> bool {
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    let host = host_port.split(':').next().unwrap_or("").trim_end_matches('.');
+    let host = host_port
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.');
     if host.is_empty() {
         return false;
     }
@@ -721,7 +732,8 @@ fn build_image_client(
         if let Ok(value) = reqwest::header::HeaderValue::from_str(referer) {
             headers.insert(reqwest::header::REFERER, value);
         }
-    }    if let Some(cookie) = cookie {
+    }
+    if let Some(cookie) = cookie {
         if let Ok(value) = reqwest::header::HeaderValue::from_str(cookie) {
             headers.insert(reqwest::header::COOKIE, value);
         }
@@ -991,7 +1003,8 @@ fn respond_proxy_reply(
             let base = vbox_core::proxy::local_base().unwrap_or_default();
             let query_without_url = query_without_url(params);
             let playlist_url = params.get("url").map(String::as_str).unwrap_or("");
-            let rewritten = vbox_core::proxy::rewrite_m3u8(playlist_url, text, &query_without_url, &base);
+            let rewritten =
+                vbox_core::proxy::rewrite_m3u8(playlist_url, text, &query_without_url, &base);
             return respond_with_mime(
                 request,
                 reply.status,
@@ -1477,10 +1490,7 @@ mod tests {
         let raw = "https://img3.doubanio.com/view/photo/public/p1.jpg\
             @Referer=https://api.douban.com/@User-Agent=Mozilla/5.0 (Windows NT 10.0) Chrome/120";
         let (url, referer, ua, cookie) = split_image_markers(raw);
-        assert_eq!(
-            url,
-            "https://img3.doubanio.com/view/photo/public/p1.jpg"
-        );
+        assert_eq!(url, "https://img3.doubanio.com/view/photo/public/p1.jpg");
         assert_eq!(referer.as_deref(), Some("https://api.douban.com/"));
         assert!(ua.as_deref().unwrap_or("").starts_with("Mozilla/5.0"));
         assert!(cookie.is_none());
@@ -1840,7 +1850,9 @@ mod tests {
         );
         vbox_core::proxy::clear_js_proxies();
         assert_eq!(status, 200, "body: {body}");
-        assert!(body.contains("js:https://cdn.example.com/a.m3u8"), "body: {body}");
+        assert!(
+            body.contains("js:https://cdn.example.com/a.m3u8"),
+            "body: {body}"
+        );
     }
-
 }

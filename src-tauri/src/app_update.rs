@@ -168,7 +168,8 @@ fn write_cache(
         size: bytes.len() as u64,
         downloaded_at: now_secs(),
     };
-    let json = serde_json::to_vec_pretty(&meta).map_err(|e| format!("序列化更新元数据失败：{e}"))?;
+    let json =
+        serde_json::to_vec_pretty(&meta).map_err(|e| format!("序列化更新元数据失败：{e}"))?;
     let meta_path = dir.join("pending.json");
     let meta_tmp = dir.join("pending.json.part");
     fs::write(&meta_tmp, json).map_err(|e| format!("写入更新元数据失败：{e}"))?;

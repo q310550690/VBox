@@ -990,6 +990,24 @@ export async function playerSetVisible(visible: boolean): Promise<void> {
   await core.playerSetVisible(visible)
 }
 
+export async function playerSetChromeOverlay(open: boolean): Promise<void> {
+  if (demoMode || !isTauri) return
+  try {
+    await core.playerSetChromeOverlay(open)
+  } catch {
+    /* 旧后端没有这条命令时菜单仍可用，只是 HDR 洞可能裁切 */
+  }
+}
+
+export async function playerDragWindow(): Promise<void> {
+  if (demoMode || !isTauri) return
+  try {
+    await core.playerDragWindow()
+  } catch {
+    /* 旧后端没有这条命令时忽略 */
+  }
+}
+
 /** 读取播放器状态；demo / 后端未就绪时返回空闲状态 */
 export async function playerState(): Promise<PlayerState> {
   if (!isTauri) return playerIdleState()

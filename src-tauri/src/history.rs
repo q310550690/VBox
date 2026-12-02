@@ -20,7 +20,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 /// 数据库文件名（位于 app_data_dir 下）
@@ -123,10 +123,7 @@ impl HistoryStore {
         let conn = match open_connection(&path) {
             Ok(conn) => Some(conn),
             Err(err) => {
-                eprintln!(
-                    "[vbox] 观看历史数据库打开失败({}): {err}",
-                    path.display()
-                );
+                eprintln!("[vbox] 观看历史数据库打开失败({}): {err}", path.display());
                 None
             }
         };
@@ -252,8 +249,7 @@ impl HistoryStore {
     /// 清空全部历史，返回空列表。
     pub fn clear(&self) -> Result<Vec<HistoryItem>, String> {
         self.with_conn(|conn| {
-            conn.execute("DELETE FROM history", [])
-                .map_err(err_str)?;
+            conn.execute("DELETE FROM history", []).map_err(err_str)?;
             prune(conn)?;
             query_list(conn)
         })
@@ -339,9 +335,7 @@ pub fn history_clear(store: tauri::State<'_, HistoryStore>) -> Result<Vec<Histor
 
 /// 读取历史保留策略。
 #[tauri::command]
-pub fn history_settings(
-    store: tauri::State<'_, HistoryStore>,
-) -> Result<HistorySettings, String> {
+pub fn history_settings(store: tauri::State<'_, HistoryStore>) -> Result<HistorySettings, String> {
     store.settings()
 }
 
@@ -467,8 +461,11 @@ fn merge_rows(conn: &Connection, target_rowid: i64, source_rowid: i64) -> Result
         ],
     )
     .map_err(err_str)?;
-    conn.execute("DELETE FROM history WHERE rowid = ?1", params![source_rowid])
-        .map_err(err_str)?;
+    conn.execute(
+        "DELETE FROM history WHERE rowid = ?1",
+        params![source_rowid],
+    )
+    .map_err(err_str)?;
     Ok(())
 }
 
@@ -539,11 +536,8 @@ fn prune(conn: &mut Connection) -> Result<(), String> {
     let tx = conn.transaction().map_err(err_str)?;
     if retention_days > 0 {
         let cutoff = now_ms().saturating_sub(retention_days.saturating_mul(MS_PER_DAY));
-        tx.execute(
-            "DELETE FROM history WHERE updated_at < ?1",
-            params![cutoff],
-        )
-        .map_err(err_str)?;
+        tx.execute("DELETE FROM history WHERE updated_at < ?1", params![cutoff])
+            .map_err(err_str)?;
     }
     if max_items > 0 {
         tx.execute(
@@ -569,9 +563,7 @@ fn query_list(conn: &Connection) -> Result<Vec<HistoryItem>, String> {
              ORDER BY updated_at DESC, rowid DESC",
         )
         .map_err(err_str)?;
-    let rows = stmt
-        .query_map([], row_to_item)
-        .map_err(err_str)?;
+    let rows = stmt.query_map([], row_to_item).map_err(err_str)?;
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(err_str)
 }
 

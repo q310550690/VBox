@@ -61,7 +61,11 @@
   cursor: pointer;
 }
 
-/* 小窗：无标题栏，按住画面即可拖动窗口 */
+/* 小窗：无标题栏，按住窗口任意空白处拖动 */
+.player-pane.is-pip {
+  cursor: grab;
+}
+
 .player-pane.is-pip .video-hole {
   cursor: grab;
 }

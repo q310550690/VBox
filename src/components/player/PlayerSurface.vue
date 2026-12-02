@@ -23,7 +23,6 @@ withDefaults(
 const emit = defineEmits<{
   (e: 'stage', el: HTMLElement | null): void
   (e: 'surface-click'): void
-  (e: 'pointer-down', event: PointerEvent): void
   (e: 'close-window'): void
 }>()
 
@@ -43,7 +42,6 @@ onBeforeUnmount(() => emit('stage', null))
     <div
       class="video-hole"
       @click="emit('surface-click')"
-      @pointerdown="emit('pointer-down', $event)"
     />
 
     <!-- 画面已切到独立窗口：内嵌窗格只留封面与提示，避免残留最后一帧 -->

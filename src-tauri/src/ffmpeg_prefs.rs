@@ -38,8 +38,7 @@ pub const BUNDLED_SUBDIR: &str = "resources/ffmpeg";
 ///
 /// 换版本时同步更新 `scripts/fetch-ffmpeg.ps1` 里的同名常量。
 const DOWNLOAD_URL: &str = "https://github.com/GyanD/codexffmpeg/releases/download/2026-11-02-git-b034eb5e7e/ffmpeg-2026-11-02-git-b034eb5e7e-essentials_build.zip";
-const DOWNLOAD_SHA256: &str =
-    "ff646d864bd9b0fa6e0be55acaa2e1f0ad7210c309325f13853c89bf7afd79e7";
+const DOWNLOAD_SHA256: &str = "ff646d864bd9b0fa6e0be55acaa2e1f0ad7210c309325f13853c89bf7afd79e7";
 /// 压缩包大小（仅用于没有 Content-Length 时给前端一个进度分母）
 const DOWNLOAD_SIZE_HINT: u64 = 117_638_417;
 /// GitHub 镜像前缀（按速度排序；内容由 SHA-256 锁定，镜像不可信也不会被接受）
@@ -49,7 +48,11 @@ const DOWNLOAD_MIRRORS: &[&str] = &["https://gh-proxy.com/", "https://ghproxy.ne
 const PROVISION_EVENT: &str = "ffmpeg-provision";
 
 /// 平台可执行文件名
-const EXE_NAME: &str = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+const EXE_NAME: &str = if cfg!(windows) {
+    "ffmpeg.exe"
+} else {
+    "ffmpeg"
+};
 
 /// 持久化内容（损坏/缺失时视为「自动」）
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -183,8 +186,8 @@ impl FfmpegPrefsStore {
     /// 把解析结果同步给 `hls_util`（下载引擎与播放器保存都走这里）。
     fn apply(&self) {
         let (effective, source) = self.resolve();
-        let override_path = matches!(source, "configured" | "managed" | "bundled")
-            .then_some(effective);
+        let override_path =
+            matches!(source, "configured" | "managed" | "bundled").then_some(effective);
         crate::hls_util::set_ffmpeg_override(override_path);
     }
 
@@ -200,8 +203,7 @@ impl FfmpegPrefsStore {
         let tmp = self.inner.file.with_extension("json.tmp");
         std::fs::write(&tmp, text).map_err(|e| format!("写入 FFmpeg 设置失败: {e}"))?;
         let _ = std::fs::remove_file(&self.inner.file);
-        std::fs::rename(&tmp, &self.inner.file)
-            .map_err(|e| format!("保存 FFmpeg 设置失败: {e}"))
+        std::fs::rename(&tmp, &self.inner.file).map_err(|e| format!("保存 FFmpeg 设置失败: {e}"))
     }
 
     /// 保存并应用路径（None / 空串 = 自动：已下载 → 随包 → 环境变量 → PATH）。
@@ -279,11 +281,7 @@ impl FfmpegPrefsStore {
         if !cfg!(windows) {
             return Err("一键集成目前只提供 Windows x64 的 FFmpeg 构建；当前平台请在系统包管理器安装 ffmpeg，或在设置页指定可执行文件".to_string());
         }
-        let dir = self
-            .inner
-            .data_dir
-            .join("tools")
-            .join("ffmpeg");
+        let dir = self.inner.data_dir.join("tools").join("ffmpeg");
         std::fs::create_dir_all(&dir).map_err(|e| format!("创建工具目录失败: {e}"))?;
         let zip_path = dir.join("ffmpeg.zip");
         let bin = self.managed_bin();
@@ -433,8 +431,7 @@ fn fetch_package(
         match sha256_file(zip_path) {
             Ok(actual) if actual.eq_ignore_ascii_case(sha256) => return Ok(()),
             Ok(actual) => {
-                last_error =
-                    format!("FFmpeg 安装包校验失败（期望 {sha256}，实际 {actual}）");
+                last_error = format!("FFmpeg 安装包校验失败（期望 {sha256}，实际 {actual}）");
                 let _ = std::fs::remove_file(zip_path);
             }
             Err(err) => {
@@ -517,7 +514,10 @@ fn download_zip_curl(
                 phase: "download".to_string(),
                 downloaded,
                 total: DOWNLOAD_SIZE_HINT,
-                message: format!("正在下载 FFmpeg… {}", percent_text(downloaded, DOWNLOAD_SIZE_HINT)),
+                message: format!(
+                    "正在下载 FFmpeg… {}",
+                    percent_text(downloaded, DOWNLOAD_SIZE_HINT)
+                ),
             });
             last_emit = Instant::now();
         }
@@ -632,7 +632,9 @@ fn sha256_file(path: &Path) -> Result<String, String> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let read = file.read(&mut buf).map_err(|e| format!("读取安装包失败: {e}"))?;
+        let read = file
+            .read(&mut buf)
+            .map_err(|e| format!("读取安装包失败: {e}"))?;
         if read == 0 {
             break;
         }
@@ -827,7 +829,8 @@ mod tests {
 
     /// 随包副本的探测：把假 ffmpeg 放进 `resources/ffmpeg/`，应被识别为 bundled。
     #[test]
-    fn detects_bundled_copy_and_prefers_managed() {        let dir = temp_dir("bundled");
+    fn detects_bundled_copy_and_prefers_managed() {
+        let dir = temp_dir("bundled");
         let resources = dir.join("resources");
         let bundled_dir = resources.join("ffmpeg");
         std::fs::create_dir_all(&bundled_dir).expect("创建资源目录失败");
@@ -868,7 +871,11 @@ mod tests {
         let verbatim = format!(r"\\?\{}", fake.to_string_lossy());
         let status = store.set_path(Some(verbatim)).expect("保存失败");
         assert_eq!(status.path, fake.to_string_lossy());
-        assert!(!status.path.contains(r"\\?\"), "path 不应带前缀: {:?}", status.path);
+        assert!(
+            !status.path.contains(r"\\?\"),
+            "path 不应带前缀: {:?}",
+            status.path
+        );
         let _ = std::fs::remove_dir_all(&dir);
 
         // 随包路径同样要还原（Tauri resource_dir 在 Windows 上是 canonicalize 出来的）。
@@ -878,12 +885,14 @@ mod tests {
         std::fs::create_dir_all(&bundled_dir).expect("创建资源目录失败");
         let bundled = bundled_dir.join(EXE_NAME);
         std::fs::write(&bundled, b"").expect("写随包副本失败");
-        let verbatim_resources =
-            PathBuf::from(format!(r"\\?\{}", resources.to_string_lossy()));
+        let verbatim_resources = PathBuf::from(format!(r"\\?\{}", resources.to_string_lossy()));
         let store = FfmpegPrefsStore::new(&dir, Some(verbatim_resources));
         let status = store.status();
         assert_eq!(status.source, "bundled");
-        assert_eq!(status.bundled.as_deref(), Some(bundled.to_string_lossy().as_ref()));
+        assert_eq!(
+            status.bundled.as_deref(),
+            Some(bundled.to_string_lossy().as_ref())
+        );
         assert!(
             !status.effective.contains(r"\\?\"),
             "effective 不应带前缀: {:?}",

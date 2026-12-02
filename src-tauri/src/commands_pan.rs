@@ -17,7 +17,7 @@ use serde::Serialize;
 use tauri::{State, WebviewUrl, WebviewWindowBuilder};
 
 use vbox_core::pan::login::{
-    ALI, AccountView, Credential, LoginOutcome, P115, PIKPAK, QrTicket, QUARK, UC, XUNLEI,
+    ALI, AccountView, Credential, LoginOutcome, P115, PIKPAK, QUARK, QrTicket, UC, XUNLEI,
     require_provider,
 };
 
@@ -75,10 +75,7 @@ pub struct LoginProviderView {
 #[tauri::command]
 pub fn login_start(state: State<'_, AppState>, provider: String) -> Result<QrTicket, String> {
     let provider = require_provider(&provider).map_err(|e| e.to_string())?;
-    state
-        .pan_login
-        .start(&provider)
-        .map_err(|e| e.to_string())
+    state.pan_login.start(&provider).map_err(|e| e.to_string())
 }
 
 /// 轮询登录状态；成功时把凭据加密落盘并返回账号摘要（前端轮询到终态即停）。
@@ -99,7 +96,10 @@ pub fn login_poll(
 /// 取消一次进行中的登录（关闭面板 / 刷新二维码）；返回是否确有会话被取消。
 #[tauri::command]
 pub fn login_cancel(state: State<'_, AppState>, ticket_id: String) -> Result<bool, String> {
-    state.pan_login.cancel(&ticket_id).map_err(|e| e.to_string())
+    state
+        .pan_login
+        .cancel(&ticket_id)
+        .map_err(|e| e.to_string())
 }
 
 /// 手动写入凭据（第三方工具导出的 cookie/token，或无法扫码时的兜底）。
@@ -185,8 +185,8 @@ pub async fn open_web_login(
     timeout_secs: Option<u64>,
 ) -> Result<Option<AccountView>, String> {
     let provider = require_provider(&provider).map_err(|e| e.to_string())?;
-    let url = web_login_url(&provider)
-        .ok_or_else(|| format!("{provider} 没有可用的网页登录入口"))?;
+    let url =
+        web_login_url(&provider).ok_or_else(|| format!("{provider} 没有可用的网页登录入口"))?;
     let parsed: tauri::Url = url
         .parse()
         .map_err(|e| format!("登录页 URL 非法：{url}（{e}）"))?;
@@ -276,9 +276,12 @@ fn provider_display_name(provider: &str) -> &'static str {
 /// 只做本地标志位判断（不联网、不校验有效性）；真正的有效性由首次业务请求验证。
 fn session_cookie_ready(provider: &str, cookies: &[String]) -> bool {
     let has = |name: &str| {
-        cookies
-            .iter()
-            .any(|c| c.split('=').next().map(|n| n.trim() == name).unwrap_or(false))
+        cookies.iter().any(|c| {
+            c.split('=')
+                .next()
+                .map(|n| n.trim() == name)
+                .unwrap_or(false)
+        })
     };
     match provider {
         P115 => has("UID") && has("CID"),

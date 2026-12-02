@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 /// 连续失败多少次后视为不可用（前端据此变灰 / 自动切源）。
@@ -373,7 +373,10 @@ fn migrate_event_message(conn: &Connection) {
         })
         .unwrap_or(true);
     if !has {
-        let _ = conn.execute("ALTER TABLE source_health_events ADD COLUMN message TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE source_health_events ADD COLUMN message TEXT",
+            [],
+        );
     }
 }
 
@@ -472,11 +475,7 @@ fn normalize_kind(kind: &str) -> String {
     }
 }
 
-fn query_one(
-    conn: &Connection,
-    kind: &str,
-    key: &str,
-) -> Result<Option<SourceHealth>, String> {
+fn query_one(conn: &Connection, kind: &str, key: &str) -> Result<Option<SourceHealth>, String> {
     conn.query_row(
         "SELECT kind, key, label, failures, total_failures, last_error, last_code, updated_at
          FROM source_health WHERE kind = ?1 AND key = ?2",
@@ -607,18 +606,26 @@ mod tests {
     #[test]
     fn health_failures_accumulate_and_reset_on_success() {
         let store = store_for_test("record");
-        let first = store.record("site", "site-a", "站点 A", false, Some("HTTP 502")).unwrap();
+        let first = store
+            .record("site", "site-a", "站点 A", false, Some("HTTP 502"))
+            .unwrap();
         assert_eq!(first.failures, 1);
         assert!(!first.disabled);
-        let second = store.record("site", "site-a", "", false, Some("HTTP 502")).unwrap();
+        let second = store
+            .record("site", "site-a", "", false, Some("HTTP 502"))
+            .unwrap();
         assert_eq!(second.failures, 2);
         assert_eq!(second.label, "站点 A", "后续空 label 不应覆盖既有名称");
-        let third = store.record("site", "site-a", "站点 A", false, None).unwrap();
+        let third = store
+            .record("site", "site-a", "站点 A", false, None)
+            .unwrap();
         assert_eq!(third.failures, 3);
         assert!(third.disabled);
         assert_eq!(third.total_failures, 3);
 
-        let recovered = store.record("site", "site-a", "站点 A", true, None).unwrap();
+        let recovered = store
+            .record("site", "site-a", "站点 A", true, None)
+            .unwrap();
         assert_eq!(recovered.failures, 0);
         assert!(!recovered.disabled);
         assert!(recovered.last_error.is_none());
@@ -629,10 +636,18 @@ mod tests {
     fn health_list_order_reset_and_kind_normalization() {
         let store = store_for_test("list");
         store.record("site", "ok-site", "正常", true, None).unwrap();
-        store.record("line", "https://x/a", "线路 A", false, Some("超时")).unwrap();
-        store.record("LINE", "https://x/b", "线路 B", false, Some("超时")).unwrap();
-        store.record("line", "https://x/b", "线路 B", false, Some("超时")).unwrap();
-        store.record("line", "https://x/b", "线路 B", false, Some("超时")).unwrap();
+        store
+            .record("line", "https://x/a", "线路 A", false, Some("超时"))
+            .unwrap();
+        store
+            .record("LINE", "https://x/b", "线路 B", false, Some("超时"))
+            .unwrap();
+        store
+            .record("line", "https://x/b", "线路 B", false, Some("超时"))
+            .unwrap();
+        store
+            .record("line", "https://x/b", "线路 B", false, Some("超时"))
+            .unwrap();
 
         let list = store.list().unwrap();
         assert_eq!(list.len(), 3);
@@ -682,7 +697,10 @@ mod tests {
 
         let stats = store.code_stats().unwrap();
         assert_eq!(stats.len(), 2);
-        let timeout = stats.iter().find(|s| s.code == "catvod.net.timeout").unwrap();
+        let timeout = stats
+            .iter()
+            .find(|s| s.code == "catvod.net.timeout")
+            .unwrap();
         assert_eq!(timeout.sources, 1);
         assert_eq!(timeout.failures, 1);
 
@@ -696,12 +714,26 @@ mod tests {
     fn failure_events_are_recorded_newest_first() {
         let store = store_for_test("events");
         store
-            .record("site", "a", "站点 A", false, Some("catvod.net.timeout：请求超时"))
+            .record(
+                "site",
+                "a",
+                "站点 A",
+                false,
+                Some("catvod.net.timeout：请求超时"),
+            )
             .unwrap();
         store
-            .record("site", "b", "站点 B", false, Some("catvod.result.parse：缺少标题"))
+            .record(
+                "site",
+                "b",
+                "站点 B",
+                false,
+                Some("catvod.result.parse：缺少标题"),
+            )
             .unwrap();
-        store.record("site", "a", "站点 A", false, Some("HTTP 502")).unwrap();
+        store
+            .record("site", "a", "站点 A", false, Some("HTTP 502"))
+            .unwrap();
         // 成功不产生事件
         store.record("site", "a", "站点 A", true, None).unwrap();
 
@@ -709,14 +741,26 @@ mod tests {
         assert_eq!(events.len(), 3, "成功不应产生失败事件");
         assert_eq!(events[0].code, None, "最新事件未识别码时为空");
         assert_eq!(events[0].key, "a");
-        assert!(events.iter().any(|e| e.code.as_deref() == Some("catvod.net.timeout")));
-        assert_eq!(events[0].message.as_deref(), Some("HTTP 502"), "事件应保留原始错误文本");
-        assert!(events
-            .iter()
-            .any(|e| e.message.as_deref().is_some_and(|m| m.contains("请求超时"))));
-        assert!(events
-            .iter()
-            .any(|e| e.code.as_deref() == Some("catvod.result.parse")));
+        assert!(
+            events
+                .iter()
+                .any(|e| e.code.as_deref() == Some("catvod.net.timeout"))
+        );
+        assert_eq!(
+            events[0].message.as_deref(),
+            Some("HTTP 502"),
+            "事件应保留原始错误文本"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.message.as_deref().is_some_and(|m| m.contains("请求超时")))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.code.as_deref() == Some("catvod.result.parse"))
+        );
 
         // limit 生效且按倒序
         let one = store.recent_events(1).unwrap();
@@ -729,7 +773,9 @@ mod tests {
         let store = store_for_test("daily");
         store.record("site", "a", "A", true, None).unwrap();
         store.record("site", "a", "A", true, None).unwrap();
-        store.record("site", "a", "A", false, Some("HTTP 502")).unwrap();
+        store
+            .record("site", "a", "A", false, Some("HTTP 502"))
+            .unwrap();
 
         let daily = store.recent_daily(7).unwrap();
         assert_eq!(daily.len(), 7, "缺失日应补零");
@@ -749,7 +795,9 @@ mod tests {
         ));
         {
             let store = SourceHealthStore::new(&dir);
-            store.record("site", "s1", "站点 1", false, Some("error")).unwrap();
+            store
+                .record("site", "s1", "站点 1", false, Some("error"))
+                .unwrap();
             assert!(store.path().exists());
         }
         let store = SourceHealthStore::new(&dir);

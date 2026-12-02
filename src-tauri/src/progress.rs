@@ -6,8 +6,8 @@
 //! 线程模型：事件可能来自解析链的任意线程（超解析工作线程、spawn_blocking 线程），
 //! `AppHandle::emit` 本身是线程安全的（内部转发到主线程），因此这里不需要加锁。
 
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tauri::Emitter;

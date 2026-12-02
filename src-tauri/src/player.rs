@@ -1,12 +1,13 @@
 //! 播放器状态与 Tauri 命令
 //!
 //! 渲染架构（对齐 soia 的做法）：
-//! - libmpv 直接以 **主窗口句柄** 作为 `--wid`，把视频画在窗口本体上：
-//!   Windows 用 HWND；macOS 用 `window.ns_view()` 拿到的 NSView 指针（libmpv 的 cocoa vo）；
+//! - Windows：libmpv 以主窗口 HWND 作为 `--wid`，把视频画在窗口本体上。
+//! - macOS：新版 mpv 没有 cocoa `wid`。播放器使用 `vo=libmpv`，把画面画进详情页窗格
+//!   对应的 NSOpenGLView，不弹出独立 mpv 窗口。
 //! - WebView 背景透明（窗口 `transparent: true`），前端在播放器窗格处用 clip-path 挖洞，
-//!   洞内不绘制 HTML → 露出下层的 mpv 视频；控制条/浮层是 webview 层，盖在视频上方；
-//! - 前端把窗格 rect 上报给 Rust，Rust 通过 `video-margin-ratio-*` 把 mpv 的视频区域
-//!   限制在窗格内（否则会铺满整个窗口）；
+//!   洞内不绘制 HTML → 露出下层的视频；控制条/浮层是 webview 层，盖在视频上方；
+//! - 前端把窗格 rect 上报给 Rust。Windows 用 `video-margin-ratio-*` 把画面限制在窗格内；
+//!   macOS 直接把 OpenGL 视图挪到这个矩形上。
 //! - 这样不需要额外的原生子窗口：WebView2 的 DirectComposition 会盖住普通子窗口，
 //!   而窗口本体的渲染在 DComp 之下，透明 webview 正好能把它露出来。
 //!
@@ -465,9 +466,67 @@ impl PlayerHub {
                     log_hwdec_fallback(&app);
                 }
             }
+            #[cfg(target_os = "macos")]
+            sync_macos_host(&app, &label, &state);
             let _ = app.emit("player-state", state);
         })
     }
+}
+
+/// PQ / HLG 才走 EDR。空 gamma 在还没出画时不当成 SDR 去改提示。
+#[cfg(target_os = "macos")]
+fn gamma_wants_hdr(gamma: &str) -> bool {
+    matches!(gamma, "pq" | "hlg" | "smpte2084" | "arib-std-b67")
+}
+
+/// 把 macvk 窗口贴到当前槽位，并按片源开关 HDR 提示。事件线程调用。
+#[cfg(target_os = "macos")]
+fn sync_macos_host(app: &AppHandle, label: &str, state: &PlayerSnapshot) {
+    let hub = app.state::<PlayerHub>();
+    let Some(player) = hub.player() else {
+        return;
+    };
+    if !player.wants_hosted_window() {
+        return;
+    }
+    if state.video_ready || !state.video_gamma.is_empty() {
+        let hdr = gamma_wants_hdr(&state.video_gamma);
+        if player.set_colorspace_hint(hdr) {
+            crate::logs::push(
+                "info",
+                format!(
+                    "macOS 色彩提示={}（gamma={} primaries={} peak={:.2}）",
+                    if hdr { "yes" } else { "no" },
+                    if state.video_gamma.is_empty() {
+                        "未知"
+                    } else {
+                        state.video_gamma.as_str()
+                    },
+                    if state.video_primaries.is_empty() {
+                        "未知"
+                    } else {
+                        state.video_primaries.as_str()
+                    },
+                    state.video_sig_peak,
+                ),
+            );
+        }
+    }
+    let window_id = player.property_i64("window-id").unwrap_or(0);
+    if state.video_ready && window_id < 0x1_0000 {
+        crate::logs::push_throttled(
+            "macos-window-id",
+            "warn",
+            "画面已出但还没有 macvk 窗口 id，子窗口还贴不上去".to_string(),
+            std::time::Duration::from_secs(5),
+        );
+    }
+    crate::macos_video::note_playback(
+        app,
+        label,
+        window_id.max(0) as usize,
+        gamma_wants_hdr(&state.video_gamma),
+    );
 }
 
 /// 当前请求的硬解模式：优先读 mpv 实际生效的 `hwdec` 选项，读不到时回退到已保存的播放设置。
@@ -522,8 +581,8 @@ fn log_hwdec_fallback(app: &AppHandle) {
 /// 播放渲染句柄（作为 mpv 的 `wid`）。
 ///
 /// - Windows：HWND（`"main"` 为主窗口；`"player-window"` 为独立播放器窗口）
-/// - macOS：`"main"` 返回 setup 时挂到 contentView 底部的专用 CAMetalLayer 视图，
-///   播放器窗口返回该窗口的 NSView
+/// - macOS：非 0 只表示「要内嵌」。不会把这个指针当作 `wid`。mpv 用 macvk
+///   自己建窗口，`macos_video` 再把它收成子窗口贴到播放洞上。
 /// - 其它平台不支持内嵌/原生窗口播放
 #[cfg(windows)]
 fn render_handle_for(app: &AppHandle, label: &str) -> Result<usize, String> {
@@ -538,15 +597,6 @@ fn render_handle_for(app: &AppHandle, label: &str) -> Result<usize, String> {
 
 #[cfg(target_os = "macos")]
 fn render_handle_for(app: &AppHandle, label: &str) -> Result<usize, String> {
-    if label == "main" {
-        if let Some(ptr) = crate::macos_video::view_ptr() {
-            return Ok(ptr);
-        }
-        crate::logs::push(
-            "warn",
-            "macOS 视频视图未创建，回退到窗口 contentView（可能仍无画面）",
-        );
-    }
     let window = app
         .get_webview_window(label)
         .ok_or_else(|| format!("窗口不存在: {label}"))?;
@@ -571,6 +621,30 @@ fn apply_margins(app: &AppHandle, hub: &PlayerHub) {
 
 /// 给指定实例应用视频区域（不要求它是 active 会话）。
 fn apply_margins_for(app: &AppHandle, player: &Player, label: &str, rect: (i32, i32, i32, i32)) {
+    // macOS 内嵌不靠 margin 留边：macvk 子窗口本身就是详情页窗格。
+    #[cfg(target_os = "macos")]
+    {
+        // 主线程不能调 libmpv：mpv 改窗口时会同步等主线程，两边会互相卡住。
+        let _ = player;
+        if label == "main" {
+            crate::macos_video::place_main_view(app, rect);
+        } else {
+            crate::macos_video::place_fill_window(app, label);
+        }
+        return;
+    }
+    #[cfg(not(target_os = "macos"))]
+    apply_margins_by_ratio(app, player, label, rect);
+}
+
+/// Windows / Linux：用边距把画面限制在窗格里。独立播放窗口则铺满。
+#[cfg(not(target_os = "macos"))]
+fn apply_margins_by_ratio(
+    app: &AppHandle,
+    player: &Player,
+    label: &str,
+    rect: (i32, i32, i32, i32),
+) {
     // 独立播放器窗口：视频铺满整个窗口，不需要挖洞留边。
     if label != "main" {
         player.set_video_margins(0.0, 0.0, 0.0, 0.0);
@@ -724,6 +798,13 @@ async fn ensure_slot_player(app: &AppHandle, slot: SlotId) -> Result<Arc<Player>
     .map_err(|e| e.to_string())?;
     let player = Arc::new(created);
     configure_player(app, &player, label, &prefs);
+    #[cfg(target_os = "macos")]
+    if player.wants_hosted_window() {
+        let label_for_drop = label.to_string();
+        player.set_embedded_cleanup(move || {
+            crate::macos_video::release_host(&label_for_drop);
+        });
+    }
     crate::logs::push(
         "info",
         format!(
@@ -828,6 +909,8 @@ impl HandoffSessions for LiveSessions<'_> {
         self.hub
             .visible_allowed
             .store(visible, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(target_os = "macos")]
+        crate::macos_video::set_main_visible(self.app, visible);
         if let Some(player) = self.hub.slot_player(slot) {
             // 重新下发 margins：回到内嵌时视频要落回详情页窗格。
             apply_margins_for(self.app, &player, "main", self.hub.current_rect());
@@ -2390,12 +2473,35 @@ pub fn player_set_rect(
     Ok(())
 }
 
+/// 小窗按住拖动。macOS 的 `startDragging` 依赖当前鼠标事件仍是 mouseDown，
+/// 从前端 pointermove 调过来时已经不是了，所以这里按光标位置重做一次。
+#[tauri::command]
+pub fn player_drag_window(app: AppHandle) {
+    #[cfg(target_os = "macos")]
+    crate::macos_video::drag_window(&app, crate::player_host::PLAYER_WINDOW_LABEL);
+    #[cfg(not(target_os = "macos"))]
+    if let Some(window) = app.get_webview_window(crate::player_host::PLAYER_WINDOW_LABEL) {
+        let _ = window.start_dragging();
+    }
+}
+
+/// 控制条弹层打开时补上 macOS HDR 挖洞，避免菜单被蒙版裁掉。
+#[tauri::command]
+pub fn player_set_chrome_overlay(app: AppHandle, open: bool) {
+    #[cfg(target_os = "macos")]
+    crate::macos_video::set_chrome_overlay(&app, open);
+    #[cfg(not(target_os = "macos"))]
+    let _ = (app, open);
+}
+
 /// 手动显隐（滚出视口/离开页面时前端置 false；是否绘制由前端洞决定）。
 #[tauri::command]
 pub fn player_set_visible(app: AppHandle, visible: bool) -> Result<(), String> {
     let hub = app.state::<PlayerHub>();
     hub.visible_allowed
         .store(visible, std::sync::atomic::Ordering::SeqCst);
+    #[cfg(target_os = "macos")]
+    crate::macos_video::set_main_visible(&app, visible);
     Ok(())
 }
 
