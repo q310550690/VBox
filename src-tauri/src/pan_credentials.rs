@@ -204,8 +204,8 @@ impl PanCredentialStore {
                 payload: STANDARD.encode(payload),
             });
         }
-        let text = serde_json::to_string_pretty(&file)
-            .map_err(|e| format!("凭据文件序列化失败: {e}"))?;
+        let text =
+            serde_json::to_string_pretty(&file).map_err(|e| format!("凭据文件序列化失败: {e}"))?;
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("创建凭据目录失败（{}）: {e}", parent.display()))?;
@@ -320,10 +320,7 @@ mod dpapi {
     }
 
     fn last_error(context: &str) -> String {
-        format!(
-            "{context}: {}",
-            std::io::Error::last_os_error()
-        )
+        format!("{context}: {}", std::io::Error::last_os_error())
     }
 
     pub fn protect(plain: &[u8]) -> Result<Vec<u8>, String> {
@@ -486,7 +483,9 @@ mod tests {
         reset_overlay(&[P115, QUARK]);
         let dir = temp_dir("ciphertext");
         let store = PanCredentialStore::new(&dir);
-        store.upsert(sample(QUARK, "__pus=secret_cookie_value")).unwrap();
+        store
+            .upsert(sample(QUARK, "__pus=secret_cookie_value"))
+            .unwrap();
         let text = std::fs::read_to_string(store.path()).unwrap();
         assert!(
             !text.contains("secret_cookie_value"),

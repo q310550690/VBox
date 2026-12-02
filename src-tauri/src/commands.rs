@@ -1290,7 +1290,10 @@ pub async fn douban_detail(
     if let Some(prefix) = image_proxy {
         for person in &mut detail.people {
             if let Some(avatar) = person.avatar.take() {
-                person.avatar = Some(format!("{prefix}{}", vbox_core::proxy::encode_param(&avatar)));
+                person.avatar = Some(format!(
+                    "{prefix}{}",
+                    vbox_core::proxy::encode_param(&avatar)
+                ));
             }
         }
         for still in &mut detail.stills {

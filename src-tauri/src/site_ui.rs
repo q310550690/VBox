@@ -250,9 +250,7 @@ where
         Value::Null => Ok(Vec::new()),
         Value::Array(_) => serde_json::from_value::<Vec<UiNode>>(value).map_err(DeError::custom),
         Value::String(text) if text.trim().is_empty() => Ok(Vec::new()),
-        Value::String(text) => {
-            serde_json::from_str::<Vec<UiNode>>(&text).map_err(DeError::custom)
-        }
+        Value::String(text) => serde_json::from_str::<Vec<UiNode>>(&text).map_err(DeError::custom),
         _ => Ok(Vec::new()),
     }
 }
@@ -329,7 +327,12 @@ pub struct SiteUiState {
 
 impl SiteUiSession {
     /// 调宿主的一个方法：参数自动补 ext（宿主约定 args[0] 永远是 ext）。
-    fn call(&mut self, method: &str, extra: Vec<String>, timeout: Duration) -> Result<Reply, String> {
+    fn call(
+        &mut self,
+        method: &str,
+        extra: Vec<String>,
+        timeout: Duration,
+    ) -> Result<Reply, String> {
         let result = match &mut self.host {
             SessionHost::Pooled(host) => host.call(method, extra, timeout),
             SessionHost::Owned(host) => {
@@ -399,9 +402,7 @@ fn lock_session(
 
 /// 宿主返回的 `{"ok":false,"err":"..."}` 也代表操作失败，转成 Err 让前端直接展示。
 fn op_result(reply: Reply) -> Result<Value, String> {
-    let value = reply
-        .data_json()
-        .map_err(|e| format!("UI 操作失败：{e}"))?;
+    let value = reply.data_json().map_err(|e| format!("UI 操作失败：{e}"))?;
     if value.get("ok").and_then(Value::as_bool) == Some(false) {
         let reason = value
             .get("err")
@@ -428,8 +429,8 @@ fn parse_events_value(value: Value) -> Result<Vec<UiEvent>, String> {
         Value::String(text) if text.trim().is_empty() => Ok(Vec::new()),
         // 个别宿主版本可能把数组再包一层字符串
         Value::String(text) => {
-            let value: Value = serde_json::from_str(&text)
-                .map_err(|e| format!("UI 事件 JSON 解析失败：{e}"))?;
+            let value: Value =
+                serde_json::from_str(&text).map_err(|e| format!("UI 事件 JSON 解析失败：{e}"))?;
             parse_events_value(value)
         }
         other => Ok(vec![parse_event_value(other)?]),
@@ -498,8 +499,8 @@ fn load_jar(rules: &Rules, site: &Site) -> Result<PathBuf, String> {
     let store = vbox_core::spider::catvod::JarStore::new(
         vbox_core::spider::catvod::jvm::default_jar_root().join("jars"),
     );
-    let client = vbox_core::http::client_for(rules)
-        .map_err(|e| format!("构建 jar 下载客户端失败：{e}"))?;
+    let client =
+        vbox_core::http::client_for(rules).map_err(|e| format!("构建 jar 下载客户端失败：{e}"))?;
     let loaded = store
         .load(&site.jar, site, &client)
         .map_err(|e| format!("站点「{}」的 jar 加载失败：{e}", site.name))?;
@@ -552,8 +553,8 @@ fn spawn_host(jar: &Path, class: &str, ext: &str) -> Result<HostProcess, String>
     }
     // 宿主启动要解壳 / 装 native，9~14s 很常见：spawn 内部的握手也放宽到 30s。
     opts.start_timeout = Duration::from_secs(30);
-    let mut host = HostProcess::spawn(&runtime, &opts)
-        .map_err(|e| format!("拉起 JVM 宿主失败：{e}"))?;
+    let mut host =
+        HostProcess::spawn(&runtime, &opts).map_err(|e| format!("拉起 JVM 宿主失败：{e}"))?;
     host.handshake(Duration::from_secs(20))
         .map_err(|e| format!("JVM 宿主握手失败：{e}"))?;
     host.warm(class, ext, Duration::from_secs(30)).map_err(|e| {
@@ -710,14 +711,20 @@ pub async fn site_ui_action(
             let snapshot_text = serde_json::to_string(&snapshot).unwrap_or_default();
             if snapshot_text != before_text {
                 dump_events(&snapshot);
-                return Ok(SiteUiActionResult { result, events: snapshot });
+                return Ok(SiteUiActionResult {
+                    result,
+                    events: snapshot,
+                });
             }
             if Instant::now() >= deadline {
                 break;
             }
             std::thread::sleep(Duration::from_millis(40));
         }
-        Ok(SiteUiActionResult { result, events: Vec::new() })
+        Ok(SiteUiActionResult {
+            result,
+            events: Vec::new(),
+        })
     })
     .await
     .map_err(|e| format!("执行动作线程失败：{e}"))?
@@ -784,14 +791,20 @@ pub async fn site_ui_click(
             let text = serde_json::to_string(&snapshot).unwrap_or_default();
             if text != before_text {
                 dump_events(&snapshot);
-                return Ok(SiteUiOpResult { result, events: snapshot });
+                return Ok(SiteUiOpResult {
+                    result,
+                    events: snapshot,
+                });
             }
             if Instant::now() >= deadline {
                 break;
             }
             std::thread::sleep(Duration::from_millis(40));
         }
-        Ok(SiteUiOpResult { result, events: Vec::new() })
+        Ok(SiteUiOpResult {
+            result,
+            events: Vec::new(),
+        })
     })
     .await
     .map_err(|e| format!("点击节点线程失败：{e}"))?

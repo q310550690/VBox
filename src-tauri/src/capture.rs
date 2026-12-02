@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{WebviewUrl, WebviewWindowBuilder};
 use vbox_core::model::PlayResult;
-use vbox_core::progress::{shorten, ProgressSink};
+use vbox_core::progress::{ProgressSink, shorten};
 
 /// 抓包时在页面里安装的初始化脚本。
 ///
@@ -144,7 +144,7 @@ impl NetCapture {
 #[cfg(windows)]
 fn install_net_capture(window: &tauri::WebviewWindow, shared: Arc<Mutex<NetCapture>>) {
     use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
-    use webview2_com::{take_pwstr, WebResourceRequestedEventHandler};
+    use webview2_com::{WebResourceRequestedEventHandler, take_pwstr};
     use windows_core::{HSTRING, PCWSTR, PWSTR};
 
     let result = window.with_webview(move |platform| {
@@ -223,8 +223,10 @@ unsafe fn playback_headers(
             let name = take_pwstr(name);
             let value = take_pwstr(value);
             let lower = name.to_ascii_lowercase();
-            if matches!(lower.as_str(), "user-agent" | "referer" | "origin" | "cookie")
-                && !value.trim().is_empty()
+            if matches!(
+                lower.as_str(),
+                "user-agent" | "referer" | "origin" | "cookie"
+            ) && !value.trim().is_empty()
             {
                 out.insert(name, value);
             }
@@ -453,11 +455,7 @@ pub async fn capture_api_url_async(
             std::thread::sleep(Duration::from_millis(150));
             let matched = {
                 let guard = net.lock().ok()?;
-                guard
-                    .urls
-                    .iter()
-                    .find(|url| url.contains(&needle))
-                    .cloned()
+                guard.urls.iter().find(|url| url.contains(&needle)).cloned()
             };
             if let Some(url) = matched {
                 let _ = window.close();
@@ -563,12 +561,7 @@ fn poll_for_media(
                 format!("抓包命中媒体地址: {best}（候选 {} 个）", collected.len()),
             );
             let _ = window.close();
-            progress.emit_detail(
-                "sniff",
-                "ok",
-                "捕获到媒体地址",
-                Some(shorten(&best, 200)),
-            );
+            progress.emit_detail("sniff", "ok", "捕获到媒体地址", Some(shorten(&best, 200)));
             // 把播放器需要的请求头（Referer/Cookie/UA）从命中请求里带出去
             let mut headers = headers;
             if let Ok(guard) = net.lock() {
@@ -577,7 +570,10 @@ fn poll_for_media(
                         headers.entry(key.clone()).or_insert_with(|| value.clone());
                     }
                     if !extra.is_empty() {
-                        trace.push(format!("命中请求头: {}", extra.keys().cloned().collect::<Vec<_>>().join(",")));
+                        trace.push(format!(
+                            "命中请求头: {}",
+                            extra.keys().cloned().collect::<Vec<_>>().join(",")
+                        ));
                     }
                 }
             }
@@ -616,7 +612,10 @@ fn poll_for_media(
     append_candidates_trace(&mut trace, &collected);
     crate::logs::push(
         "warn",
-        format!("抓包超时（{timeout_ms} ms），未命中媒体地址，候选 {} 个", collected.len()),
+        format!(
+            "抓包超时（{timeout_ms} ms），未命中媒体地址，候选 {} 个",
+            collected.len()
+        ),
     );
     // 排障：超时时把候选打到终端（UI 里 detail 会被截断，这里保留完整列表）
     eprintln!(
@@ -625,7 +624,15 @@ fn poll_for_media(
         collected
             .iter()
             .take(40)
-            .map(|media| format!("  [{}] {}", if media.t.is_empty() { "res" } else { media.t.as_str() }, media.u))
+            .map(|media| format!(
+                "  [{}] {}",
+                if media.t.is_empty() {
+                    "res"
+                } else {
+                    media.t.as_str()
+                },
+                media.u
+            ))
             .collect::<Vec<_>>()
             .join("\n")
     );
@@ -711,7 +718,10 @@ fn media_priority(url: &str) -> Option<u8> {
     }
     let before_query = lower.split(['?', '#']).next().unwrap_or(lower.as_str());
     // 对齐 TVBox `checkVideoFormat`：`url=http...` / `.html` 是播放页/代理页，不是媒体
-    if lower.contains("url=http") || before_query.ends_with(".html") || before_query.ends_with(".htm") {
+    if lower.contains("url=http")
+        || before_query.ends_with(".html")
+        || before_query.ends_with(".htm")
+    {
         return None;
     }
     let ext = before_query.rsplit('.').next().unwrap_or("");
@@ -821,7 +831,6 @@ fn unique_label() -> String {
     )
 }
 
-
 /// HTTP 直提回退用的浏览器 UA。
 const HTTP_SNIFF_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
@@ -910,7 +919,9 @@ fn fetch_media_from_html(page_url: &str, ua: &str, referer: Option<&str>) -> Opt
         // 只跟一层 iframe：解析页常见结构是 <iframe src="播放器页">。
         let base: Option<tauri::Url> = target.parse().ok();
         for src in extract_src_attrs(&normalized) {
-            if src.starts_with("data:") || src.starts_with("blob:") || src.starts_with("javascript:")
+            if src.starts_with("data:")
+                || src.starts_with("blob:")
+                || src.starts_with("javascript:")
             {
                 continue;
             }
@@ -919,10 +930,7 @@ fn fetch_media_from_html(page_url: &str, ua: &str, referer: Option<&str>) -> Opt
                 None => None,
             };
             if let Some(absolute) = absolute {
-                if absolute.starts_with("http")
-                    && !visited.contains(&absolute)
-                    && queue.len() < 3
-                {
+                if absolute.starts_with("http") && !visited.contains(&absolute) && queue.len() < 3 {
                     queue.push(absolute);
                 }
             }
@@ -954,7 +962,9 @@ fn extract_media_urls(text: &str, base: &str) -> Vec<String> {
             while left > 0 && !is_url_delimiter(bytes[left - 1]) {
                 left -= 1;
             }
-            let mut candidate = text[left..right].trim_start_matches(['=', ':', '"', '\'']).to_string();
+            let mut candidate = text[left..right]
+                .trim_start_matches(['=', ':', '"', '\''])
+                .to_string();
             if candidate.starts_with("//") {
                 if let Some(base) = &base_url {
                     candidate = format!("{}:{}", base.scheme(), candidate);
@@ -1010,7 +1020,19 @@ fn extract_src_attrs(html: &str) -> Vec<String> {
 fn is_url_delimiter(byte: u8) -> bool {
     matches!(
         byte,
-        b'"' | b'\'' | b' ' | b'\t' | b'\r' | b'\n' | b'<' | b'>' | b')' | b'}' | b']' | b',' | b';' | b'\\'
+        b'"' | b'\''
+            | b' '
+            | b'\t'
+            | b'\r'
+            | b'\n'
+            | b'<'
+            | b'>'
+            | b')'
+            | b'}'
+            | b']'
+            | b','
+            | b';'
+            | b'\\'
     )
 }
 
@@ -1023,13 +1045,20 @@ mod tests {
         let html = r#"<script>var u = "https:\/\/cdn.example.com\/a\/index.m3u8?token=1";</script>
         <div data-src="/live/b.mp4"></div><iframe src="//p.example.com/x"></iframe>"#;
         let urls = extract_media_urls(&html.replace("\\/", "/"), "https://page.example.com/watch");
-        assert!(urls.iter().any(|u| u == "https://cdn.example.com/a/index.m3u8?token=1"));
-        assert!(urls.iter().any(|u| u == "https://page.example.com/live/b.mp4"));
+        assert!(
+            urls.iter()
+                .any(|u| u == "https://cdn.example.com/a/index.m3u8?token=1")
+        );
+        assert!(
+            urls.iter()
+                .any(|u| u == "https://page.example.com/live/b.mp4")
+        );
     }
 
     #[test]
     fn extract_src_attrs_collects_iframe_sources() {
-        let attrs = extract_src_attrs("<iframe src='https://a.example.com/p'></iframe><img src=x.png>");
+        let attrs =
+            extract_src_attrs("<iframe src='https://a.example.com/p'></iframe><img src=x.png>");
         assert_eq!(attrs, vec!["https://a.example.com/p".to_string()]);
     }
 

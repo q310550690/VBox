@@ -15,7 +15,11 @@ use tauri::{AppHandle, Manager};
 const PYTHON_SUBDIR: &str = "resources/python";
 const NODE_SUBDIR: &str = "resources/node";
 
-const PYTHON_EXE: &str = if cfg!(windows) { "python.exe" } else { "python3" };
+const PYTHON_EXE: &str = if cfg!(windows) {
+    "python.exe"
+} else {
+    "python3"
+};
 const NODE_EXE: &str = if cfg!(windows) { "node.exe" } else { "node" };
 
 /// 去掉 Windows 扩展长度路径前缀（`\\?\` / `\\?\UNC\`），得到用户可读的普通路径。
@@ -81,10 +85,7 @@ pub fn init(app: &AppHandle) {
 /// 5. 开发期：仓库内 `src-tauri/resources/{python,node}/<exe>`
 fn find_bundled(resource_dir: Option<&Path>, subdir: &str, exe: &str) -> Option<PathBuf> {
     let name = subdir.rsplit('/').next().unwrap_or(subdir);
-    let env_key = format!(
-        "VBOX_{}_BUNDLED",
-        name.to_ascii_uppercase()
-    );
+    let env_key = format!("VBOX_{}_BUNDLED", name.to_ascii_uppercase());
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(custom) = std::env::var_os(env_key) {
         candidates.push(PathBuf::from(custom));
@@ -116,11 +117,8 @@ mod tests {
     use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "vbox-embedded-{}-{}",
-            tag,
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("vbox-embedded-{}-{}", tag, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("创建临时目录失败");
         dir
@@ -164,8 +162,14 @@ mod tests {
             strip_verbatim_prefix("//?/D:/VBox/python.exe"),
             "D:/VBox/python.exe"
         );
-        assert_eq!(strip_verbatim_prefix("/usr/local/bin/python3"), "/usr/local/bin/python3");
-        assert_eq!(strip_verbatim_prefix(r"C:\Python312\python.exe"), r"C:\Python312\python.exe");
+        assert_eq!(
+            strip_verbatim_prefix("/usr/local/bin/python3"),
+            "/usr/local/bin/python3"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(r"C:\Python312\python.exe"),
+            r"C:\Python312\python.exe"
+        );
     }
 
     /// Tauri `resource_dir()` 在 Windows 上可能带 `\\?\`：探测结果必须是普通路径。
@@ -178,8 +182,8 @@ mod tests {
         std::fs::write(&python, b"").expect("写 python 失败");
 
         let verbatim = PathBuf::from(format!(r"\\?\{}", resources.to_string_lossy()));
-        let found = find_bundled(Some(&verbatim), PYTHON_SUBDIR, PYTHON_EXE)
-            .expect("未找到随包 Python");
+        let found =
+            find_bundled(Some(&verbatim), PYTHON_SUBDIR, PYTHON_EXE).expect("未找到随包 Python");
         assert_eq!(found, python);
         assert!(
             !found.to_string_lossy().contains(r"\\?\"),
@@ -214,7 +218,10 @@ mod tests {
         vbox_core::python::set_bundled(Some(&python.to_string_lossy()));
         let py = vbox_core::python::python_status();
         assert!(py.available, "内置 Python 不可用: {:?}", py.error);
-        assert_eq!(py.bundled.as_deref(), Some(python.to_string_lossy().as_ref()));
+        assert_eq!(
+            py.bundled.as_deref(),
+            Some(python.to_string_lossy().as_ref())
+        );
         assert!(
             py.dependencies.iter().all(|dep| dep.available),
             "内置 Python 缺少依赖: {:?}",
@@ -231,7 +238,11 @@ mod tests {
         let dir = temp_dir("staged-ffmpeg");
         let store = crate::ffmpeg_prefs::FfmpegPrefsStore::new(&dir, Some(resources));
         let ffmpeg = store.status();
-        assert_eq!(ffmpeg.source, "bundled", "FFmpeg 未命中随包副本: {:?}", ffmpeg);
+        assert_eq!(
+            ffmpeg.source, "bundled",
+            "FFmpeg 未命中随包副本: {:?}",
+            ffmpeg
+        );
         assert!(ffmpeg.available, "随包 FFmpeg 不可用: {:?}", ffmpeg.error);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -675,10 +675,8 @@ impl HlsProxy {
             return Err("本地服务尚未就绪".to_string());
         }
         let path_text = path.to_string_lossy();
-        let encoded = percent_encoding::utf8_percent_encode(
-            &path_text,
-            percent_encoding::NON_ALPHANUMERIC,
-        );
+        let encoded =
+            percent_encoding::utf8_percent_encode(&path_text, percent_encoding::NON_ALPHANUMERIC);
         Ok(format!("{base}/file/{encoded}"))
     }
 
@@ -743,13 +741,15 @@ impl HlsProxy {
                 media: manifest.video.clone(),
                 playlist_path: playlists.video.to_string_lossy().to_string(),
             })),
-            audio_track: Mutex::new(manifest.audio.as_ref().map(|audio| TrackInfo {
-                media: audio.clone(),
-                playlist_path: playlists
-                    .audio
-                    .as_ref()
-                    .map(|path| path.to_string_lossy().to_string())
-                    .unwrap_or_default(),
+            audio_track: Mutex::new(manifest.audio.as_ref().map(|audio| {
+                TrackInfo {
+                    media: audio.clone(),
+                    playlist_path: playlists
+                        .audio
+                        .as_ref()
+                        .map(|path| path.to_string_lossy().to_string())
+                        .unwrap_or_default(),
+                }
             })),
             meta: manifest.info.clone(),
             created_at: manifest.created_at,
@@ -1502,10 +1502,13 @@ impl Session {
             .lock()
             .map(|value| *value)
             .unwrap_or(false);
-        let Some(video) = video_track
-            .clone()
-            .or_else(|| if has_video_variant { None } else { audio_track.clone() })
-        else {
+        let Some(video) = video_track.clone().or_else(|| {
+            if has_video_variant {
+                None
+            } else {
+                audio_track.clone()
+            }
+        }) else {
             return;
         };
         let audio = if video_track.is_some() {
@@ -2165,12 +2168,13 @@ fn cache_complete(dir: &Path, manifest: &CacheManifest) -> bool {
         {
             return false;
         }
-        media.keys.iter().flatten().all(|key| {
-            cached_file_ready(dir, &key.url)
-        })
+        media
+            .keys
+            .iter()
+            .flatten()
+            .all(|key| cached_file_ready(dir, &key.url))
     };
-    media_ready(&manifest.video)
-        && manifest.audio.as_ref().map(media_ready).unwrap_or(true)
+    media_ready(&manifest.video) && manifest.audio.as_ref().map(media_ready).unwrap_or(true)
 }
 
 /// 按缓存快照生成一个本地 media playlist（URI 全部是同目录的 md5 文件名）。
@@ -2202,9 +2206,9 @@ fn build_offline_media_playlist(media: &MediaCrypto, _dir: &Path) -> Result<Stri
                         KeyMethod::SampleAes => "SAMPLE-AES",
                         KeyMethod::Aes128 => "AES-128",
                     };
-                    let iv = key
-                        .iv
-                        .unwrap_or_else(|| crate::hls_util::sequence_iv(media.media_sequence + index as u64));
+                    let iv = key.iv.unwrap_or_else(|| {
+                        crate::hls_util::sequence_iv(media.media_sequence + index as u64)
+                    });
                     out.push_str(&format!(
                         "#EXT-X-KEY:METHOD={method},URI=\"{}\",IV=0x{}\n",
                         md5_key(&key.url),
@@ -2252,7 +2256,10 @@ fn write_atomic_text(path: &Path, text: &str) -> Result<(), String> {
     }
 }
 
-fn write_offline_playlists(dir: &Path, manifest: &CacheManifest) -> Result<OfflinePlaylists, String> {
+fn write_offline_playlists(
+    dir: &Path,
+    manifest: &CacheManifest,
+) -> Result<OfflinePlaylists, String> {
     if !cache_complete(dir, manifest) {
         return Err("缓存不完整，无法离线播放/导出".to_string());
     }
