@@ -1,6 +1,6 @@
 [package]
 name = "vbox_video"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 description = "VBox 播放洞几何换算（窗口像素矩形 → mpv video-margin-ratio）"
 

@@ -1,6 +1,6 @@
 [package]
 name = "vbox_cli"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 description = "VBox 核心引擎命令行验证工具（阶段0）"
 

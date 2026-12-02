@@ -5612,7 +5612,7 @@ dependencies = [
 
 [[package]]
 name = "vbox-desktop"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -5654,7 +5654,7 @@ dependencies = [
 
 [[package]]
 name = "vbox_core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -5689,7 +5689,7 @@ dependencies = [
 
 [[package]]
 name = "vbox_jvm"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -5702,7 +5702,7 @@ dependencies = [
 
 [[package]]
 name = "vbox_player"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "libc",
  "serde",
@@ -5711,11 +5711,11 @@ dependencies = [
 
 [[package]]
 name = "vbox_session"
-version = "0.1.4"
+version = "0.1.5"
 
 [[package]]
 name = "vbox_video"
-version = "0.1.4"
+version = "0.1.5"
 
 [[package]]
 name = "vcpkg"
