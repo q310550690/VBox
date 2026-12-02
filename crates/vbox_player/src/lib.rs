@@ -1,8 +1,8 @@
 //! vbox_player：VBox 播放内核
 //!
 //! 对系统 libmpv 的薄封装，提供跨平台的播放控制（open/play/pause/seek/音量/字幕/音轨）。
-//! 真正的 libmpv FFI 在 Stage 8 接入；框架阶段只定义接口与事件模型，
-//! 保证上层（Tauri 命令层 / CLI）现在就能按接口编写调用代码，且整个 workspace 可编译。
+//! Windows 走 `wid` + d3d11；macOS 走 `gpu-next` + `macvk` 自建窗口（宿主收养），
+//! 运行时按片源 gamma 切换 `target-colorspace-hint` 以直通 HDR。
 
 pub mod event; // 播放事件模型
 pub mod ffi; // libmpv 动态加载的 C API 子集

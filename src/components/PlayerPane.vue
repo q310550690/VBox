@@ -155,6 +155,8 @@ const {
   teleportActive,
   overlayStyle,
   hdrLabel,
+  hdrOutput,
+  hdrHint,
   openingText,
   shownError,
   showErrorOverlay,
@@ -405,7 +407,10 @@ defineExpose({
       class="window-chrome"
       :class="{ 'is-hidden': !controlsVisible }"
     >
-      <span class="hdr-badge">{{ hdrLabel }}</span>
+      <!-- 徽标只表示「片源带 HDR 元数据」；是否真在 HDR 输出看 title 里的输出色彩空间 -->
+      <span class="hdr-badge" :class="{ 'is-output': hdrOutput }" :title="hdrHint">{{
+        hdrLabel
+      }}</span>
     </div>
 
     <PlayerSurface

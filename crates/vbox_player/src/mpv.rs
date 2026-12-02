@@ -1,7 +1,8 @@
 //! 播放器实例（libmpv 薄封装）
 //!
-//! 负责：动态加载 libmpv、把渲染目标（HWND）通过 `wid` 交给 mpv、发送播放命令、
-//! 在独立线程里 `mpv_wait_event` + 轮询属性，产出统一的 [`PlayerSnapshot`] 给上层。
+//! 负责：动态加载 libmpv、按平台配置视频输出（Windows `wid` / macOS `macvk`）、
+//! 发送播放命令，并在独立线程里 `mpv_wait_event` + 轮询属性，
+//! 产出统一的 [`PlayerSnapshot`] 给上层。
 //!
 //! 线程模型：
 //! - `mpv_wait_event` 只在事件线程调用（libmpv 要求单线程消费事件）；
@@ -9,7 +10,7 @@
 //!   （libmpv 的 handle 是线程安全的），因此不需要每条命令都排队；
 //! - 上层通过 `StateCallback` 拿到 5Hz 的状态快照（位置/时长/暂停/缓冲/错误…）。
 
-use std::ffi::{c_int, c_void};
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -89,6 +90,18 @@ pub struct PlayerSnapshot {
     pub video_gamma: String,
     /// HDR 信号峰值（`video-params/sig-peak`，SDR 通常为 1.0；未知/负值归一为 0）
     pub video_sig_peak: f64,
+    /// 输出侧目标原色（`video-target-params/primaries`，缺失回退 `video-out-params`）。
+    ///
+    /// 与 [`Self::video_primaries`] 的区别：后者是**片源**，这里是 mpv 实际交给
+    /// 显示器的色彩空间。HDR 直通成功时应为 `bt.2020`。
+    pub video_out_primaries: String,
+    /// 输出侧传输函数（`video-target-params/gamma`，缺失回退 `video-out-params`）。
+    ///
+    /// `pq` / `hlg` = 真的按 HDR 输出；`bt.1886` / `bt.709` = 已 tone-map 成 SDR。
+    pub video_out_gamma: String,
+    /// 输出侧峰值亮度（`video-target-params/sig-peak`，缺失回退 `video-out-params`）。
+    /// 直通时通常 ≥ 1.0；0 = 未知。
+    pub video_out_sig_peak: f64,
     /// 可选音轨（来自 mpv `track-list`；无媒体时为空）
     pub audio_tracks: Vec<PlayerTrack>,
     /// 可选字幕轨（来自 mpv `track-list`；无媒体时为空）
@@ -126,6 +139,9 @@ impl Default for PlayerSnapshot {
             video_primaries: String::new(),
             video_gamma: String::new(),
             video_sig_peak: 0.0,
+            video_out_primaries: String::new(),
+            video_out_gamma: String::new(),
+            video_out_sig_peak: 0.0,
             audio_tracks: Vec::new(),
             subtitle_tracks: Vec::new(),
             // 前端契约：没有选中轨道时统一用 "no"（表示关闭），而不是空串。
@@ -358,97 +374,7 @@ impl Player {
         self.wants_hosted_window
     }
 
-    pub fn render_api(&self) -> Option<crate::ffi::RenderApi> {
-        self.api.render
-    }
-
-    /// 在**已经 current 的 OpenGL 上下文**上创建 libmpv 渲染器，并挂上出帧回调。
-    ///
-    /// 调用方必须在创建该上下文的线程（macOS 主线程）上调用。返回的上下文要在
-    /// `terminate_destroy` 之前释放，通常通过 [`Player::set_embedded_cleanup`]。
-    pub fn create_opengl_render(
-        &self,
-        get_proc: crate::ffi::RenderGetProcFn,
-        update: crate::ffi::RenderUpdateFn,
-        update_ctx: *mut c_void,
-    ) -> Result<*mut c_void, PlayerError> {
-        let render = self
-            .api
-            .render
-            .ok_or_else(|| PlayerError::Api("libmpv 缺少渲染接口，无法内嵌播放".into()))?;
-        let api_type = c"opengl";
-        let mut gl_init = crate::ffi::MpvOpenglInitParams {
-            get_proc_address: Some(get_proc),
-            get_proc_address_ctx: std::ptr::null_mut(),
-        };
-        let mut params = [
-            crate::ffi::MpvRenderParam {
-                param_type: crate::ffi::MPV_RENDER_PARAM_API_TYPE,
-                data: api_type.as_ptr() as *mut c_void,
-            },
-            crate::ffi::MpvRenderParam {
-                param_type: crate::ffi::MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
-                data: &mut gl_init as *mut _ as *mut c_void,
-            },
-            crate::ffi::MpvRenderParam {
-                param_type: 0,
-                data: std::ptr::null_mut(),
-            },
-        ];
-        let mut ctx = std::ptr::null_mut();
-        let rc = unsafe { (render.create)(&mut ctx, self.handle, params.as_mut_ptr()) };
-        if rc < 0 || ctx.is_null() {
-            return Err(PlayerError::Api(format!(
-                "创建 libmpv OpenGL 渲染上下文失败: {}",
-                self.api.error_text(rc)
-            )));
-        }
-        unsafe { (render.set_update)(ctx, Some(update), update_ctx) };
-        Ok(ctx)
-    }
-
-    /// 把一帧画进当前 OpenGL 默认帧缓冲。必须在渲染上下文所属线程上调用。
-    pub fn render_opengl_frame(
-        render: crate::ffi::RenderContextRenderFn,
-        ctx: *mut c_void,
-        width: i32,
-        height: i32,
-    ) -> Result<(), PlayerError> {
-        if ctx.is_null() || width < 1 || height < 1 {
-            return Ok(());
-        }
-        let mut flip: c_int = 1;
-        let mut fbo = crate::ffi::MpvOpenglFbo {
-            fbo: 0,
-            w: width,
-            h: height,
-            internal_format: 0,
-        };
-        let mut params = [
-            crate::ffi::MpvRenderParam {
-                param_type: crate::ffi::MPV_RENDER_PARAM_OPENGL_FBO,
-                data: &mut fbo as *mut _ as *mut c_void,
-            },
-            crate::ffi::MpvRenderParam {
-                param_type: crate::ffi::MPV_RENDER_PARAM_FLIP_Y,
-                data: &mut flip as *mut _ as *mut c_void,
-            },
-            crate::ffi::MpvRenderParam {
-                param_type: 0,
-                data: std::ptr::null_mut(),
-            },
-        ];
-        let rc = unsafe { render(ctx, params.as_mut_ptr()) };
-        if rc < 0 {
-            Err(PlayerError::Api(format!(
-                "mpv_render_context_render 失败: {rc}"
-            )))
-        } else {
-            Ok(())
-        }
-    }
-
-    /// 注册销毁前回调（释放 OpenGL 渲染上下文）。后注册的覆盖旧的，旧回调会被直接丢掉。
+    /// 注册销毁前回调（macOS：解除 macvk 子窗口的收养）。后注册的覆盖旧的，旧回调会被直接丢掉。
     pub fn set_embedded_cleanup(&self, cleanup: impl FnOnce() + Send + 'static) {
         *self
             .embedded_cleanup
@@ -887,6 +813,11 @@ fn apply_video_output(
         ] {
             let _ = api.set_option(handle, name, value);
         }
+        // Windows HDR 输出：d3d11 交换链按显示器能力协商输出色彩空间。
+        // `auto` = 系统 HDR 开关打开且显示器支持时走 PQ/2020，否则 SDR（mpv 自动 tone-map）；
+        // 显式写出来是为了让「HDR 直通」是配置意图而不是隐式默认，也方便排障时定位。
+        #[cfg(windows)]
+        let _ = api.set_option(handle, "d3d11-output-csp", "auto");
         if target.handle != 0 {
             let _ = api.set_option(handle, "wid", &target.handle.to_string());
             let _ = api.set_option(handle, "force-window", "yes");
@@ -1070,6 +1001,10 @@ fn build_snapshot(api: &MpvApi, handle: *mut c_void, inner: &Arc<Mutex<Inner>>) 
         .get_string(handle, "video-params/gamma")
         .unwrap_or_default();
     let video_sig_peak = non_negative(api.get_double(handle, "video-params/sig-peak"));
+    // 输出侧色彩：判断「HDR 有没有真的送到显示器」的唯一依据。
+    // 顺序：video-target-params（mpv 给显示器的目标空间）→ video-out-params（最后一帧输出）。
+    let (video_out_primaries, video_out_gamma, video_out_sig_peak) =
+        read_color_params(api, handle, &["video-target-params", "video-out-params"]);
     // 轨道枚举：每次快照刷新都读一次 track-list（属性读取失败一律跳过，不 panic）
     let (audio_tracks, subtitle_tracks, active_audio_id, active_subtitle_id) =
         enumerate_tracks(api, handle);
@@ -1098,6 +1033,9 @@ fn build_snapshot(api: &MpvApi, handle: *mut c_void, inner: &Arc<Mutex<Inner>>) 
         video_primaries,
         video_gamma,
         video_sig_peak,
+        video_out_primaries,
+        video_out_gamma,
+        video_out_sig_peak,
         audio_tracks,
         subtitle_tracks,
         active_audio_id,
@@ -1233,6 +1171,39 @@ fn validate_subtitle_path(path: &str) -> Result<&str, PlayerError> {
         return Err(PlayerError::Api(format!("字幕文件不存在: {trimmed}")));
     }
     Ok(trimmed)
+}
+
+/// 读取一组色彩参数（`<prefix>/primaries`、`<prefix>/gamma`、`<prefix>/sig-peak`）。
+///
+/// 按 `prefixes` 顺序取第一个非空值：
+/// - `video-target-params`：mpv 写给显示器的目标色彩空间（HDR 直通时 gamma=pq/hlg）；
+/// - `video-out-params`：最后一帧实际输出参数（部分 VO / 旧版 mpv 只有这个）。
+///
+/// 两者都缺时返回空串 / 0 —— 宁可显示「未知」，也不把片源参数冒充成输出参数。
+fn read_color_params(
+    api: &MpvApi,
+    handle: *mut c_void,
+    prefixes: &[&str],
+) -> (String, String, f64) {
+    let mut primaries = String::new();
+    let mut gamma = String::new();
+    let mut sig_peak = 0.0;
+    for prefix in prefixes {
+        if gamma.is_empty() {
+            gamma = api
+                .get_string(handle, &format!("{prefix}/gamma"))
+                .unwrap_or_default();
+        }
+        if primaries.is_empty() {
+            primaries = api
+                .get_string(handle, &format!("{prefix}/primaries"))
+                .unwrap_or_default();
+        }
+        if sig_peak <= 0.0 {
+            sig_peak = non_negative(api.get_double(handle, &format!("{prefix}/sig-peak")));
+        }
+    }
+    (primaries, gamma, sig_peak)
 }
 
 /// 把 mpv 返回的 f64 归一为非负有限值（NaN / inf / 负数 → 0）。

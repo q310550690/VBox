@@ -1,8 +1,9 @@
 //! 渲染目标抽象
 //!
-//! libmpv 需要把一个窗口（HWND / NSView / X11 Window）作为渲染表面。
-//! 这里抽象成跨平台句柄，Stage 8 传给 libmpv 的 `wid` 参数。
-//! 降级方案：独立无边框 mpv 窗口（方案第 2 节架构图提及）。
+//! - Windows / Linux X11：`handle` 直接作为 libmpv 的 `wid`。
+//! - macOS：`handle` 非 0 只表示「要内嵌」；mpv 用 `gpu-context=macvk` 自建窗口，
+//!   宿主再把它收成子窗口，因此不会把这个指针当 `wid` 用。
+//! - `handle = 0`：由 mpv 自建独立窗口（降级方案）。
 
 /// 跨平台渲染目标
 #[derive(Debug, Clone)]

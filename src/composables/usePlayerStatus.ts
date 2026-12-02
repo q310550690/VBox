@@ -46,7 +46,7 @@ export function usePlayerStatus(options: {
     }
   })
 
-  /** HDR / 宽色域标识（来自 mpv video-params；SDR 片源为空，不显示徽标） */
+  /** 片源色彩标识（mpv video-params）：只说明「这是 HDR 片源」，不代表正在 HDR 输出 */
   const hdrLabel = computed(() => {
     const gamma = options.playerState.value.videoGamma
     const primaries = options.playerState.value.videoPrimaries
@@ -54,6 +54,26 @@ export function usePlayerStatus(options: {
     if (gamma === 'hlg') return 'HLG'
     if (primaries === 'bt.2020') return '宽色域'
     return ''
+  })
+
+  /**
+   * 是否真的在按 HDR 输出（mpv video-target-params，回退 video-out-params）。
+   *
+   * 与 hdrLabel 的区别：hdrLabel 亮只说明片源带 HDR 元数据，SDR 显示器上同样会亮。
+   * 这里为 true 才意味着 mpv 把 PQ/HLG 交给了显示器。
+   */
+  const hdrOutput = computed(() => {
+    const gamma = options.playerState.value.videoOutGamma
+    return gamma === 'pq' || gamma === 'hlg'
+  })
+
+  /** 徽标悬浮说明：把「片源 HDR」与「HDR 输出」分开，避免把 tone-map 当成直通 */
+  const hdrHint = computed(() => {
+    if (!hdrLabel.value) return ''
+    if (hdrOutput.value) {
+      return `${hdrLabel.value} 片源 · 正在 HDR 输出（${options.playerState.value.videoOutGamma.toUpperCase()}）`
+    }
+    return `${hdrLabel.value} 片源 · 当前为 SDR 输出（系统 HDR 未开 / 显示器不支持 / 已 tone-map）`
   })
 
   /** 解析 / 打开中的文案 */
@@ -112,6 +132,8 @@ export function usePlayerStatus(options: {
     teleportActive,
     overlayStyle,
     hdrLabel,
+    hdrOutput,
+    hdrHint,
     openingText,
     shownError,
     showErrorOverlay,

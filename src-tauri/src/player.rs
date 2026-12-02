@@ -1,14 +1,15 @@
 //! 播放器状态与 Tauri 命令
 //!
-//! 渲染架构（对齐 soia 的做法）：
+//! 渲染架构：
 //! - Windows：libmpv 以主窗口 HWND 作为 `--wid`，把视频画在窗口本体上。
-//! - macOS：新版 mpv 没有 cocoa `wid`。播放器使用 `vo=libmpv`，把画面画进详情页窗格
-//!   对应的 NSOpenGLView，不弹出独立 mpv 窗口。
+//! - macOS：新版 mpv 没有 cocoa `wid`。`vo=gpu-next` + `gpu-context=macvk` 由 mpv 自建
+//!   `NSWindow`，`macos_video` 把它收成主窗口的无边框子窗口贴到播放洞；HDR 时按片源
+//!   gamma 打开 `target-colorspace-hint`，并把 WebView 图层中间挖开以取得 EDR headroom。
 //! - WebView 背景透明（窗口 `transparent: true`），前端在播放器窗格处用 clip-path 挖洞，
 //!   洞内不绘制 HTML → 露出下层的视频；控制条/浮层是 webview 层，盖在视频上方；
 //! - 前端把窗格 rect 上报给 Rust。Windows 用 `video-margin-ratio-*` 把画面限制在窗格内；
-//!   macOS 直接把 OpenGL 视图挪到这个矩形上。
-//! - 这样不需要额外的原生子窗口：WebView2 的 DirectComposition 会盖住普通子窗口，
+//!   macOS 直接给 macvk 子窗口设 frame。
+//! - Windows 不用原生子窗口：WebView2 的 DirectComposition 会盖住普通子窗口，
 //!   而窗口本体的渲染在 DComp 之下，透明 webview 正好能把它露出来。
 //!
 //! macOS 注意：需要 `tauri` 的 `macos-private-api` feature + `app.macOSPrivateApi: true`
@@ -439,10 +440,16 @@ impl PlayerHub {
                         format!("软解（硬解未生效，requested={requested}）")
                     }
                 };
+                // 输出色彩：区分「片源是 HDR」和「屏幕真的在 HDR 输出」的唯一日志依据。
+                let out_color = if state.video_out_gamma.is_empty() {
+                    "n/a".to_string()
+                } else {
+                    format!("{}/sigpeak={:.2}", state.video_out_gamma, state.video_out_sig_peak)
+                };
                 crate::logs::push(
                     "info",
                     format!(
-                        "播放器状态={} pos={:.1}s dur={:.1}s size={}x{} fps={:.2} hwdec={} drops={}/{} ready={}{}",
+                        "播放器状态={} pos={:.1}s dur={:.1}s size={}x{} fps={:.2} hwdec={} out={} drops={}/{} ready={}{}",
                         state.status,
                         state.position_sec,
                         state.duration_sec,
@@ -450,6 +457,7 @@ impl PlayerHub {
                         state.height,
                         state.container_fps,
                         hwdec_label,
+                        out_color,
                         state.frame_drops,
                         state.decoder_frame_drops,
                         state.video_ready,
@@ -1391,6 +1399,8 @@ pub async fn player_window_open(
             tauri::WebviewUrl::App("index.html#/player-window".into()),
         )
         .title("VBox 播放器")
+        // 透明是给窗口 UI 的圆角/浮层用的。HDR 直通若因 DWM 合感受损（Windows），
+        // 先在这里关闭 transparent 复测；macOS 的 HDR 走 macos_video 挖洞（见该模块注释）。
         .transparent(true)
         .min_inner_size(320.0, 180.0);
         match request.origin_rect {

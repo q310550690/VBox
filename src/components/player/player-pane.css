@@ -71,3 +71,11 @@
   background: linear-gradient(135deg, #f5d76e, #e8b84b);
   box-shadow: 0 1px 6px rgba(0, 0, 0, 0.35);
 }
+
+/* 真的在 HDR 输出（video-target-params = pq/hlg）时加一圈高光；
+   只有金色底 = 片源带 HDR 元数据但当前是 SDR 输出（已 tone-map）。 */
+.hdr-badge.is-output {
+  box-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.7),
+    0 1px 10px rgba(245, 215, 110, 0.55);
+}

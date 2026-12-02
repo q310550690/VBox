@@ -87,6 +87,10 @@ function normalizeState(raw: unknown): PlayerState {
     videoPrimaries: typeof payload.videoPrimaries === 'string' ? payload.videoPrimaries : '',
     videoGamma: typeof payload.videoGamma === 'string' ? payload.videoGamma : '',
     videoSigPeak: num(payload.videoSigPeak),
+    videoOutPrimaries:
+      typeof payload.videoOutPrimaries === 'string' ? payload.videoOutPrimaries : '',
+    videoOutGamma: typeof payload.videoOutGamma === 'string' ? payload.videoOutGamma : '',
+    videoOutSigPeak: num(payload.videoOutSigPeak),
     audioTracks: normalizeTracks(payload.audioTracks),
     subtitleTracks: normalizeTracks(payload.subtitleTracks),
     activeAudioId:

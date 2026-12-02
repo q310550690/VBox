@@ -87,7 +87,7 @@ window-vibrancy = "0.6"
 webview2-com = "0.39"
 windows-core = "0.62"
 
-# macOS 内嵌播放：NSOpenGLView + libmpv 渲染 API（新版 mpv 不再支持 cocoa wid）。
+# macOS 内嵌播放：gpu-context=macvk 自建窗口 + 宿主收养（新版 mpv 不再支持 cocoa wid）。
 # 版本与 tauri 的传递依赖保持一致（见 Cargo.lock），避免重复引入 objc2 运行时。
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

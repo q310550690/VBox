@@ -342,6 +342,12 @@ export interface PlayerState {
   videoGamma: string
   /** HDR 信号峰值（mpv video-params/sig-peak，SDR 约 1.0；0 = 未知） */
   videoSigPeak: number
+  /** 输出侧目标原色（mpv video-target-params/primaries，回退 video-out-params；空串 = 未知） */
+  videoOutPrimaries: string
+  /** 输出侧传输函数（pq / hlg = 正在 HDR 输出；bt.1886 / bt.709 = SDR 输出） */
+  videoOutGamma: string
+  /** 输出侧峰值亮度（mpv video-target-params/sig-peak；0 = 未知） */
+  videoOutSigPeak: number
   /** 可选音轨（来自 mpv track-list） */
   audioTracks: PlayerTrack[]
   /** 可选字幕轨（来自 mpv track-list） */
