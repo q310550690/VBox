@@ -413,6 +413,14 @@ export function playerSetRect(rect: { x: number; y: number; width: number; heigh
 export function playerSetVisible(visible: boolean) {
   return invoke<void>('player_set_visible', { visible })
 }
+// 控制条弹层打开时补上 HDR 挖洞，避免菜单被裁切
+export function playerSetChromeOverlay(open: boolean) {
+  return invoke<void>('player_set_chrome_overlay', { open })
+}
+// 按住小窗任意位置拖动窗口
+export function playerDragWindow() {
+  return invoke<void>('player_drag_window')
+}
 // 读取当前播放器状态
 export function playerState() {
   return invoke<PlayerState>('player_state')

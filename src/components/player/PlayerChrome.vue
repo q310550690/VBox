@@ -138,7 +138,6 @@ const emit = defineEmits<{
   (e: 'select-plugin-preset', id: string, preset: string): void
   (e: 'toggle-plugin', id: string, enabled: boolean): void
   (e: 'rate', value: number): void
-  (e: 'toggle-mini'): void
   (e: 'pop-out'): void
   (e: 'pop-in'): void
   (e: 'toggle-pip'): void
@@ -155,7 +154,10 @@ const emit = defineEmits<{
 <template>
   <Teleport to="body" :disabled="!teleportActive">
     <div
-      :class="teleportActive ? 'player-overlay' : 'player-chrome-host'"
+      :class="[
+        teleportActive ? 'player-overlay' : 'player-chrome-host',
+        { 'is-pip': teleportActive && pip },
+      ]"
       :style="teleportActive ? overlayStyle : undefined"
       @mouseenter="teleportActive && emit('activity', $event)"
       @mousemove="teleportActive && emit('activity', $event)"
@@ -274,7 +276,6 @@ const emit = defineEmits<{
         :visible="controlsVisible"
         :fullscreen="fullscreen"
         :mini="mini"
-        :allow-mini="!windowMode"
         :allow-pop-out="allowPopOut"
         :allow-pop-in="allowPopIn"
         :allow-pip="allowPip"
@@ -313,7 +314,6 @@ const emit = defineEmits<{
         @toggle-plugin="(id: string, enabled: boolean) => emit('toggle-plugin', id, enabled)"
         @select-plugin-preset="(id: string, preset: string) => emit('select-plugin-preset', id, preset)"
         @rate="(value: number) => emit('rate', value)"
-        @toggle-mini="emit('toggle-mini')"
         @fullscreen="emit('fullscreen')"
         @pop-out="emit('pop-out')"
         @pop-in="emit('pop-in')"
@@ -358,6 +358,13 @@ const emit = defineEmits<{
   background: transparent;
   pointer-events: auto;
   cursor: pointer;
+}
+
+/* 小窗没有标题栏：按住画面拖动，光标提示可拖 */
+.player-overlay.is-pip,
+.player-overlay.is-pip .overlay-hit,
+.player-overlay.is-pip .overlay-hit:active {
+  cursor: grab;
 }
 
 .player-overlay.hide-cursor .overlay-hit {

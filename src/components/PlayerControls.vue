@@ -1,7 +1,7 @@
 <!-- 播放器控制条（受控组件）：悬浮在视频底部，跟随鼠标移入显隐（显隐逻辑由 PlayerPane 统一控制）
      - 第一行：可拖拽进度条（约占 90%）+ 右侧总时长；进度点上方浮动当前时间
      - 第二行：左「上一集 / 播放·暂停 / 下一集 / 重播 / 循环 / 选集 / 片头 / 片尾」
-              右「下载与保存（保存本集 + 本片边下边播） / 弹幕 / 字幕 / 音轨 / 画质（Anime4K 超分） / 倍速 / 音量 / 小窗 / 弹窗 / 全屏」
+              右「下载与保存（保存本集 + 本片边下边播） / 弹幕 / 字幕 / 音轨 / 画质（Anime4K 超分） / 倍速 / 音量 / 小窗播放 / 全屏」
      - 只负责展示与 emit；播放命令、状态、持久化都在 PlayerPane / usePlayer 内 -->
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
@@ -22,8 +22,6 @@ const props = withDefaults(
     fullscreen?: boolean
     /** 是否处于小窗态 */
     mini?: boolean
-  /** 独立播放器窗口内无「页内小窗」概念，隐藏小窗按钮 */
-  allowMini?: boolean
   /** 独立播放器窗口内隐藏「弹窗播放」（本身已是独立窗口） */
   allowPopOut?: boolean
   /** 独立播放器窗口内显示「收回内嵌播放」 */
@@ -69,7 +67,6 @@ const props = withDefaults(
     visible: true,
     fullscreen: false,
     mini: false,
-  allowMini: true,
     allowPopOut: true,
     allowPopIn: false,
     allowPip: false,
@@ -113,7 +110,6 @@ const emit = defineEmits<{
   (e: 'select-plugin-preset', id: string, preset: string): void
   (e: 'toggle-plugin', id: string, enabled: boolean): void
   (e: 'rate', value: number): void
-  (e: 'toggle-mini'): void
   (e: 'pop-out'): void
   (e: 'pop-in'): void
   (e: 'toggle-pip'): void
@@ -135,7 +131,7 @@ const COLLAPSE_STEP = 32
 /** 左侧从右往左收起：片尾 → 片头 → 循环 → 重播（播放/上一集/下一集/选集保留） */
 const LEFT_COLLAPSE_ORDER = ['outro', 'intro', 'loop', 'replay'] as const
 /** 右侧按原有顺序从内侧收起，音量/全屏始终保留 */
-const RIGHT_COLLAPSE_ORDER = ['danmaku', 'enhance', 'rate', 'mini'] as const
+const RIGHT_COLLAPSE_ORDER = ['danmaku', 'enhance', 'rate'] as const
 type LeftCollapseKey = (typeof LEFT_COLLAPSE_ORDER)[number]
 type RightCollapseKey = (typeof RIGHT_COLLAPSE_ORDER)[number]
 
@@ -465,6 +461,12 @@ function supportsPresets(plugin: PluginInfo) {
 function onPopToggle() {
   if (props.allowPopIn) emit('pop-in')
   else emit('pop-out')
+}
+
+/** 小窗里原来的「放大窗口」改为收回详情页内嵌；普通独立窗口仍可缩回小窗 */
+function onPipButton() {
+  if (props.pip) emit('pop-in')
+  else emit('toggle-pip')
 }
 
 function onPluginClick(plugin: PluginInfo) {
@@ -1331,56 +1333,31 @@ function episodeText(episode: Episode, index: number): string {
           </div>
         </el-popover>
 
-        <!-- 小窗（独立播放器窗口内隐藏） -->
-        <el-tooltip
-          v-if="allowMini && !isRightCollapsed('mini')"
-          :content="mini ? '退出小窗' : '小窗播放'"
-          placement="top"
-          :show-after="400"
-        >
-          <button
-            type="button"
-            class="pc-btn"
-            :class="{ 'is-active': mini }"
-            :disabled="fullscreen"
-            :aria-pressed="mini"
-            aria-label="小窗播放"
-            @click="emit('toggle-mini')"
-          >
-            <MorphIcon
-              :name="mini ? 'quit-pip' : 'pip'"
-              :size="18"
-            />
-          </button>
-        </el-tooltip>
-
-        <!-- PiP 小窗：独立窗口内把同一窗口缩成右下角置顶小窗（不重建播放器） -->
+        <!-- 小窗：收回内嵌。普通独立窗口：缩回置顶小窗 -->
         <el-tooltip
           v-if="allowPip"
-          :content="pip ? '放大窗口' : '小窗播放（置顶）'"
+          :content="pip ? '收回内嵌' : '小窗播放（置顶）'"
           placement="top"
           :show-after="400"
         >
           <button
             type="button"
             class="pc-btn"
-            :class="{ 'is-active': pip }"
             :disabled="disabled"
-            :aria-pressed="pip"
-            :aria-label="pip ? '放大窗口' : '小窗播放'"
-            @click="emit('toggle-pip')"
+            :aria-label="pip ? '收回内嵌' : '小窗播放'"
+            @click="onPipButton"
           >
             <MorphIcon
-              :name="pip ? 'square-arrow-right-up' : 'to-pip'"
+              :name="pip ? 'quit-pip' : 'to-pip'"
               :size="18"
             />
           </button>
         </el-tooltip>
 
-        <!-- 弹窗播放 / 收回内嵌：主窗切到独立播放器窗口，独立窗口里收回详情页内嵌 -->
+        <!-- 弹窗播放 / 收回内嵌。小窗已由上面的按钮收回，这里不再重复 -->
         <el-tooltip
-          v-if="allowPopOut || allowPopIn"
-          :content="allowPopIn ? '收回内嵌播放' : '小窗播放（独立置顶）'"
+          v-if="(allowPopOut || allowPopIn) && !(allowPip && pip)"
+          :content="allowPopIn ? '收回内嵌播放' : '小窗播放'"
           placement="top"
           :show-after="400"
         >
@@ -1589,17 +1566,6 @@ function episodeText(episode: Episode, index: number): string {
                 </button>
               </div>
             </el-popover>
-            <button
-              v-if="allowMini && isRightCollapsed('mini')"
-              type="button"
-              class="track-item"
-              :class="{ 'is-current': mini }"
-              :disabled="disabled || fullscreen"
-              @click="moreRightOpen = false; emit('toggle-mini')"
-            >
-              <SolarIcon :name="mini ? 'quit-pip' : 'pip'" :size="14" />
-              <span class="track-text">{{ mini ? '退出小窗' : '小窗播放' }}</span>
-            </button>
           </div>
         </el-popover>
       </div>

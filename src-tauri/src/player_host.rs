@@ -55,11 +55,8 @@ impl Frame {
     fn lerp(from: Frame, to: Frame, t: f64) -> Frame {
         let t = t.clamp(0.0, 1.0);
         let mix = |a: i32, b: i32| a + ((b - a) as f64 * t).round() as i32;
-        let mixu = |a: u32, b: u32| {
-            (a as f64 + ((b as f64) - (a as f64)) * t)
-                .round()
-                .max(1.0) as u32
-        };
+        let mixu =
+            |a: u32, b: u32| (a as f64 + ((b as f64) - (a as f64)) * t).round().max(1.0) as u32;
         Frame {
             x: mix(from.x, to.x),
             y: mix(from.y, to.y),
@@ -221,7 +218,12 @@ fn default_window_frame(app: &AppHandle, window: &tauri::WebviewWindow) -> Frame
             w: w.min(a.w.max(1)),
             h: h.min(a.h.max(1)),
         },
-        None => Frame { x: 120, y: 90, w, h },
+        None => Frame {
+            x: 120,
+            y: 90,
+            w,
+            h,
+        },
     }
 }
 
@@ -254,9 +256,9 @@ pub fn set_mode(app: &AppHandle, mode: StageMode) -> Result<StageMode, String> {
                 let _ = window.set_decorations(true);
                 let _ = window.set_always_on_top(false);
                 let _ = window.set_skip_taskbar(false);
-                let target = inner.window_frame.unwrap_or_else(|| {
-                    default_window_frame(app, &window)
-                });
+                let target = inner
+                    .window_frame
+                    .unwrap_or_else(|| default_window_frame(app, &window));
                 apply_frame(&window, target);
             }
             let _ = window.set_focus();
@@ -347,11 +349,13 @@ pub fn settle(app: &AppHandle) {
         return;
     }
 
+    // 动画期间如果用户又切了形态（例如小窗进全屏），停在新形态上，不再把窗口拉回这次的目标。
+    let expected = mode;
     let handle = app.clone();
     std::thread::spawn(move || {
         const STEPS: i32 = 12;
         for step in 1..=STEPS {
-            if lock_state().mode != Some(StageMode::Window) {
+            if lock_state().mode != Some(expected) {
                 return;
             }
             let Some(window) = handle.get_webview_window(PLAYER_WINDOW_LABEL) else {

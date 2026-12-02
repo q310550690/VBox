@@ -71,6 +71,54 @@ type WaitEventFn = unsafe extern "C" fn(*mut c_void, c_double) -> *mut MpvEvent;
 type ErrorStringFn = unsafe extern "C" fn(c_int) -> *const c_char;
 type FreeFn = unsafe extern "C" fn(*mut c_void);
 
+/* ---------------- libmpv render API（macOS 内嵌；新版 mpv 不再支持 wid） ---------------- */
+
+pub const MPV_RENDER_PARAM_API_TYPE: c_int = 1;
+pub const MPV_RENDER_PARAM_OPENGL_INIT_PARAMS: c_int = 2;
+pub const MPV_RENDER_PARAM_OPENGL_FBO: c_int = 3;
+pub const MPV_RENDER_PARAM_FLIP_Y: c_int = 4;
+
+/// `mpv_render_param`。`param_type` 是 C 枚举（int），后面跟一个指针。
+#[repr(C)]
+pub struct MpvRenderParam {
+    pub param_type: c_int,
+    pub data: *mut c_void,
+}
+
+/// `mpv_opengl_init_params`
+#[repr(C)]
+pub struct MpvOpenglInitParams {
+    pub get_proc_address: Option<unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void>,
+    pub get_proc_address_ctx: *mut c_void,
+}
+
+/// `mpv_opengl_fbo`。`fbo = 0` 表示画到当前上下文的默认帧缓冲。
+#[repr(C)]
+pub struct MpvOpenglFbo {
+    pub fbo: c_int,
+    pub w: c_int,
+    pub h: c_int,
+    pub internal_format: c_int,
+}
+
+pub type RenderGetProcFn = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
+pub type RenderUpdateFn = unsafe extern "C" fn(*mut c_void);
+pub type RenderContextCreateFn =
+    unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *mut MpvRenderParam) -> c_int;
+pub type RenderContextSetUpdateFn =
+    unsafe extern "C" fn(*mut c_void, Option<RenderUpdateFn>, *mut c_void);
+pub type RenderContextRenderFn = unsafe extern "C" fn(*mut c_void, *mut MpvRenderParam) -> c_int;
+pub type RenderContextFreeFn = unsafe extern "C" fn(*mut c_void);
+
+/// 宿主把视频画进自己的 OpenGL 视图时用到的函数指针。符号缺失时为 None。
+#[derive(Clone, Copy)]
+pub struct RenderApi {
+    pub create: RenderContextCreateFn,
+    pub set_update: RenderContextSetUpdateFn,
+    pub render: RenderContextRenderFn,
+    pub free: RenderContextFreeFn,
+}
+
 /// 动态加载后的 libmpv API 表。
 pub struct MpvApi {
     module: *mut c_void,
@@ -85,6 +133,7 @@ pub struct MpvApi {
     pub wait_event: WaitEventFn,
     pub error_string: ErrorStringFn,
     pub free: FreeFn,
+    pub render: Option<RenderApi>,
 }
 
 unsafe impl Send for MpvApi {}
@@ -146,6 +195,27 @@ impl MpvApi {
                 unsafe { std::mem::transmute::<*mut c_void, $ty>(ptr) }
             }};
         }
+        macro_rules! sym_opt {
+            ($name:literal, $ty:ty) => {{
+                let ptr = unsafe { get_proc_address(module, $name) };
+                if ptr.is_null() {
+                    None
+                } else {
+                    Some(unsafe { std::mem::transmute::<*mut c_void, $ty>(ptr) })
+                }
+            }};
+        }
+        let render = match (
+            sym_opt!("mpv_render_context_create", RenderContextCreateFn),
+            sym_opt!("mpv_render_context_set_update_callback", RenderContextSetUpdateFn),
+            sym_opt!("mpv_render_context_render", RenderContextRenderFn),
+            sym_opt!("mpv_render_context_free", RenderContextFreeFn),
+        ) {
+            (Some(create), Some(set_update), Some(render), Some(free)) => {
+                Some(RenderApi { create, set_update, render, free })
+            }
+            _ => None,
+        };
         Ok(Self {
             module,
             create: sym!("mpv_create", CreateFn),
@@ -159,6 +229,7 @@ impl MpvApi {
             wait_event: sym!("mpv_wait_event", WaitEventFn),
             error_string: sym!("mpv_error_string", ErrorStringFn),
             free: sym!("mpv_free", FreeFn),
+            render,
         })
     }
 

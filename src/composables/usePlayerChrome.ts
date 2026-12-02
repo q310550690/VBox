@@ -11,7 +11,7 @@ import {
   type Ref,
 } from 'vue'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { formatError, isTauri, playerStageState, playerWindowSetMode } from '@/api'
+import { formatError, isTauri, playerDragWindow, playerSetChromeOverlay, playerStageState, playerWindowSetMode } from '@/api'
 import type { PlayerState } from '@/types'
 
 type Notify = (text: string, level?: 'success' | 'info' | 'warning' | 'error') => unknown
@@ -70,6 +70,12 @@ export function usePlayerChrome(options: {
 
   /** 全屏切换请求进行中（防止连点导致窗口状态与本地状态错位） */
   let fullscreenBusy = false
+  /** 这次全屏是从小窗进去的：退出后要回到无边框小窗，而不是留下系统标题栏 */
+  let fullscreenFromPip = false
+  /** 我们正在要求的全屏状态。动画中途系统会短暂报相反值，这段时间不要跟着改图标 */
+  let fullscreenIntent: boolean | null = null
+  let borderlessTimers: number[] = []
+  let unlistenResize: (() => void) | null = null
   /** 组件已卸载：不再补发 rect 同步（卸载时 fullscreen 复位会触发 watcher） */
   let paneDisposed = false
   /** 全屏后窗口尺寸会分几帧才稳定：补发几次 rect 同步，避免 mpv 视频洞错位 */
@@ -109,6 +115,76 @@ export function usePlayerChrome(options: {
     document.documentElement.classList.add('player-shell-solid')
   }
 
+  function clearBorderlessTimers() {
+    for (const id of borderlessTimers) window.clearTimeout(id)
+    borderlessTimers = []
+  }
+
+  /**
+   * macOS 退出全屏时会把无边框窗口的红绿灯标题栏加回来。
+   * 主窗口一直无边框；从小窗进的全屏退出后回到小窗。普通独立窗口保留标题栏。
+   */
+  async function restoreUndecorated() {
+    if (!isTauri || paneDisposed) return
+    const win = getCurrentWindow()
+    try {
+      if (await win.isFullscreen()) return
+    } catch {
+      return
+    }
+    if (windowMode.value) {
+      if (!(pip.value || fullscreenFromPip)) return
+      fullscreenFromPip = false
+      try {
+        const mode = await playerWindowSetMode('pip')
+        pip.value = mode === 'pip'
+      } catch {
+        /* 窗口已关：忽略 */
+      }
+      return
+    }
+    try {
+      await win.setDecorations(false)
+    } catch {
+      /* 忽略 */
+    }
+  }
+
+  /** 标题栏是退出动画结束后才冒出来的，所以多补几次 */
+  function scheduleBorderlessRepair() {
+    clearBorderlessTimers()
+    const repair = () => {
+      if (!paneDisposed) void restoreUndecorated()
+    }
+    repair()
+    for (const delay of [80, 240, 600]) {
+      borderlessTimers.push(window.setTimeout(repair, delay))
+    }
+  }
+
+  /** 绿按钮 / Esc 直接退出系统全屏时，按钮图标和外壳要跟着复位 */
+  async function syncNativeFullscreen() {
+    if (!isTauri || paneDisposed || fullscreenBusy) return
+    let native = false
+    try {
+      native = await getCurrentWindow().isFullscreen()
+    } catch {
+      return
+    }
+    if (fullscreenIntent !== null && native !== fullscreenIntent) return
+    if (native === fullscreen.value) return
+    if (!native) fullscreenFromPip = fullscreenFromPip || pip.value
+    fullscreen.value = native
+    applyFullscreenChrome(native)
+    if (native) {
+      showControls.value = true
+      scheduleHide()
+    } else {
+      scheduleBorderlessRepair()
+    }
+    scheduleFullscreenSync()
+  }
+
   /** 调用 Tauri 窗口 API 切换系统全屏；失败时退回窗格 CSS 全屏（不影响播放本身） */
   async function setWindowFullscreen(on: boolean) {
     if (!isTauri) return
@@ -124,12 +200,17 @@ export function usePlayerChrome(options: {
     if (fullscreenBusy) return
     fullscreenBusy = true
     const next = !fullscreen.value
+    fullscreenIntent = next
     try {
       if (next) mini.value = false
-      // 从小窗进全屏：先把窗口几何恢复成普通窗口，否则原生全屏会带着置顶/无边框状态。
-      if (next && pip.value) {
-        await playerWindowSetMode('window').catch(() => null)
-        pip.value = false
+      // 小窗进全屏只取消置顶。切到普通窗口会打开系统标题栏，退出全屏后红绿灯就留在那里。
+      if (next && windowMode.value && pip.value) {
+        fullscreenFromPip = true
+        try {
+          await getCurrentWindow().setAlwaysOnTop(false)
+        } catch {
+          /* 忽略 */
+        }
       }
       await setWindowFullscreen(next)
       fullscreen.value = next
@@ -138,11 +219,18 @@ export function usePlayerChrome(options: {
       if (next) {
         showControls.value = true
         scheduleHide()
+      } else {
+        scheduleBorderlessRepair()
       }
       await afterLayoutChange()
       scheduleFullscreenSync()
     } finally {
       fullscreenBusy = false
+      const intent = next
+      // 退出动画结束前系统仍可能报「还在全屏」，这段时间别把图标又点亮
+      window.setTimeout(() => {
+        if (fullscreenIntent === intent) fullscreenIntent = null
+      }, 700)
     }
   }
 
@@ -279,21 +367,48 @@ export function usePlayerChrome(options: {
   onMounted(() => {
     syncRect(stageRef.value)
     window.addEventListener('keydown', onKeydown)
+    window.addEventListener('pointerdown', onPipPointerDown, true)
     void setVisible(mediaActive.value)
-    // 独立窗口可能是以 PiP 形态打开的：同步一次，控制条才显示「放大窗口」。
+    // 独立窗口可能是以 PiP 形态打开的：同步一次，控制条才显示「收回内嵌」。
     void syncStageMode()
+    if (isTauri) {
+      void getCurrentWindow()
+        .onResized(() => {
+          void syncNativeFullscreen()
+        })
+        .then((off) => {
+          unlistenResize = off
+        })
+        .catch(() => {
+          /* 非 Tauri 环境忽略 */
+        })
+    }
   })
 
   onBeforeUnmount(() => {
     paneDisposed = true
+    unlistenResize?.()
+    unlistenResize = null
     window.removeEventListener('keydown', onKeydown)
+    window.removeEventListener('pointerdown', onPipPointerDown, true)
+    stopSurfaceDragTracking()
     clearHideTimer()
     clearClickTimer()
+    clearBorderlessTimers()
     // 离开播放页时务必退出系统全屏并恢复外壳，避免把整个应用卡在无标题栏的全屏态
     if (fullscreen.value) {
       fullscreen.value = false
       applyFullscreenChrome(false)
       void setWindowFullscreen(false)
+      if (!windowMode.value) {
+        for (const delay of [0, 200, 600]) {
+          window.setTimeout(() => {
+            void getCurrentWindow().setDecorations(false).catch(() => {
+              /* 窗口可能已关 */
+            })
+          }, delay)
+        }
+      }
     }
     void setVisible(false)
     stopRectSync()
@@ -343,6 +458,7 @@ export function usePlayerChrome(options: {
   /** 控制条弹层开关（弹层 teleport 到 body，鼠标会离开窗格） */
   function onPanelToggle(open: boolean) {
     panelOpen.value = open
+    void playerSetChromeOverlay(open)
     if (open) {
       showControls.value = true
       clearHideTimer()
@@ -441,9 +557,20 @@ export function usePlayerChrome(options: {
   let dragPress: { x: number; y: number } | null = null
   let dragStarted = false
 
-  function onSurfacePointerDown(event: PointerEvent) {
-    // 只有独立小窗需要：普通窗口有标题栏，全屏不该拖
-    if (!windowMode.value || !pip.value || event.button !== 0) return
+  /** 按钮、进度、滑杆、弹出菜单仍要点击，不拿来拖窗口 */
+  function blocksWindowDrag(target: EventTarget | null): boolean {
+    const el = target instanceof Element ? target : null
+    return Boolean(
+      el?.closest(
+        'button, a, input, textarea, select, .progress, .el-slider, .el-popper, .el-scrollbar, .track-item',
+      ),
+    )
+  }
+
+  function onPipPointerDown(event: PointerEvent) {
+    // 只有无边框小窗需要。普通窗口有标题栏，全屏不该拖。
+    if (!windowMode.value || !pip.value || fullscreen.value || event.button !== 0) return
+    if (blocksWindowDrag(event.target)) return
     dragPress = { x: event.clientX, y: event.clientY }
     dragStarted = false
     window.addEventListener('pointermove', onSurfacePointerMove)
@@ -457,16 +584,8 @@ export function usePlayerChrome(options: {
     if (Math.hypot(dx, dy) < 4) return
     dragStarted = true
     stopSurfaceDragTracking()
-    void (async () => {
-      try {
-        // 交给 Windows 的原生拖动：窗口会跟手移动，直到松开
-        await getCurrentWindow().startDragging()
-      } catch {
-        /* 非 Tauri / 窗口已关闭：忽略 */
-      }
-      suppressSurfaceClickUntil = Date.now() + 400
-      dragStarted = false
-    })()
+    suppressSurfaceClickUntil = Date.now() + 400
+    void playerDragWindow()
   }
 
   function onSurfacePointerUp() {
@@ -535,9 +654,6 @@ export function usePlayerChrome(options: {
     onPanelToggle,
     onKeydown,
     onSurfaceClick,
-    onSurfacePointerDown,
-    onSurfacePointerMove,
-    onSurfacePointerUp,
     onOverlayClick,
     onOverlayDblClick,
     prepareRelease,
