@@ -249,7 +249,7 @@ pub fn network_prefs(store: State<'_, NetworkPrefsStore>) -> NetworkPrefsView {
 ///
 /// 未传的字段沿用已保存值，便于设置页只切换某一个开关时不必回传整份设置。
 #[tauri::command]
-pub fn network_set_prefs(
+pub async fn network_set_prefs(
     app: AppHandle,
     mode: NetworkMode,
     custom_proxy: Option<String>,
@@ -257,31 +257,41 @@ pub fn network_set_prefs(
     github_mirror: Option<String>,
     store: State<'_, NetworkPrefsStore>,
 ) -> Result<NetworkPrefsView, String> {
-    let current = store.load();
-    let saved = store.save(&NetworkPrefs {
-        mode,
-        custom_proxy: custom_proxy.unwrap_or(current.custom_proxy),
-        github_proxy: github_proxy.unwrap_or(current.github_proxy),
-        github_mirror: github_mirror.unwrap_or(current.github_mirror),
-    })?;
-    // 系统代理可能在应用运行期间被修改：保存前重新探测一次。
-    let _ = net::refresh_system_proxy();
-    apply_to_core(&saved);
-    // JVM 宿主是常驻进程池：代理属性在启动时固化，切换设置后关闭旧池，下次请求按新设置重建。
-    vbox_core::spider::catvod::jvm::shutdown_all();
-    crate::player::apply_network_proxy_to_players(&app);
+    let saved = {
+        let current = store.load();
+        store.save(&NetworkPrefs {
+            mode,
+            custom_proxy: custom_proxy.unwrap_or(current.custom_proxy),
+            github_proxy: github_proxy.unwrap_or(current.github_proxy),
+            github_mirror: github_mirror.unwrap_or(current.github_mirror),
+        })?
+    };
     let suffix = match saved.mode {
         NetworkMode::Custom => format!("（{}）", saved.custom_proxy),
         _ => String::new(),
     };
+    let label = mode_label(saved.mode);
+    let github = format!(
+        "{}（{}）",
+        if saved.github_proxy { "开启" } else { "关闭" },
+        net::github_mirror_prefix(&saved.github_mirror)
+    );
+    let app_task = app.clone();
+    let saved_task = saved.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        // 系统代理可能在应用运行期间被修改：保存前重新探测一次。
+        let _ = net::refresh_system_proxy();
+        apply_to_core(&saved_task);
+        // JVM 宿主是常驻进程池：代理属性在启动时固化，切换设置后关闭旧池，下次请求按新设置重建。
+        vbox_core::spider::catvod::jvm::shutdown_all();
+        // 同步已有播放器的 mpv 代理：会同步调用 libmpv，必须在后台线程。
+        crate::player::apply_network_proxy_to_players(&app_task);
+    })
+    .await
+    .map_err(|err| format!("应用网络代理设置任务失败: {err}"))?;
     crate::logs::push(
         "info",
-        format!(
-            "网络代理已更新：{}{suffix}；GitHub 国内代理={}（{}）",
-            mode_label(saved.mode),
-            if saved.github_proxy { "开启" } else { "关闭" },
-            net::github_mirror_prefix(&saved.github_mirror)
-        ),
+        format!("网络代理已更新：{}{suffix}；GitHub 国内代理={github}", label),
     );
     Ok(view_of(&saved))
 }

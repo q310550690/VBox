@@ -91,6 +91,9 @@ struct Host {
     logged_missing_layer: bool,
     logged_layer: bool,
     last_headroom: f64,
+    /// 上次真正下发到 AppKit 的子窗口几何与显隐（状态回调 5Hz，未变化不重复操作窗口）。
+    applied_frame: Option<(f64, f64, f64, f64)>,
+    applied_shown: bool,
 }
 
 impl Host {
@@ -113,8 +116,24 @@ impl Host {
             logged_missing_layer: false,
             logged_layer: false,
             last_headroom: -1.0,
+            applied_frame: None,
+            applied_shown: false,
         }
     }
+}
+
+/// 当前应用是否在前台。失活/切到别的 App 期间不要强行把子窗口 `orderFront`
+/// 回来（`setHidesOnDeactivate` 已让 AppKit 隐藏它），交给系统在回到前台时恢复。
+fn app_is_active() -> bool {
+    let Some(cls) = AnyClass::get(c"NSApplication") else {
+        return true;
+    };
+    let app: *mut AnyObject = unsafe { msg_send![cls, sharedApplication] };
+    if app.is_null() {
+        return true;
+    }
+    let active: Bool = unsafe { msg_send![app, isActive] };
+    active.as_bool()
 }
 
 static HOSTS: Mutex<Option<HashMap<String, Host>>> = Mutex::new(None);
@@ -386,6 +405,8 @@ pub fn release_host(label: &str) {
                 slot.edr_gen = slot.edr_gen.wrapping_add(1);
                 slot.edr_watch = false;
                 slot.mask_key = (0, 0, 0, 0);
+                slot.applied_frame = None;
+                slot.applied_shown = false;
                 window
             })
             .unwrap_or(0);
@@ -418,6 +439,8 @@ fn sync_slot(
             slot.logged_missing_layer = false;
             slot.logged_layer = false;
             slot.mask_key = (0, 0, 0, 0);
+            slot.applied_frame = None;
+            slot.applied_shown = false;
         }
     }
     drop(guard);
@@ -437,6 +460,8 @@ fn sync_slot(
             slot.nudged = !slot.hdr;
             slot.edr_sig.clear();
             slot.mask_key = (0, 0, 0, 0);
+            slot.applied_frame = None;
+            slot.applied_shown = false;
         }
     }
     let mut guard = hosts();
@@ -576,21 +601,49 @@ fn apply_frame(
     let Ok(parent) = parent_window(app, label) else {
         return;
     };
-    child.setLevel(parent.level());
-    child.setStyleMask(NSWindowStyleMask::Borderless);
-    if child.isKeyWindow() {
-        parent.makeKeyAndOrderFront(None);
-    }
+    let (prev_shown, prev_frame) = hosts()
+        .as_ref()
+        .and_then(|map| map.get(label))
+        .map(|slot| (slot.applied_shown, slot.applied_frame))
+        .unwrap_or((false, None));
     if !showing {
+        if !prev_shown {
+            return;
+        }
         child.setAlphaValue(0.0);
         child.orderOut(None);
         restore_parent_shadow(label);
+        if let Some(slot) = hosts()
+            .as_mut()
+            .and_then(|map| map.get_mut(label))
+        {
+            slot.applied_shown = false;
+            slot.applied_frame = None;
+        }
         return;
     }
     let Some(frame) = screen_frame(&parent, fill, rect) else {
         return;
     };
-    if child.parentWindow().as_deref() != Some(parent.as_ref()) {
+    let key = (
+        frame.origin.x,
+        frame.origin.y,
+        frame.size.width,
+        frame.size.height,
+    );
+    let active = app_is_active();
+    let attached = child.parentWindow().as_deref() == Some(parent.as_ref());
+    let visible = child.isVisible();
+    // 几何/显隐都没变、子窗口仍贴着父窗口且可见（或应用失活由系统隐藏）时，不再重复操作 AppKit。
+    if !nudge && !commit && attached && prev_shown && prev_frame == Some(key) && (visible || !active) {
+        return;
+    }
+    child.setLevel(parent.level());
+    child.setStyleMask(NSWindowStyleMask::Borderless);
+    if child.isKeyWindow() {
+        parent.makeKeyAndOrderFront(None);
+    }
+    if !attached {
         unsafe {
             parent.addChildWindow_ordered(&child, NSWindowOrderingMode::Below);
         }
@@ -607,8 +660,15 @@ fn apply_frame(
         false
     };
     child.setAlphaValue(1.0);
-    if !child.isVisible() {
+    if active && !visible {
         child.orderFront(None);
+    }
+    if let Some(slot) = hosts()
+        .as_mut()
+        .and_then(|map| map.get_mut(label))
+    {
+        slot.applied_frame = Some(key);
+        slot.applied_shown = true;
     }
     let overlay = hosts()
         .as_ref()

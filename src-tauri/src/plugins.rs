@@ -1150,6 +1150,14 @@ fn apply_if_playing(app: &AppHandle) -> Result<(), String> {
     }
 }
 
+/// 后台应用渲染插件：`apply_render` 会同步调用 libmpv，绝不能跑在主线程上
+/// （macOS 上主线程阻塞在 libmpv 里会和 macvk 的窗口/激活回调互相等待）。
+async fn apply_if_playing_async(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || apply_if_playing(&app))
+        .await
+        .map_err(|err| format!("应用渲染插件任务失败: {err}"))?
+}
+
 /* ---------------- Tauri 命令 ---------------- */
 
 #[tauri::command]
@@ -1158,19 +1166,22 @@ pub fn plugin_overview(store: State<'_, PluginStore>) -> PluginOverview {
 }
 
 #[tauri::command]
-pub fn plugin_rescan(app: AppHandle, store: State<'_, PluginStore>) -> PluginOverview {
+pub async fn plugin_rescan(
+    app: AppHandle,
+    store: State<'_, PluginStore>,
+) -> Result<PluginOverview, String> {
     // 重新扫描前先校正内置插件（用户可能删掉了某个 plugins/vbox.* 目录）。
     if let Err(err) = store.install_bundled() {
         store.record_error(err);
     }
-    if let Err(err) = apply_if_playing(&app) {
+    if let Err(err) = apply_if_playing_async(app.clone()).await {
         store.record_error(err);
     }
-    store.overview()
+    Ok(store.overview())
 }
 
 #[tauri::command]
-pub fn plugin_set_enabled(
+pub async fn plugin_set_enabled(
     app: AppHandle,
     store: State<'_, PluginStore>,
     id: String,
@@ -1193,14 +1204,14 @@ pub fn plugin_set_enabled(
         }
     }
     store.save_state()?;
-    if let Err(err) = apply_if_playing(&app) {
+    if let Err(err) = apply_if_playing_async(app.clone()).await {
         store.record_error(err);
     }
     Ok(store.overview())
 }
 
 #[tauri::command]
-pub fn plugin_set_order(
+pub async fn plugin_set_order(
     app: AppHandle,
     store: State<'_, PluginStore>,
     order: Vec<String>,
@@ -1222,14 +1233,14 @@ pub fn plugin_set_order(
         state.order = next;
     }
     store.save_state()?;
-    if let Err(err) = apply_if_playing(&app) {
+    if let Err(err) = apply_if_playing_async(app.clone()).await {
         store.record_error(err);
     }
     Ok(store.overview())
 }
 
 #[tauri::command]
-pub fn plugin_set_preset(
+pub async fn plugin_set_preset(
     app: AppHandle,
     store: State<'_, PluginStore>,
     id: String,
@@ -1247,7 +1258,7 @@ pub fn plugin_set_preset(
         }
     }
     store.save_state()?;
-    if let Err(err) = apply_if_playing(&app) {
+    if let Err(err) = apply_if_playing_async(app.clone()).await {
         store.record_error(err);
     }
     Ok(store.overview())
@@ -1255,7 +1266,7 @@ pub fn plugin_set_preset(
 
 /// 设置插件会话附加的滤镜包（不修改 VBox 全局滤镜配置）。
 #[tauri::command]
-pub fn plugin_set_session_filters(
+pub async fn plugin_set_session_filters(
     app: AppHandle,
     store: State<'_, PluginStore>,
     ids: Vec<String>,
@@ -1264,17 +1275,17 @@ pub fn plugin_set_session_filters(
     let presets = presets.unwrap_or_default();
     store.set_session_filters(&ids)?;
     store.set_session_presets(&ids, &presets)?;
-    apply_if_playing(&app)
+    apply_if_playing_async(app).await
 }
 
 /// 清空插件会话附加的滤镜包。
 #[tauri::command]
-pub fn plugin_clear_session_filters(
+pub async fn plugin_clear_session_filters(
     app: AppHandle,
     store: State<'_, PluginStore>,
 ) -> Result<(), String> {
     store.clear_session_filters();
-    apply_if_playing(&app)
+    apply_if_playing_async(app).await
 }
 
 #[tauri::command]
