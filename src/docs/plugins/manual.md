@@ -1,8 +1,8 @@
 # VBox 插件开发手册
 
-本手册按「从零到上架」的顺序讲解如何写一个 VBox 应用型插件。接口语义以《VBox 应用型插件规范 v1.1》为准，类型声明见 `vbox-api.d.ts`（当前宿主 SDK 1.12.0）。
+本手册按「从零到上架」的顺序讲解如何写一个 VBox 应用型插件。接口语义以《VBox 应用型插件规范 v1.1》为准，类型声明见 `vbox-api.d.ts`（当前宿主 SDK 1.13.0）。
 
-> 状态：插件管理、运行时（沙箱 iframe 与 `window.vbox` 注入）、内嵌播放（`player.embed` / `player.surface`）、宿主控制条（`player.controls`）、字幕/音轨轨道（`player.tracks`）、插件播放缓存（`player.cache`，SDK 1.12.0）、弹幕（`danmaku`）、统一文件选择（`files.pick`）、图片批量预取（`media.prefetch`）、受控视频预览流（`media.stream`）、登录（`auth.login`）、会话滤镜（`filters`）、收藏与历史（`history` / `favorites`）、系统时钟（`system.clock`）、SDK UI Kit（`ui.kit`）与开发者模式均已实现。调用能力前先用 `vbox.supports()` 检测，并为不支持的情况准备降级界面。
+> 状态：插件管理、运行时（沙箱 iframe 与 `window.vbox` 注入）、内嵌播放（`player.embed` / `player.surface`）、宿主控制条（`player.controls`，含章节进度条与悬停画面预览，SDK 1.13.0）、字幕/音轨轨道（`player.tracks`）、插件播放缓存（`player.cache`，SDK 1.12.0）、弹幕（`danmaku`）、统一文件选择（`files.pick`）、图片批量预取（`media.prefetch`）、受控视频预览流（`media.stream`）、登录（`auth.login`）、会话滤镜（`filters`）、收藏与历史（`history` / `favorites`）、系统时钟（`system.clock`）、SDK UI Kit（`ui.kit`）与开发者模式均已实现。调用能力前先用 `vbox.supports()` 检测，并为不支持的情况准备降级界面。
 
 完整可运行示例位于 `VBox-plugins` 仓库的 `plugins/vbox-hello/`：它演示网络、媒体、播放、下载、滤镜、存储与开发者模式的常用用法及降级处理，并通过 `player.embed` 与宿主 libmpv 演示竖屏视频流的上下滑动切换；既可以通过开发者模式直接打开目录调试，也可以使用 `vbox-hello` 插件包安装运行。
 
@@ -202,7 +202,7 @@ const off = vbox.theme.onChange((mode) => {
 
 ### 3.3 背景透明与亚克力
 
-插件页面的根背景必须保持透明，这样 VBox 的 `.app-content` 背景才能透出来；开启亚克力效果时，`.app-content` 变为透明并露出窗口毛玻璃，插件页面也能一起透出玻璃效果。Windows 上内嵌 mpv 仍画在主窗口的原生表面上，由透明 WebView 挖洞露出视频区域；页面滚动时宿主会用一帧静态截图覆盖视频区并暂时隐藏原生画面，滚动停止后再按最新位置恢复，因此滚动期间不会露出错位的原生层。播放内嵌视频不会把整个应用外壳切换成不透明。
+插件页面的根背景必须保持透明，这样 VBox 的 `.app-content` 背景才能透出来；开启亚克力效果时，`.app-content` 变为透明并露出窗口毛玻璃，插件页面也能一起透出玻璃效果。Windows 上内嵌 mpv 仍画在主窗口的原生表面上，由透明 WebView 挖洞露出视频区域；视频流插件应把挖空元素固定在页面根节点，不随内容滚动/切换移动，并用 DOM 封面与淡入淡出过渡遮挡切换过程（宿主不再做自动滚动冻结帧）。播放内嵌视频不会把整个应用外壳切换成不透明。
 
 - 宿主容器、iframe 元素和插件文档的 `html` / `body` 都不设置背景色；VBox 注入的基础样式会强制 `html, body { background: transparent !important; }`。
 - 不要给 `html`、`body`、`#app` 或全屏根容器设置不透明背景（例如 `background: var(--bg)` 铺满整页）。需要背景、卡片或面板时，把背景放在局部容器上并使用 `--surface-card`、`--surface-2` 等主题 token。
@@ -264,7 +264,7 @@ export function installDevMock() {
       id: 'com.example.douyin',
       name: '抖音',
       version: '1.0.0',
-      sdkVersion: '1.12.0',
+      sdkVersion: '1.13.0',
       hostVersion: '0.0.0-dev',
       isDev: true,
       windowKind: 'main',
@@ -497,25 +497,23 @@ if (vbox.supports('player.embed')) {
 要点：
 
 - **元素就是播放画面**：占位元素本身不渲染视频像素，不要在里面放 `<video>`，也不要给元素或页面根节点设置不透明背景。它的背景保持透明，mpv 画面才露得出来。
-- **几何自动跟随，滚动时冻结**：SDK 在句柄存活期间逐帧测量元素的 `getBoundingClientRect()` 并上报宿主；窗口缩放和 CSS 动画时画面会跟着元素走。页面滚动或拖拽开始时，宿主会把当前视频抓成一帧静态画面铺在视频区，并暂时隐藏原生 mpv 窗口；滚动停止后再恢复原生画面并校正矩形，避免拖动时视频层错位或露底。宿主会把矩形限制在 iframe 可见区域内，元素完全移出视口或尺寸为 0 时画面隐藏。
+- **几何自动跟随，固定挖空区**：SDK 在句柄存活期间逐帧测量元素的 `getBoundingClientRect()` 并上报宿主；窗口缩放和 CSS 动画时画面会跟着元素走。竖向切换请把挖空元素固定在页面根节点，不随卡片滚动/切换移动；宿主已移除滚动冻结帧，切换过程由插件 DOM 封面与淡入淡出过渡遮挡。宿主会把矩形限制在 iframe 可见区域内，元素完全移出视口或尺寸为 0 时画面隐藏。
 - **单实例全局播放**：整个 VBox 同一时间只有一路原生 mpv。再次调用 `player.play()` 会接管当前播放；切换卡片时建议先 `await handle.stop()` 再播新卡片，或用旧的 `handle.stop()` 后创建新句柄（当前 `play` 句柄没有 `setSource`）。
 - **控制与事件**：返回的仍是 `VBoxPlaybackHandle`，`play/pause/toggle/seek/setVolume/setMuted/setRate/stop` 和 `state/progress/ended/error` 事件都可用；`muted`、`volume`、`rate` 会在起播后生效。
-- **自管理可见性**：内嵌模式不会替你做 `autoPause`。上下滑动时由插件监听 `IntersectionObserver` 或滚动停稳，决定暂停旧卡片、停止旧句柄并播放新卡片。信息流推荐 `muted: true`，用户点击后 `handle.setMuted(false)`。
+- **自管理可见性**：内嵌模式不会替你做 `autoPause`。上下滑动时由插件监听滚动停稳或 `IntersectionObserver`，决定停止旧句柄并播放新卡片；切换期间用封面过渡遮住固定挖空区。信息流推荐 `muted: true`，用户点击后 `handle.setMuted(false)`。
 - **元素尺寸**：内嵌模式始终按比例完整显示；`fit: 'cover'` 裁剪、`setSource()` 换片源、`setFit()` 与 `autoPause` 请使用下面的 `player.surface` 表面 API。
 - **与覆盖层互斥**：覆盖层和嵌入画面共享同一个全局播放器；打开任一方都会停止另一方。关闭视频流或离开插件页时记得 `stop()`。
 
-### 6.3 竖屏视频流示例（`player.embed` + `scroll-snap`）
+### 6.3 竖屏视频流示例（`player.embed` + 固定挖空区）
 
-示例 `vbox-hello`（`VBox-plugins` 仓库的 `plugins/vbox-hello/`）的竖屏视频流就是这条路径，不依赖 `<video>`：
+完整实现见 `VBox-plugins` 仓库的 `plugins/vbox-douyin` 与 `plugins/vbox-hongguo` 的 `src/pages/HomePage.vue`；`plugins/vbox-hello` 只演示最小 `player.embed` 调用。竖屏信息流不依赖 `<video>`：
 
-- 外层 `.feed-viewport` 开启 `scroll-snap-type: y mandatory`，每张 `.feed-slide` 占满视口并设置 `scroll-snap-align: start`。
-- 每张卡片放一个透明的 `.feed-screen` 元素；它既是画面位置也是 DOM 叠层容器，作者、文案、点赞按钮和进度条都放在它上面。
-- 当前卡片变化时调用 `vbox.player.play(source, { element: screen, muted: true })`；切换前先递增播放令牌并 `stop()` 旧句柄，忽略旧句柄的迟到事件。
-- 滚轮、拖拽、方向键、触摸滑动都只负责滚动；`IntersectionObserver` 判断哪张卡片停稳，再启动对应视频。滚动期间宿主自动使用静态帧占位并隐藏原生画面，滚动停稳后恢复播放。
+- 外层 `.feed-viewport` 开启 `scroll-snap-type: y mandatory`，每张 `.feed-slide` 占满视口并设置 `scroll-snap-align: start`；页面根节点放置一个固定的透明 `.feed-screen` 挖空元素（不随滚动移动）。
+- 卡片只渲染封面、文案、点赞按钮与进度条等 DOM 叠层；封面淡入淡出使用 50ms 过渡，拖动/滚动/自动切换时显示相邻卡片封面，新视频真正 `playing` 后至少保持 100ms 再淡出封面露出视频。
+- 所有切换都复用同一个固定 `.feed-screen` 调用 `vbox.player.play(source, { element: screen, muted: true })`；切换前先递增播放令牌并 `stop()` 旧句柄，忽略旧句柄的迟到事件。
+- 滚轮、拖拽、方向键、触摸滑动只驱动滚动/卡片位移；拖动未达到切换阈值松手时平滑回弹到原视频且不重新打开播放器。宿主不再自动隐藏/暂停 mpv，也不提供滚动冻结帧。
 - 进度条读取 `handle.on('progress')` 的 `percent`/`time`/`duration`；静音按钮调用 `handle.setMuted(...)`；关闭浮层时 `stop()` 句柄并清空令牌。
 - 视频素材可以随插件包提供；需要远程视频源、自定义 Header 或 Cookie 时，仍使用 `vbox.player.play` 的 `source` 字段（或把素材随包提供）。不要用 iframe 内 `<video>` 冒充 mpv 信息流。
-
-完整的实现见 `vbox-hello` 的 `app.js` 中的 `FEED_VIDEOS`、`startFeedPlayback`、`setActiveFeed`、`initFeed`，以及同目录 `index.html` 和 `styles.css` 的 `feed-` 样式。
 
 ### 6.4 宿主播放器控制条（`player.controls`，已实现）
 
@@ -533,9 +531,9 @@ if (vbox.supports('player.controls')) {
     ],
     activeQuality: '1080p',
     danmaku: true,
-    // 章节进度条（SDK 1.9.0）：章节起点/终点与标题
+    // 章节进度条（SDK 1.9.0）：章节起点/终点与标题；image 为可选章节封面（SDK 1.13.0）
     chapters: [
-      { startSec: 0, endSec: 95, title: '开场' },
+      { startSec: 0, endSec: 95, title: '开场', image: 'https://example.com/ch0.jpg' },
       { startSec: 95, endSec: 420, title: '正片' },
     ],
     // 高能进度条（SDK 1.9.0）：按时间分布 0-1 热度采样点
@@ -544,6 +542,14 @@ if (vbox.supports('player.controls')) {
       { timeSec: 120, value: 0.85 },
       { timeSec: 360, value: 0.35 },
     ],
+    // 进度条悬停画面预览（SDK 1.13.0）：按时间轴排列的雪碧图
+    preview: {
+      intervalSec: 3,
+      sheets: [
+        { url: 'https://example.com/sprite-0.jpg', cols: 5, rows: 5, cellWidth: 240, cellHeight: 136, frameCount: 25 },
+        { url: 'https://example.com/sprite-1.jpg', cols: 5, rows: 5, cellWidth: 240, cellHeight: 136, startSec: 75, frameCount: 12 },
+      ],
+    },
   })
   controls.on('action', (action) => {
     // prev / next / replay / episodes / select-episode / toggle-loop / toggle-danmaku /
@@ -570,6 +576,7 @@ if (vbox.supports('player.controls')) {
 - 先检测 `vbox.supports('player.controls')`；缺失时退回覆盖层播放以保留宿主原版控件。打开自己的抽屉/弹层时调用 `controls.setHidden(true)`，关闭后恢复；`controls.destroy()` 或页面卸载会移除控制条并清理会话滤镜。
 - 启用 `enhance` 按钮需要 `filters` 权限；按钮只能取 `vbox-api.d.ts` 中的 `VBoxPlayerControlButton` 列表（含 `mini-progress`）。
 - 章节进度条与高能进度条（SDK 1.9.0）：`chapters`（最多 200 项，`startSec` 必填，`endSec` / `title` 可选）在进度条上渲染章节起点刻度，悬停提示显示章节名与时间；`highlightPoints`（最多 600 项，`value` 0-1）在进度条上方绘制热度曲线并在悬停时显示高能百分比。通过 `controls.update({ chapters, highlightPoints })` 整体替换，传 `[]` 清除；旧宿主会忽略未知字段，可直接传入但建议用 `vbox.supports('player.controls')` 检测能力并准备降级。
+- 章节封面与悬停画面预览（SDK 1.13.0）：`chapters[].image` 可传章节封面 http(s) URL；`preview` 传 `{ intervalSec, sheets }`，每张拼图 `{ url, cols, rows, cellWidth, cellHeight, startSec?, frameCount? }`（`intervalSec` 为帧间隔秒；`startSec` 缺省按前序拼图顺延，`frameCount` 缺省为 `cols × rows`；最多 64 张拼图、总帧数不超过 5000）。宿主按悬停时间显示对应缩略帧、时间与章节名；无 `preview` 或图片失败时退回章节封面或紧凑文字提示。`controls.update({ preview: null })` 可清除；旧宿主忽略该字段，原有进度条交互不变。
 - 播放倍速（SDK 1.10.0）：`vbox.player.play(source, { rate })` 与 `vbox.player.mount(element, source, { rate })` 支持 `rate`（0.25–4，默认 1），`handle.setRate(rate)` 可随时调整；宿主控制条点击倍速后执行并派发 `rate` action（`value` 为裁剪后的倍速），插件监听后只同步本地偏好即可，不需要再次调用 `setRate`。旧宿主会忽略 `options.rate`，`setRate` 方法可能不存在，调用前检查类型。
 
 ### 6.5 表面 API（`player.surface`，已实现）
@@ -593,7 +600,7 @@ if (vbox.supports('player.surface')) {
 }
 ```
 
-- 与 `player.embed` 一样，`element` 只是透明占位，mpv 画面在宿主窗口层；宿主逐帧测量元素矩形并自动同步，滚动时沿用冻结帧机制。每插件只能有一个表面，重复 `mount()` 返回 `E_BUSY`；`destroy()` 释放后可重新挂载。
+- 与 `player.embed` 一样，`element` 只是透明占位，mpv 画面在宿主窗口层；宿主逐帧测量元素矩形并自动同步。每插件只能有一个表面，重复 `mount()` 返回 `E_BUSY`；`destroy()` 释放后可重新挂载。需要无闪烁竖向切换时，把表面固定在页面根节点不随内容滚动，并在切换内容上叠加封面做淡入淡出过渡。
 - `setFit()` 动态切换填充；`setSource()` 保持表面与位置不变换片源并重新进入起播；`stop()` 停止但保留表面，`destroy()` 停止并释放。
 - `autoPause: true` 时元素可见面积低于 50%、iframe/页面隐藏时宿主暂停播放；恢复可见不会自动续播，由插件决定何时 `play()`。`autoPause: false` 则保持播放只隐藏画面。
 - `play()` 会先释放本插件当前表面；被接管的表面句柄后续操作 reject `E_PLAYER` 并收到 `state: 'idle'`。

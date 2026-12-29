@@ -23,7 +23,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use base64::Engine as _;
 
 use tauri::{AppHandle, Emitter, Manager};
 use vbox_player::{Player, PlayerOptions, PlayerSnapshot, RenderTarget, StateCallback};
@@ -1379,6 +1378,22 @@ where
     Ok(())
 }
 
+/// 归一化并固定 HTTP 头顺序（Referer 在 User-Agent 前）。HashMap 的随机顺序会让
+/// mpv/libcurl 在部分 CDN 节点上出现 `bad argument` 或 HTTP 400。
+fn ordered_http_headers(headers: Option<HashMap<String, String>>) -> Vec<(String, String)> {
+    let mut list: Vec<(String, String)> = headers
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty())
+        .collect();
+    list.sort_by_key(|(key, _)| match key.to_ascii_lowercase().as_str() {
+        "referer" => 0,
+        "user-agent" => 1,
+        _ => 2,
+    });
+    list
+}
+
 async fn open_plugin_window_media(
     app: &AppHandle,
     label: &str,
@@ -1399,11 +1414,7 @@ async fn open_plugin_window_media(
             .try_state::<crate::player_prefs::PlayerPrefsStore>()
             .map(|store| store.load())
             .unwrap_or_default();
-        let header_list: Vec<(String, String)> = headers
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty())
-            .collect();
+        let header_list = ordered_http_headers(headers);
         let start = start_sec.filter(|sec| sec.is_finite() && *sec > 0.0);
         let media = build_media(
             app,
@@ -1709,11 +1720,7 @@ pub(crate) async fn player_open_main(
         .try_state::<crate::player_prefs::PlayerPrefsStore>()
         .map(|store| store.load())
         .unwrap_or_default();
-    let header_list: Vec<(String, String)> = headers
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty())
-        .collect();
+    let header_list = ordered_http_headers(headers);
     let start = start_sec.filter(|sec| sec.is_finite() && *sec > 0.0);
 
     // 当前播放源：反向交接（收回内嵌）时用它重新建代理 / 会话。
@@ -3184,7 +3191,9 @@ pub async fn player_set_volume(
     volume: f64,
 ) -> Result<(), String> {
     run_window_player_action(app, window.label().to_owned(), move |player| {
-        player.set_volume(volume)
+        player.set_volume(volume)?;
+        player.refresh();
+        Ok(())
     })
     .await
 }
@@ -3225,7 +3234,9 @@ pub async fn player_set_mute(
     muted: bool,
 ) -> Result<(), String> {
     run_window_player_action(app, window.label().to_owned(), move |player| {
-        player.set_mute(muted)
+        player.set_mute(muted)?;
+        player.refresh();
+        Ok(())
     })
     .await
 }
@@ -3624,104 +3635,6 @@ pub fn player_state(app: AppHandle, window: tauri::WebviewWindow) -> PlayerSnaps
             .unwrap_or_default();
     }
     app.state::<PlayerHub>().snapshot()
-}
-
-/// 截取当前视频帧并返回 data URL。用于插件内嵌播放滚动期间用静态帧覆盖视频区。
-#[tauri::command]
-pub async fn player_capture_frame(
-    app: AppHandle,
-    window: tauri::WebviewWindow,
-) -> Result<serde_json::Value, String> {
-    static FRAME_SEQ: AtomicU64 = AtomicU64::new(0);
-    let label = window.label();
-    let player = if is_plugin_window_label(label) {
-        require_plugin_window_player(&app, label)?.player.clone()
-    } else {
-        require_player(&app)?
-    };
-    let snapshot = player.snapshot();
-    if snapshot.url.is_empty()
-        || matches!(snapshot.status.as_str(), "idle" | "opening" | "error")
-    {
-        return Err("当前没有可截取的视频画面".to_string());
-    }
-    let path = std::env::temp_dir().join(format!(
-        "vbox-frame-{}-{}.jpg",
-        std::process::id(),
-        FRAME_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let path_text = path.to_string_lossy().into_owned();
-    let _ = std::fs::remove_file(&path);
-    let path_for_task = path.clone();
-    let frame = tauri::async_runtime::spawn_blocking(move || -> Result<(Vec<u8>, u32, u32), String> {
-        player
-            .screenshot_to_file(&path_text)
-            .map_err(|e| format!("截取视频画面失败: {e}"))?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2000);
-        let bytes = loop {
-            if let Ok(bytes) = std::fs::read(&path_for_task) {
-                // JPEG 以 FF D8 开头、FF D9 结尾；只有读到完整结束标记才算写完。
-                if bytes.len() >= 4
-                    && bytes[0] == 0xFF
-                    && bytes[1] == 0xD8
-                    && bytes[bytes.len() - 2] == 0xFF
-                    && bytes[bytes.len() - 1] == 0xD9
-                {
-                    break bytes;
-                }
-            }
-            if std::time::Instant::now() >= deadline {
-                let _ = std::fs::remove_file(&path_for_task);
-                return Err("截取视频画面超时".to_string());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        };
-        let _ = std::fs::remove_file(&path_for_task);
-        let (width, height) = jpeg_dimensions(&bytes).unwrap_or((0, 0));
-        Ok((bytes, width, height))
-    })
-    .await
-    .map_err(|e| format!("截取视频画面失败: {e}"))??;
-    let (bytes, width, height) = frame;
-    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-    Ok(serde_json::json!({
-        "dataUrl": format!("data:image/jpeg;base64,{encoded}"),
-        "width": width,
-        "height": height,
-    }))
-}
-
-/// 从 JPEG 头里解析宽高（SOF0/1/2… 段），失败返回 None。
-fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    let mut i = 2usize;
-    while i + 9 < bytes.len() {
-        if bytes[i] != 0xFF {
-            i += 1;
-            continue;
-        }
-        let marker = bytes[i + 1];
-        if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
-            i += 2;
-            continue;
-        }
-        if marker == 0xD9 || marker == 0xDA {
-            break;
-        }
-        let len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
-        if len < 2 || i + 2 + len > bytes.len() {
-            break;
-        }
-        if matches!(
-            marker,
-            0xC0 | 0xC1 | 0xC2 | 0xC3 | 0xC5 | 0xC6 | 0xC7 | 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE | 0xCF
-        ) {
-            let height = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
-            let width = u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]) as u32;
-            return Some((width, height));
-        }
-        i += 2 + len;
-    }
-    None
 }
 
 /* ---------------- 内部工具 ---------------- */

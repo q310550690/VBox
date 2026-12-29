@@ -9,7 +9,7 @@
     pluginId: '',
     name: '',
     version: '',
-    sdkVersion: '1.12.0',
+    sdkVersion: '1.13.0',
     hostVersion: '',
     isDev: false,
     permissions: [],
@@ -575,9 +575,7 @@
         return rpc('player.handle', { handleId: handleId, action: 'setRate', value: Number(rate) })
       },
       stop: function () {
-        // 立刻停掉 rect 追踪 / 冻结覆盖，避免切换视频时滚动事件又触发旧画面的冻结层。
         if (tracker) tracker.stop()
-        cancelFreeze()
         return rpc('player.handle', { handleId: handleId, action: 'stop' })
       },
       on: function (event, listener) {
@@ -627,22 +625,19 @@
       record.handle.state = data
       dispatchListeners(record.listeners.state, data)
       // 新建句柄时宿主可能先补发一次旧的 idle 状态；不能因此停掉 rect 追踪，
-      // 否则之后的播放/滚动降级（player.scroll）都不会再触发。
+      // 否则之后的播放/尺寸同步都不会再触发。
       if (data === 'ended' || data === 'error') {
         if (record.tracker) record.tracker.stop()
-        cancelFreeze()
       }
     } else if (eventName === 'progress') {
       dispatchListeners(record.listeners.progress, data)
     } else if (eventName === 'ended') {
       record.handle.state = 'ended'
       if (record.tracker) record.tracker.stop()
-      cancelFreeze()
       dispatchListeners(record.listeners.ended)
     } else if (eventName === 'error') {
       record.handle.state = 'error'
       if (record.tracker) record.tracker.stop()
-      cancelFreeze()
       dispatchListeners(record.listeners.error, rpcError(data && data.code, data && data.message, data && data.details))
     }
   }
@@ -660,7 +655,7 @@
   function measureElement(element) {
     var rect = element.getBoundingClientRect()
     // clip：元素被所有 overflow 裁剪祖先 + iframe 视口裁切后的可见区域。
-    // 宿主用它决定 CSS 挖洞 / 冻结帧的可见范围；完整 rect 仍用于 mpv 定位与缩放。
+    // 宿主用它决定 CSS 挖洞的可见范围；完整 rect 仍用于 mpv 定位与缩放。
     var x0 = Math.max(0, rect.left)
     var y0 = Math.max(0, rect.top)
     var x1 = Math.min(window.innerWidth || rect.right, rect.right)
@@ -847,6 +842,7 @@
               chapter.endSec = Number(item.endSec)
             }
             if (item && typeof item.title === 'string') chapter.title = item.title
+            if (item && typeof item.image === 'string') chapter.image = item.image
             return chapter
           })
         : src.chapters
@@ -860,6 +856,34 @@
             }
           })
         : src.highlightPoints
+    }
+    if (hasOwnKey(src, 'preview')) {
+      if (src.preview === null || src.preview === undefined) {
+        out.preview = null
+      } else if (typeof src.preview === 'object' && !Array.isArray(src.preview)) {
+        var preview = {
+          intervalSec: Number(src.preview.intervalSec),
+          sheets: Array.isArray(src.preview.sheets)
+            ? src.preview.sheets.map(function (item) {
+                var sheet = {
+                  url: String((item && item.url) || ''),
+                  cols: Number(item && item.cols),
+                  rows: Number(item && item.rows),
+                  cellWidth: Number(item && item.cellWidth),
+                  cellHeight: Number(item && item.cellHeight),
+                }
+                if (item && item.startSec !== undefined && item.startSec !== null) {
+                  sheet.startSec = Number(item.startSec)
+                }
+                if (item && item.frameCount !== undefined && item.frameCount !== null) {
+                  sheet.frameCount = Number(item.frameCount)
+                }
+                return sheet
+              })
+            : []
+        }
+        out.preview = preview
+      }
     }
     if (hasOwnKey(src, 'hidden')) out.hidden = Boolean(src.hidden)
     if (hasOwnKey(src, 'loading')) out.loading = Boolean(src.loading)
@@ -1532,7 +1556,6 @@
           if (destroyed) return Promise.resolve()
           destroyed = true
           if (tracker) tracker.stop()
-          if (typeof cancelFreeze === 'function') cancelFreeze()
           var record = playerHandles.get(handleId)
           if (record) {
             record.listeners.state.clear()
@@ -1917,7 +1940,7 @@
     id: boot.pluginId || '',
     name: boot.name || '',
     version: boot.version || '',
-    sdkVersion: boot.sdkVersion || '1.12.0',
+    sdkVersion: boot.sdkVersion || '1.13.0',
     hostVersion: boot.hostVersion || '',
     isDev: Boolean(boot.isDev),
     windowKind: detectWindowKind(),
@@ -1962,210 +1985,6 @@
     enumerable: true,
   })
 
-  function getActiveEmbeddedElement() {
-    var found = null
-    playerHandles.forEach(function (record) {
-      if (record.tracker && record.tracker.isActive() && record.tracker.element) {
-        found = record.tracker.element
-      }
-    })
-    return found
-  }
-
-  function hasActiveEmbeddedPlayer() {
-    return getActiveEmbeddedElement() !== null
-  }
-
-  /* ---------------- 滚动冻结覆盖层（插件文档内同步跟随滚动） ---------------- */
-
-  var freezeOverlayEl = null
-  var freezeImageEl = null
-  var freezeOverlayHost = null
-  var freezePrevPosition = ''
-  var freezePositionChanged = false
-  var freezeActive = false
-  var freezeSeq = 0
-  var freezeElement = null
-  var precaptureInFlight = false
-  var lastPrecaptureAt = 0
-  var freezeFrameCache = typeof WeakMap !== 'undefined' ? new WeakMap() : null
-
-  function hideFreezeOverlay() {
-    if (freezeOverlayEl && freezeOverlayEl.parentNode) {
-      freezeOverlayEl.parentNode.removeChild(freezeOverlayEl)
-    }
-    if (freezeOverlayHost && freezePositionChanged) {
-      freezeOverlayHost.style.position = freezePrevPosition
-    }
-    freezeOverlayEl = null
-    freezeImageEl = null
-    freezeOverlayHost = null
-    freezePositionChanged = false
-    freezePrevPosition = ''
-  }
-
-  function attachFreezeOverlay(element) {
-    if (
-      freezeOverlayEl &&
-      freezeOverlayHost === element &&
-      element.contains(freezeOverlayEl)
-    ) {
-      return
-    }
-    hideFreezeOverlay()
-    if (!element || !element.isConnected) return
-    var computed = window.getComputedStyle(element)
-    if (computed.position === 'static') {
-      freezePrevPosition = element.style.position
-      element.style.position = 'relative'
-      freezePositionChanged = true
-    }
-    var wrap = document.createElement('div')
-    wrap.setAttribute('aria-hidden', 'true')
-    wrap.style.cssText =
-      'position:absolute;left:0;top:0;right:0;bottom:0;z-index:0;overflow:hidden;' +
-      'pointer-events:none;background:#000;border-radius:inherit;'
-    var img = document.createElement('img')
-    img.alt = ''
-    img.draggable = false
-    img.style.cssText =
-      'display:none;width:100%;height:100%;object-fit:contain;background:#000;' +
-      'pointer-events:none;user-select:none;-webkit-user-drag:none;'
-    wrap.appendChild(img)
-    element.appendChild(wrap)
-    freezeOverlayEl = wrap
-    freezeImageEl = img
-    freezeOverlayHost = element
-  }
-
-  function setFreezeImage(dataUrl) {
-    if (!freezeImageEl) return
-    if (dataUrl) {
-      freezeImageEl.src = dataUrl
-      freezeImageEl.style.display = 'block'
-    } else {
-      freezeImageEl.style.display = 'none'
-    }
-  }
-
-  function showFreezeOverlay(element, dataUrl) {
-    attachFreezeOverlay(element)
-    if (!freezeOverlayEl) return
-    freezeOverlayEl.style.display = 'block'
-    setFreezeImage(dataUrl || '')
-  }
-
-  function cancelFreeze() {
-    freezeSeq += 1
-    freezeActive = false
-    freezeElement = null
-    hideFreezeOverlay()
-  }
-
-  function onFrameResult(element, result) {
-    if (!result || !result.dataUrl) return
-    if (freezeFrameCache) freezeFrameCache.set(element, result.dataUrl)
-    if (freezeActive && freezeElement === element) {
-      var hasImage = freezeImageEl && freezeImageEl.style.display === 'block'
-      if (!hasImage) showFreezeOverlay(element, result.dataUrl)
-    }
-  }
-
-  function beginScrollFreeze() {
-    var element = getActiveEmbeddedElement()
-    if (!element) return
-    var seq = ++freezeSeq
-    freezeActive = true
-    freezeElement = element
-    var cached = freezeFrameCache ? freezeFrameCache.get(element) : ''
-    // 已有预抓帧时立刻同步覆盖；没有则等首个帧返回再显示，避免先闪一块黑底。
-    if (cached) showFreezeOverlay(element, cached)
-    rpc('player.scroll', { phase: 'start' })
-      .then(function (result) {
-        if (!freezeActive || seq !== freezeSeq || freezeElement !== element) return
-        onFrameResult(element, result)
-      })
-      .catch(function () {})
-  }
-
-  function precaptureFrame() {
-    if (freezeActive || precaptureInFlight) return
-    var element = getActiveEmbeddedElement()
-    if (!element) return
-    var now = Date.now()
-    if (now - lastPrecaptureAt < 350) return
-    lastPrecaptureAt = now
-    precaptureInFlight = true
-    rpc('player.scroll', { phase: 'precapture' })
-      .then(function (result) {
-        precaptureInFlight = false
-        onFrameResult(element, result)
-      })
-      .catch(function () {
-        precaptureInFlight = false
-      })
-  }
-
-  function endScrollFreeze() {
-    if (!freezeActive) return
-    var seq = freezeSeq
-    var element = freezeElement
-    var params = { phase: 'end' }
-    if (element && element.isConnected) {
-      try {
-        params.rect = measureElement(element)
-      } catch (error) {
-        /* 元素已失效时由宿主用最后上报矩形恢复 */
-      }
-    }
-    var finish = function () {
-      if (seq !== freezeSeq) return
-      freezeActive = false
-      freezeElement = null
-      hideFreezeOverlay()
-    }
-    rpc('player.scroll', params).then(finish, finish)
-  }
-
-  // 滚动降级：滚动开始先在插件页内同步覆盖冻结帧，宿主隐藏 mpv 并返回截图；
-  // 停止滚动后由宿主按最新洞位置恢复，再移除覆盖层。
-  function isScrollFreezeIgnored(event) {
-    var target = event && event.target
-    if (target && target.nodeType === 1 && typeof target.closest === 'function') {
-      if (target.closest('[data-vbox-scroll-ignore]')) return true
-    }
-    // 底层判断：只有会改变当前嵌入视频元素位置/可见性的滚动才需要冻结降级。
-    // 评论抽屉、弹层等与视频洞无关的局部滚动容器不应暂停/隐藏视频。
-    var element = getActiveEmbeddedElement()
-    if (!element) return true
-    if (!target || target.nodeType !== 1) return false
-    if (target === document.documentElement || target === document.body) return false
-    if (typeof target.contains === 'function') {
-      // 滚动容器是当前视频元素的祖先（推荐流整页滚动）才相关；
-      // 与视频并列/覆盖的滚动列表不包含该元素，直接忽略。
-      return !target.contains(element)
-    }
-    return false
-  }
-
-  var scrollEndTimer = null
-  function onDocumentScroll(event) {
-    if (!hasActiveEmbeddedPlayer()) return
-    // 局部横向滚动等明确标记的容器不触发视频表面冻结降级，避免背景视频闪烁
-    if (isScrollFreezeIgnored(event)) return
-    if (scrollEndTimer === null) {
-      beginScrollFreeze()
-    } else {
-      window.clearTimeout(scrollEndTimer)
-      scrollEndTimer = null
-    }
-    scrollEndTimer = window.setTimeout(function () {
-      scrollEndTimer = null
-      endScrollFreeze()
-    }, 80)
-  }
-  window.addEventListener('scroll', onDocumentScroll, true)
-
   // Page unload / iframe reload: release host-side controls and overlay handles
   // owned by this document. The new document may mount its own before load fires.
   window.addEventListener('pagehide', function () {
@@ -2180,27 +1999,6 @@
     })
     danmakuHandles.clear()
   })
-
-  // 滚动前兆时预抓一帧：拖拽 pointerdown / 滚轮 wheel / 触摸 / 翻页键盘。
-  // 真正开始滚动时就能立刻用当前帧覆盖，不需要先闪黑底等截图。
-  function onScrollHint(event) {
-    // data-vbox-scroll-ignore 容器内的滚动不会触发冻结帧降级，无需预抓帧
-    if (isScrollFreezeIgnored(event)) return
-    if (event.type === 'keydown') {
-      var key = event.key || ''
-      if (
-        ['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].indexOf(key) < 0
-      ) {
-        return
-      }
-    }
-    precaptureFrame()
-  }
-  window.addEventListener('pointerdown', onScrollHint, { capture: true, passive: true })
-  window.addEventListener('wheel', onScrollHint, { capture: true, passive: true })
-  window.addEventListener('touchstart', onScrollHint, { capture: true, passive: true })
-  window.addEventListener('touchmove', onScrollHint, { capture: true, passive: true })
-  window.addEventListener('keydown', onScrollHint, true)
 
   postToHost({ source: 'vbox-plugin', type: 'ready' })
 })()

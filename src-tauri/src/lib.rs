@@ -624,7 +624,6 @@ pub fn run() {
             player::player_set_chrome_overlay,
             player::player_drag_window,
             player::player_state,
-            player::player_capture_frame,
             player_host::player_stage_state,
             player_host::player_window_set_mode,
             player_host::player_window_settle,

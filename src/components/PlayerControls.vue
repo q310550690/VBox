@@ -25,6 +25,7 @@ import type {
   Episode,
   PlayerChapter,
   PlayerHighlightPoint,
+  PlayerPreview,
   PlayerState,
   PlayerTrack,
   PluginInfo,
@@ -108,10 +109,12 @@ const props = withDefaults(
     introSec?: number | null
     /** 已设置的片尾位置（秒）；null/undefined = 未设置 */
     outroSec?: number | null
-    /** 章节进度条：章节起点/终点与标题（按时间升序渲染章节刻度与悬停章节名） */
+    /** 章节进度条：章节起点/终点、标题与可选封面（按时间升序渲染章节刻度与悬停章节名） */
     chapters?: PlayerChapter[]
     /** 高能进度条：按时间分布的 0-1 热度采样点，渲染为进度条上方曲线 */
     highlightPoints?: PlayerHighlightPoint[]
+    /** 进度条悬停画面预览（时间轴雪碧图） */
+    preview?: PlayerPreview | null
     /** 当前集下载状态：downloading 下载/排队中（图标播放动画）；paused 已暂停 */
     downloadState?: 'idle' | 'downloading' | 'paused'
   }>(),
@@ -155,6 +158,7 @@ const props = withDefaults(
     outroSec: null,
     chapters: () => [],
     highlightPoints: () => [],
+    preview: null,
     downloadState: 'idle',
   },
 )
@@ -410,6 +414,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   resizeObserver?.disconnect()
   resizeObserver = null
+  clearVolumeDraftTimer()
 })
 
 /* ---------------- 状态派生 ---------------- */
@@ -463,11 +468,43 @@ const volumeIcon = computed<SolarIconName>(() => {
   return 'volume-loud'
 })
 
-/** 音量滑杆双向绑定（静音时显示 0） */
+/** 音量滑杆双向绑定（静音时显示 0；拖拽期间优先本地草稿，避免后端 5Hz 旧快照把滑块拉回） */
+const volumeDraft = ref<number | null>(null)
+let volumeDraftTimer: ReturnType<typeof setTimeout> | null = null
+function clearVolumeDraftTimer(): void {
+  if (volumeDraftTimer) {
+    clearTimeout(volumeDraftTimer)
+    volumeDraftTimer = null
+  }
+}
+function scheduleVolumeDraftRelease(delay: number): void {
+  clearVolumeDraftTimer()
+  volumeDraftTimer = setTimeout(() => {
+    volumeDraftTimer = null
+    volumeDraft.value = null
+  }, delay)
+}
 const volumeValue = computed({
-  get: () => (props.state.muted ? 0 : Math.round(props.state.volume)),
-  set: (value: number) => emit('volume', value),
+  get: () => volumeDraft.value ?? (props.state.muted ? 0 : Math.round(props.state.volume)),
+  set: (value: number) => {
+    const next = Math.max(0, Math.min(100, Math.round(Number(value) || 0)))
+    volumeDraft.value = next
+    emit('volume', next)
+    scheduleVolumeDraftRelease(400)
+  },
 })
+function onVolumeChange(): void {
+  scheduleVolumeDraftRelease(80)
+}
+watch(
+  () => props.state.muted,
+  (muted) => {
+    if (muted) {
+      clearVolumeDraftTimer()
+      volumeDraft.value = null
+    }
+  },
+)
 
 const introLabel = computed(() =>
   typeof props.introSec === 'number' ? formatDuration(props.introSec) : '未设置',
@@ -807,6 +844,7 @@ function episodeText(episode: Episode, index: number): string {
       :disabled="disabled"
       :chapters="chapters"
       :highlight-points="highlightPoints"
+      :preview="preview"
       @seek="(sec: number) => emit('seek', sec)"
     />
 
@@ -1878,6 +1916,7 @@ function episodeText(episode: Episode, index: number): string {
               :show-tooltip="false"
               :disabled="disabled"
               aria-label="音量"
+              @change="onVolumeChange"
             />
             <span class="volume-num">{{ volumeValue }}%</span>
           </div>
@@ -2554,7 +2593,7 @@ function episodeText(episode: Episode, index: number): string {
   z-index: 3;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 0;
   box-sizing: border-box;
   padding: var(--space-4);
   color: rgba(255, 255, 255, 0.92);

@@ -555,6 +555,7 @@ onBeforeUnmount(() => {
       :outro-sec="config.outroSec ?? null"
       :chapters="config.chapters ?? []"
       :highlight-points="config.highlightPoints ?? []"
+      :preview="config.preview ?? null"
       :allow-pop-out="false"
       :allow-pop-in="false"
       :allow-pip="false"

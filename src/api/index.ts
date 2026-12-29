@@ -67,7 +67,6 @@ import type {
   PlaybackPrefs,
   PlayResult,
   PlayerState,
-  PlayerFrame,
   PluginOverview,
   PluginWindowInfo,
   RuntimeCatalogItem,
@@ -1200,7 +1199,7 @@ function demoAppPluginOverview(): AppPluginOverview {
   return {
     root: '',
     dataRoot: '',
-    sdkVersion: '1.12.0',
+    sdkVersion: '1.13.0',
     disabled: false,
     lastError: '',
     plugins,
@@ -1632,16 +1631,6 @@ export async function playerState(): Promise<PlayerState> {
     return await core.playerState()
   } catch {
     return playerIdleState()
-  }
-}
-
-/** 截取当前视频帧；demo / 后端未就绪时返回 null */
-export async function playerCaptureFrame(): Promise<PlayerFrame | null> {
-  if (demoMode || !isTauri) return null
-  try {
-    return await core.playerCaptureFrame()
-  } catch {
-    return null
   }
 }
 

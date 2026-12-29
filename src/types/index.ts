@@ -302,13 +302,6 @@ export type PlayerStatus =
   | 'error'
 
 /** 后端 `player_state` 返回 / `player-state` 事件载荷（camelCase） */
-/** 当前视频帧的静态截图（data URL），用于滚动期间覆盖原生视频区。 */
-export interface PlayerFrame {
-  dataUrl: string
-  width: number
-  height: number
-}
-
 /** 真实已缓冲且可寻址的区间（秒，来自 mpv `demuxer-cache-state/seekable-ranges`） */
 export interface PlayerBufferRange {
   startSec: number
@@ -320,12 +313,36 @@ export interface PlayerChapter {
   startSec: number
   endSec?: number
   title?: string
+  /** 章节封面图（可选；无帧预览时用于进度条悬停预览） */
+  image?: string
 }
 
 /** 高能进度条采样点（timeSec 秒；value 为 0-1 相对强度） */
 export interface PlayerHighlightPoint {
   timeSec: number
   value: number
+}
+
+/** 进度条悬停画面预览的雪碧图（按 cols × rows 排布的连续帧） */
+export interface PlayerPreviewSheet {
+  url: string
+  cols: number
+  rows: number
+  /** 单帧像素宽 */
+  cellWidth: number
+  /** 单帧像素高 */
+  cellHeight: number
+  /** 该拼图首帧对应的时间（秒）；缺省时按前序拼图的帧数顺延 */
+  startSec?: number
+  /** 该拼图有效帧数；缺省为 cols × rows */
+  frameCount?: number
+}
+
+/** 进度条悬停画面预览（时间轴拼图，供 PlayerProgressBar 渲染缩略帧） */
+export interface PlayerPreview {
+  /** 相邻帧时间间隔（秒） */
+  intervalSec: number
+  sheets: PlayerPreviewSheet[]
 }
 
 export interface PlayerState {
@@ -1400,10 +1417,12 @@ export interface PluginPlayerControlsConfig {
   miniProgress?: boolean
   introSec?: number | null
   outroSec?: number | null
-  /** 章节进度条：章节起点/终点与标题（按时间升序渲染章节刻度和悬停章节名） */
+  /** 章节进度条：章节起点/终点、标题与可选章节封面（按时间升序渲染章节刻度与悬停章节名） */
   chapters?: PlayerChapter[]
   /** 高能进度条：按时间分布的 0-1 热度采样点，渲染为进度条上方曲线 */
   highlightPoints?: PlayerHighlightPoint[]
+  /** 进度条悬停画面预览（时间轴雪碧图）；null 表示清除 */
+  preview?: PlayerPreview | null
   hidden?: boolean
   /** 插件侧加载/切集阶段：保持控制条显示，不自动隐藏 */
   loading?: boolean

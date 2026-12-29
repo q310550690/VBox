@@ -1,5 +1,5 @@
 /**
- * VBox 应用型插件 SDK 类型声明（插件规范 v1.1 契约；当前宿主 SDK 1.12.0）
+ * VBox 应用型插件 SDK 类型声明（插件规范 v1.1 契约；当前宿主 SDK 1.13.0）
  *
  * 用法：把本文件复制到插件工程的 src/vbox-api.d.ts（保持 .d.ts 后缀即可），
  * TypeScript 会自动获得 window.vbox 的类型；不需要 import。
@@ -326,10 +326,11 @@ interface VBoxUi {
    * 自然换行，滚动区只露 3 行）；历史 .vbox-search-chip__pick 完整显示关键词不截断。
    * 局部滚动区统一用 ElScrollbar（避免原生滚动条样式不统一）。
    *
-   * 视频叠层约定：宿主内嵌播放时插件 iframe 是透明视频洞，覆盖层避免使用
-   * backdrop-filter（滚动/重绘时合成层反复计算会让背景视频闪烁）；如果叠层内有
-   * 横向滚动等局部滚动容器，优先用 transform 平移；如必须原生滚动，给容器加
-   * data-vbox-scroll-ignore，宿主 SDK 会跳过视频「冻结帧降级」。
+   * 视频叠层约定：宿主内嵌播放时插件 iframe 是透明视频洞。推荐在页面根节点固定一个
+   * 不随内容滚动的透明挖空元素（所有视频/切集复用同一元素），由插件 DOM 封面与
+   * 淡入淡出过渡遮挡切换过程，不要依赖宿主滚动冻结。覆盖层避免使用
+   * backdrop-filter（滚动/重绘时合成层反复计算会让背景视频闪烁）；横向滚动等
+   * 局部滚动容器优先用 transform 平移。
    *
    * 插件运行在无 allow-forms 的沙箱 iframe 中：不要依赖原生 <form> submit，
    * 搜索/提交按钮直接 @click 调用，Enter 用 @keydown.enter 自行处理。
@@ -651,6 +652,34 @@ interface VBoxPlayerControlChapter {
   startSec: number
   endSec?: number
   title?: string
+  /** 章节封面图（http(s) URL；无画面预览时用于悬停卡片兜底） */
+  image?: string
+}
+
+/** 进度条悬停画面预览的拼图（按 cols × rows 排布的连续帧，SDK 1.13.0） */
+interface VBoxPlayerControlPreviewSheet {
+  /** 拼图图片地址（http(s) URL） */
+  url: string
+  /** 拼图列数（1-32） */
+  cols: number
+  /** 拼图行数（1-32） */
+  rows: number
+  /** 单帧像素宽（用于保持预览比例） */
+  cellWidth: number
+  /** 单帧像素高 */
+  cellHeight: number
+  /** 该拼图首帧对应的时间（秒）；缺省时按前序拼图帧数顺延 */
+  startSec?: number
+  /** 该拼图有效帧数；缺省为 cols × rows */
+  frameCount?: number
+}
+
+/** 进度条悬停画面预览（时间轴拼图，SDK 1.13.0；总帧数上限 5000） */
+interface VBoxPlayerControlPreview {
+  /** 相邻两帧的时间间隔（秒，0 < intervalSec <= 3600） */
+  intervalSec: number
+  /** 按时间顺序排列的拼图（最多 64 张） */
+  sheets: VBoxPlayerControlPreviewSheet[]
 }
 
 /** 高能进度条采样点（timeSec 秒；value 为 0-1 相对强度） */
@@ -697,10 +726,12 @@ interface VBoxPlayerControlsOptions {
   downloadState?: 'idle' | 'downloading' | 'paused'
   introSec?: number | null
   outroSec?: number | null
-  /** 章节进度条：章节起点/终点与标题（按时间升序渲染章节刻度与悬停章节名） */
+  /** 章节进度条：章节起点/终点、标题与可选章节封面（按时间升序渲染章节刻度与悬停章节名） */
   chapters?: VBoxPlayerControlChapter[]
   /** 高能进度条：按时间分布的 0-1 热度采样点，渲染为进度条上方热度曲线 */
   highlightPoints?: VBoxPlayerControlHighlightPoint[]
+  /** 进度条悬停画面预览（时间轴拼图，SDK 1.13.0）；传 null 清除 */
+  preview?: VBoxPlayerControlPreview | null
   /** 临时隐藏控制条（例如插件打开自己的抽屉/弹层）；等价于 setHidden() */
   hidden?: boolean
   /** 插件侧加载/切集阶段：保持控制条显示，不自动隐藏 */

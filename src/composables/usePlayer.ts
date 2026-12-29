@@ -307,13 +307,52 @@ let hasPendingState = false
 let pendingRawState: unknown = undefined
 let pendingTimer: number | null = null
 
+/**
+ * 本地命令（静音/音量/seek）发出后，后端 5Hz 快照可能仍在路上携带旧值；
+ * 在短时间内用乐观值覆盖旧快照，避免开关静音时 UI 来回跳 0% ↔ 100%。
+ */
+interface PendingOverride<T> {
+  value: T
+  until: number
+}
+const OPTIMISTIC_HOLD_MS = 600
+let pendingMute: PendingOverride<boolean> | null = null
+let pendingVolume: PendingOverride<number> | null = null
+let pendingSeek: PendingOverride<number> | null = null
+
+function clearOptimisticOverrides(): void {
+  pendingMute = null
+  pendingVolume = null
+  pendingSeek = null
+}
+
+function applyOptimisticOverrides(state: PlayerState): PlayerState {
+  const now = Date.now()
+  if (pendingMute) {
+    if (now >= pendingMute.until) pendingMute = null
+    else if (state.muted === pendingMute.value) pendingMute = null
+    else state.muted = pendingMute.value
+  }
+  if (pendingVolume) {
+    if (now >= pendingVolume.until) pendingVolume = null
+    else if (Math.round(state.volume) === pendingVolume.value) pendingVolume = null
+    else state.volume = pendingVolume.value
+  }
+  if (pendingSeek) {
+    if (now >= pendingSeek.until) pendingSeek = null
+    else if (Math.abs(state.positionSec - pendingSeek.value) <= 1.2) pendingSeek = null
+    else state.positionSec = pendingSeek.value
+  }
+  return state
+}
+
 function flushPendingState(): void {
   pendingTimer = null
   if (!hasPendingState) return
   hasPendingState = false
   const raw = pendingRawState
   pendingRawState = undefined
-  sharedStore?.applySnapshot(normalizeState(raw))
+  sharedStore?.applySnapshot(applyOptimisticOverrides(normalizeState(raw)))
 }
 
 function scheduleStateApply(raw: unknown): void {
@@ -327,6 +366,7 @@ function scheduleStateApply(raw: unknown): void {
 function discardPendingState(): void {
   hasPendingState = false
   pendingRawState = undefined
+  clearOptimisticOverrides()
   if (pendingTimer !== null) {
     window.clearTimeout(pendingTimer)
     pendingTimer = null
@@ -443,6 +483,7 @@ export function usePlayer() {
       return
     }
     // 先进入 opening：解析成功 → 等后端首个 player-state 事件接管
+    clearOptimisticOverrides()
     patch({
       status: 'opening',
       url,
@@ -535,10 +576,12 @@ export function usePlayer() {
   async function seek(sec: number): Promise<void> {
     if (!api.isTauri) return
     const target = Math.max(0, sec)
+    pendingSeek = { value: target, until: Date.now() + OPTIMISTIC_HOLD_MS }
     patch({ positionSec: target })
     try {
       await api.playerSeek(target)
     } catch {
+      pendingSeek = null
       // 跳转失败不弹错；下一次状态事件会纠正进度
     }
   }
@@ -547,20 +590,26 @@ export function usePlayer() {
   async function setVolume(volume: number): Promise<void> {
     if (!api.isTauri) return
     const value = Math.min(100, Math.max(0, Math.round(volume)))
+    const until = Date.now() + OPTIMISTIC_HOLD_MS
+    pendingVolume = { value, until }
+    if (value > 0) pendingMute = { value: false, until }
     patch({ volume: value, muted: value > 0 ? false : state.value.muted })
     try {
       await api.playerSetVolume(value)
     } catch {
+      pendingVolume = null
       // 忽略
     }
   }
 
   async function setMute(muted: boolean): Promise<void> {
     if (!api.isTauri) return
+    pendingMute = { value: muted, until: Date.now() + OPTIMISTIC_HOLD_MS }
     patch({ muted })
     try {
       await api.playerSetMute(muted)
     } catch {
+      pendingMute = null
       // 忽略
     }
   }
@@ -614,7 +663,7 @@ export function usePlayer() {
     return { x: box.left, y: box.top, width: box.width, height: box.height }
   }
 
-  /** 把完整矩形裁剪到宿主可见区 + 窗口视口（用于 CSS 挖洞 / 冻结帧裁剪）。 */
+  /** 把完整矩形裁剪到宿主可见区 + 窗口视口（用于 CSS 挖洞裁剪）。 */
   function clipToHost(el: HTMLElement, rect: CssRect): CssRect | null {
     const hostEl = el.closest<HTMLElement>('.page-scroll, .plugin-page')
     const host = hostEl?.getBoundingClientRect()
@@ -740,7 +789,7 @@ export function usePlayer() {
       return
     }
     // 完整矩形决定 mpv 里视频的尺寸与位置（不因滚出可视区而缩小）；
-    // clip 矩形只决定 CSS 挖洞 / 冻结帧的可见区域，越界部分被裁切。
+    // clip 矩形只决定 CSS 挖洞的可见区域，越界部分被裁切。
     const full = manualRect ? manualRect.full : fullCssRect(el)
     const clip =
       manualRect

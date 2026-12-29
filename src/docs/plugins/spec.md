@@ -1,4 +1,4 @@
-# VBox 应用型插件规范 v1.1（SDK 1.12.0）
+# VBox 应用型插件规范 v1.1（SDK 1.13.0）
 
 > 状态：规范 v1.1；插件管理、运行时、开发者模式与本文列出的能力均已实现（标注「规划」的条目除外）。插件调用能力前仍必须用 `vbox.supports()` 检测并准备降级。VBox 现有的滤镜资源包（`<app_data_dir>/plugins/` 下的 GLSL / lavfi 包）是另一套机制，不受本文影响。
 
@@ -257,7 +257,7 @@ form-action 'none';
 
 - `vbox.app.sdkVersion` 是宿主 SDK 版本；插件清单的 `sdk` 范围必须包含它。
 - `vbox.supports(capability)` 返回宿主是否实现了某能力。它**不**检查权限；调用是否被允许仍以安装时授予的权限为准。
-- 当前 SDK 1.12.0 状态：
+- 当前 SDK 1.13.0 状态：
 
 | 能力 | `supports` 键 | 状态 | 权限 |
 | --- | --- | --- | --- |
@@ -268,7 +268,7 @@ form-action 'none';
 | 视频预览流代理 | `media.stream` | 已实现 | `media` |
 | 播放覆盖层 | `player.overlay` | 首期 | `player` |
 | 内嵌元素播放 | `player.embed` | 首期 | `player` |
-| 宿主播放器控制条 | `player.controls` | 已实现 | `player`（启用 `enhance` 还需 `filters`；`onVisibility` / `loading` / `hovering` / `data-vbox-controls-hover` 为 SDK 1.6/1.7；`chapters` / `highlightPoints` 进度条为 SDK 1.9.0） |
+| 宿主播放器控制条 | `player.controls` | 已实现 | `player`（启用 `enhance` 还需 `filters`；`onVisibility` / `loading` / `hovering` / `data-vbox-controls-hover` 为 SDK 1.6/1.7；`chapters` / `highlightPoints` 进度条为 SDK 1.9.0；章节封面 `image` 与悬停画面预览 `preview` 为 SDK 1.13.0） |
 | 弹幕叠加层 | `danmaku` | 已实现 | `player` |
 | 内嵌 mpv 表面 | `player.surface` | 已实现 | `player` |
 | 字幕 / 音轨轨道 | `player.tracks` | 已实现 | `player` |
@@ -284,7 +284,7 @@ form-action 'none';
 | VBox UI Kit 公共样式 / 海报卡片 | `ui.kit` | 已实现（SDK 1.3.0） | 无 |
 | 系统时钟 | `system.clock` | 已实现（SDK 1.5.0） | 无 |
 
-当前已包含 `player.embed`（`player.play` 的 `element` 选项）、`player.controls`（宿主渲染 VBox 原版播放器控制条，插件声明按钮与分辨率选项；`onVisibility` / `loading` / `hovering` / `data-vbox-controls-hover` 同步显隐与悬停；`chapters` 章节进度条与 `highlightPoints` 高能进度条为 SDK 1.9.0）、`player.surface`（独立表面句柄：`setFit` / `setSource` / `autoPause` / `destroy`）、`player.tracks`（轨道读取、音轨/字幕切换、本地字幕选择与加载）、`player.cache`（插件独立播放缓存：详情/解析结果/短期播放地址持久化，不占 `vbox.storage` 配额；SDK 1.12.0）、`danmaku`（宿主用 `danmaku` 库渲染弹幕叠加层，原生播放器与插件共用）、`auth.login`（登录窗口 + 按插件隔离的持久化 Cookie 容器）、`crypto`（同步加密原语，纯本地计算、无需权限）、`media.stream`（带登录态的预览流代理，复用 HlsProxy）、`media.prefetch`（批量解析并在插件页内预加载图片，配合宿主磁盘缓存与缓存策略）、`files.pick`（统一原生文件选择器）与 `filters`（插件会话级附加已安装滤镜包，不修改全局设置）；`play()` / `mount()` 的 `options.rate` 与 `handle.setRate()` 倍速控制为 SDK 1.10.0；UI Kit 1.3.0 新增视频插件评论回复样式（SDK 1.10.0）；`vbox.app.windowKind`（SDK 1.7.0）标识主窗口/独立窗口。调用前仍应用 `vbox.supports()` 检测能力并准备降级界面。
+当前已包含 `player.embed`（`player.play` 的 `element` 选项）、`player.controls`（宿主渲染 VBox 原版播放器控制条，插件声明按钮与分辨率选项；`onVisibility` / `loading` / `hovering` / `data-vbox-controls-hover` 同步显隐与悬停；`chapters` 章节进度条与 `highlightPoints` 高能进度条为 SDK 1.9.0；章节封面 `image` 与悬停画面预览 `preview` 为 SDK 1.13.0）、`player.surface`（独立表面句柄：`setFit` / `setSource` / `autoPause` / `destroy`）、`player.tracks`（轨道读取、音轨/字幕切换、本地字幕选择与加载）、`player.cache`（插件独立播放缓存：详情/解析结果/短期播放地址持久化，不占 `vbox.storage` 配额；SDK 1.12.0）、`danmaku`（宿主用 `danmaku` 库渲染弹幕叠加层，原生播放器与插件共用）、`auth.login`（登录窗口 + 按插件隔离的持久化 Cookie 容器）、`crypto`（同步加密原语，纯本地计算、无需权限）、`media.stream`（带登录态的预览流代理，复用 HlsProxy）、`media.prefetch`（批量解析并在插件页内预加载图片，配合宿主磁盘缓存与缓存策略）、`files.pick`（统一原生文件选择器）与 `filters`（插件会话级附加已安装滤镜包，不修改全局设置）；`play()` / `mount()` 的 `options.rate` 与 `handle.setRate()` 倍速控制为 SDK 1.10.0；UI Kit 1.3.0 新增视频插件评论回复样式（SDK 1.10.0）；`vbox.app.windowKind`（SDK 1.7.0）标识主窗口/独立窗口。调用前仍应用 `vbox.supports()` 检测能力并准备降级界面。
 
 ### 6.2 错误约定
 
@@ -344,7 +344,7 @@ form-action 'none';
 
 ```ts
 vbox.app // { id, name, version, sdkVersion, hostVersion, isDev, windowKind? }
-vbox.supports('player.surface') // boolean；当前宿主 SDK 1.12.0
+vbox.supports('player.surface') // boolean；当前宿主 SDK 1.13.0
 vbox.log.info('loaded', { count })
 ```
 
@@ -541,9 +541,10 @@ if (vbox.supports('player.controls')) {
     activeQuality: '1080p',
     loop: false,
     danmaku: true,
-    // 章节进度条（SDK 1.9.0）：startSec / endSec / title，按时间升序渲染刻度与 hover 章节名
+    // 章节进度条（SDK 1.9.0）：startSec / endSec / title，按时间升序渲染刻度与 hover 章节名；
+    // image 为可选章节封面（SDK 1.13.0），用于无帧预览时的悬停预览兜底
     chapters: [
-      { startSec: 0, endSec: 95, title: '开场' },
+      { startSec: 0, endSec: 95, title: '开场', image: 'https://example.com/ch0.jpg' },
       { startSec: 95, endSec: 420, title: '正片' },
     ],
     // 高能进度条（SDK 1.9.0）：timeSec 秒 + 0-1 热度值，渲染为进度条上方曲线
@@ -552,6 +553,14 @@ if (vbox.supports('player.controls')) {
       { timeSec: 120, value: 0.85 },
       { timeSec: 360, value: 0.35 },
     ],
+    // 悬停画面预览（SDK 1.13.0）：按时间轴排列的雪碧图，鼠标悬停进度条时显示对应缩略帧
+    preview: {
+      intervalSec: 3,
+      sheets: [
+        { url: 'https://example.com/sprite-0.jpg', cols: 5, rows: 5, cellWidth: 240, cellHeight: 136, frameCount: 25 },
+        { url: 'https://example.com/sprite-1.jpg', cols: 5, rows: 5, cellWidth: 240, cellHeight: 136, startSec: 75, frameCount: 12 },
+      ],
+    },
   })
   controls.on('action', (action) => {
     if (action.type === 'next') { /* 插件切换下一集并 update activeEpisode */ }
@@ -577,12 +586,19 @@ if (vbox.supports('player.controls')) {
 - 宿主在插件页视频区底部直接渲染 VBox 原版的 `PlayerControls`（进度条、手势拖拽、音量浮层、倍速、全屏、选集、弹幕开关、滤镜/画质增强浮层等），插件不需要也不能复制一套自己的播放控制条样式。能力为 `player.controls`；调用前用 `vbox.supports('player.controls')` 检测，缺失时改用覆盖层播放（`player.play` 不传 `element`，由宿主自带控制条）。
 - `buttons` 是布局声明：只渲染列出的按钮，顺序沿用 VBox 原版布局；支持 `prev` / `play` / `next` / `replay` / `loop` / `episodes` / `intro` / `outro` / `danmaku` / `mini-progress` / `enhance` / `quality` / `rate` / `volume` / `fullscreen`。`quality` 需要同时传 `qualities`（当前 `activeQuality` 为选中项 id）；`episodes` 提供剧集标题列表，宿主用于选集浮层及上一集/下一集禁用判断；`episodesExternal: true` 时内置选集浮层不响应，点击「选集」按钮（含折叠进「更多操作」的入口）改为派发 `episodes` action，供插件打开自绘选集弹窗。`prevDisabled` / `nextDisabled` 可覆盖上一项/下一项按钮禁用态（例如信息流视频上下切换）。`danmakuInput: true` 会在按钮行中间渲染紧凑弹幕输入框（`danmakuInputPlaceholder` 可选），提交时派发 `send-danmaku` 动作并携带 `text`（已去首尾空白、最长 50 字）；输入框聚焦时宿主保持控制条可见。启用 `enhance` 还需要 `filters` 权限，会话滤镜由宿主控制条的原生浮层管理并遵守会话滤镜规则。
 - 宿主直接执行原生命令：播放/暂停、seek、音量/静音、倍速、全屏（以及 `enhance` 浮层里的会话滤镜开关）；`volume` / `mute` / `rate` 执行后向插件派发同名 `action`（`rate` 携带 `value`，SDK 1.10.0 起）仅用于同步插件本地状态。其余变化发 `action` 给插件处理：`prev`、`next`、`replay`、`episodes`（`episodesExternal` 模式下点击选集按钮）、`send-danmaku`（带 `text`）、`select-episode`（带 `index`）、`toggle-loop`、`toggle-danmaku`、`toggle-mini-progress`、`select-quality`（带 `qualityId`）、`set-intro` / `clear-intro`、`set-outro` / `clear-outro`、`set-danmaku-opacity` / `set-danmaku-speed` / `set-danmaku-font-size` / `set-danmaku-area` / `set-danmaku-font-family` / `set-danmaku-font-weight` / `set-danmaku-color`。插件处理后用 `update()` 回写 `activeEpisode`、`activeQuality`、`loop`、`danmaku`、`introSec`、`outroSec`、`chapters`、`highlightPoints` 等声明式状态。
-- 章节进度条（`chapters`）与高能进度条（`highlightPoints`，SDK 1.9.0）：`chapters` 为 `{ startSec, endSec?, title? }[]`（最多 200 项），宿主在进度条上渲染章节起点刻度，悬停提示显示章节名与时间；`endSec` 缺省时该章节延续到下一章或视频结尾。`highlightPoints` 为 `{ timeSec, value }[]`（最多 600 项，`value` 裁剪到 0-1），宿主在进度条上方绘制平滑热度曲线并在悬停提示中显示高能百分比。两者都遵循 `update()` 整体替换语义，传 `[]` 可清除；不影响进度条原有的缓冲区间、片头片尾标记与拖动交互。
+- 章节进度条（`chapters`）与高能进度条（`highlightPoints`，SDK 1.9.0）：`chapters` 为 `{ startSec, endSec?, title?, image? }[]`（最多 200 项），宿主在进度条上渲染章节起点刻度，悬停提示显示章节名、时间与画面预览；`endSec` 缺省时该章节延续到下一章或视频结尾；`image`（SDK 1.13.0）为可选章节封面 http(s) URL，在无帧预览或帧预览加载失败时作为悬停卡片兜底。`highlightPoints` 为 `{ timeSec, value }[]`（最多 600 项，`value` 裁剪到 0-1），宿主在进度条上方绘制平滑热度曲线并在悬停提示中显示高能百分比。两者都遵循 `update()` 整体替换语义，传 `[]` 可清除；不影响进度条原有的缓冲区间、片头片尾标记与拖动交互。
+- 进度条悬停画面预览（`preview`，SDK 1.13.0）：`{ intervalSec, sheets }`，`intervalSec` 为相邻帧时间间隔（秒，0 < intervalSec <= 3600），`sheets` 是按时间顺序排列的雪碧图数组（最多 64 张、总帧数不超过 5000）：`{ url, cols, rows, cellWidth, cellHeight, startSec?, frameCount? }`。`url` 必须为 http(s) 图片地址，`cols` / `rows` 取 1-32，`cellWidth` / `cellHeight` 为单帧像素尺寸（0-4096）；`frameCount` 缺省为 `cols × rows`，`startSec` 缺省时按前序拼图的帧数与 `intervalSec` 顺延。宿主按悬停时间定位拼图与格子并显示缩略帧、时间与章节名；无 `preview`、图片加载失败或无对应章节时降级为章节封面或紧凑文字提示。`preview` 遵循整对象替换语义，传 `null` 清除；旧宿主忽略该字段，不影响原有进度条交互。
 - `update(patch)` 只合并传入字段（浅合并，数组/对象整体替换）；`setHidden(true)` 用于插件打开自己的评论抽屉/全集弹层/表单时让出底部交互区域，关闭后恢复。`loading: true`（插件解析片源/加载详情/切集阶段）会保持控制条显示且不自动隐藏；`hovering: true` 手动声明鼠标悬停在插件自绘 UI 上时暂停自动隐藏倒计时。也可以在插件自绘 UI 容器上添加 `data-vbox-controls-hover` 属性，SDK 会自动跟踪指针悬停并通过 `hovering` 通知宿主（与手动值取或）。控制条只有真正进入播放（playing 且有画面、未暂停、未缓冲）后才会在鼠标空闲约 2.8 秒时自动隐藏；加载、切集、暂停、缓冲、播完或悬停时保持可见。切集/切换推荐剧时，插件应先让宿主显示控制条并声明 `loading`，即使此前已自动隐藏也要先显示；开始播放后才重新开始倒计时。
 - 显隐订阅：`vbox.player.controls.onVisibility(listener)` 在控制条整体显隐变化时回调，注册后若宿主已同步过状态会立即回调一次，返回取消监听函数。SDK 同时维护 `<html data-player-controls="visible|hidden">` 与 `<html data-player-fullscreen>`（全屏态）属性，以及旧宿主仍会派发的 `vbox:controls-visible` 窗口事件，供插件的自绘顶栏/信息区/HUD 跟随控制条显隐。
 - 同一时刻每个插件会话只允许挂载一个控制条，重复 `mount()` 返回 `E_BUSY`；`controls.destroy()` 或 iframe 重载/页面卸载会移除控制条并清理会话滤镜。宿主在内嵌原生播放进行中或插件声明 `loading: true` 时挂载/显示控制条，覆盖层播放由宿主自己的播放器页面控件接管。
 - 弹幕设置：弹幕按钮默认悬停展开宿主弹幕设置浮层（显示区域、字体 `danmakuFontFamily`：`default` / `sans` / `serif` / `kai` / `round`、粗细 `danmakuFontWeight`：400 细体 / 600 中等 / 800 粗体、颜色 `danmakuColor`、不透明度、速度、字号）；`danmakuSettings` 仅为兼容保留，不再控制浮层显隐；对应变化通过 `set-danmaku-font-family` / `set-danmaku-font-weight` / `set-danmaku-color` 等 action 回传插件。点击弹幕按钮切换总开关；按钮收进「更多操作」后仍保留同一弹幕设置二级浮层。弹幕叠加层按这些配置渲染，并将文本中的 `[笑哭]` 等平台表情码转换为 Emoji（附带 Emoji 字体回退）。
 - 控制条只负责 UI：播放画面仍是 `vbox.player.play(..., { element })` 的内嵌 mpv；`vbox.player.controls` 本身不启动播放。
+
+#### 7.4.8 竖向视频流切换约定（固定挖空区 + 封面过渡）
+
+- 插件把 `vbox.player.play(..., { element })` 或 `vbox.player.surface` 使用的透明元素放在页面根节点，并保持其位置/尺寸在切换期间不变；不要让挖空元素随 `scroll-snap` 卡片一起滚动。
+- 卡片列表只负责封面、信息与交互层；拖动/滚动/自动切换时显示相邻卡片封面并滑动，封面淡入与淡出建议使用 50ms 过渡，新视频真正进入 `playing` 后至少保持 100ms 再淡出封面露出视频，避免打开阶段露出黑帧。
+- 拖动未达到切换阈值松手时必须平滑回弹到原视频且不重新打开播放器；宿主不自动隐藏/暂停 mpv，也不再提供滚动冻结帧或 `data-vbox-scroll-ignore` 约定。
 
 #### 7.4.6 字幕 / 音轨轨道：`vbox.player.tracks`（`player.tracks`，已实现）
 
@@ -989,8 +1005,8 @@ button, input, select, textarea { font: inherit; color: inherit; }
 
 - VBox 现有的「滤镜资源包」位于 `<app_data_dir>/plugins/<id>/plugin.json`（Rust：`src-tauri/src/plugins.rs`），只做清单校验、路径安全、白色名单、体积限制和启用/预设状态，不执行脚本。应用型插件必须使用独立目录（建议 `<app_data_dir>/extensions/<id>/`）、独立状态文件（建议 `extensions.json`）、独立命令前缀（建议 `ext_`），避免与 `plugin_*` 命令和设置页「滤镜」分区冲突。
 - 当前 VBox 的滤镜能力通过 libmpv 的 `glsl-shaders` 与 lavfi 滤镜链实现；`vbox.filters` 只索引这些已安装资源包，不接收任意代码。
-- 宿主播放器控制条 `player.controls` 在插件页挂载 VBox 原版 `components/PlayerControls.vue`（通过 `PluginPlayerControls.vue` 桥接）。原生播放/进度/音量/静音/倍速/全屏和会话滤镜浮层由宿主直接驱动；插件只收到需要自身处理的 `action` 事件并回写声明式配置（`episodes` / `qualities` / `loop` / `danmaku` / `introSec` / `outroSec` / `chapters` / `highlightPoints` / `hidden`）。按钮由 `buttons` 白名单控制，默认使用宿主支持的全部按钮，不改变普通详情页的默认控件。
+- 宿主播放器控制条 `player.controls` 在插件页挂载 VBox 原版 `components/PlayerControls.vue`（通过 `PluginPlayerControls.vue` 桥接）。原生播放/进度/音量/静音/倍速/全屏和会话滤镜浮层由宿主直接驱动；插件只收到需要自身处理的 `action` 事件并回写声明式配置（`episodes` / `qualities` / `loop` / `danmaku` / `introSec` / `outroSec` / `chapters` / `highlightPoints` / `preview` / `hidden`）。按钮由 `buttons` 白名单控制，默认使用宿主支持的全部按钮，不改变普通详情页的默认控件。
 - 播放器是单实例单 mpv：现有命令 `player_open` 接收 URL 与请求头，`player_set_rect` 控制覆盖矩形的定位，`player_set_fit` 控制 contain/cover 填充，Windows 用主窗口 HWND 起窗 + 透明 WebView 挖洞露画面，macOS 用子窗口贴合内容视图。`player.embed` 与 `player.surface` 通过插件页里的占位元素矩形驱动同一套定位：SDK 逐帧测量元素并上报 `player.rect`，宿主把 mpv 的裁剪/挖洞放到背景层，保证 iframe 内的 DOM 覆盖层不会被裁掉；`player.surface` 额外提供 fit/setSource/autoPause 状态机，停止表面后恢复 contain。需要小心与页面切换、设置弹层、亚克力窗口、全屏的合成顺序。
 - 网络请求应复用 VBox 既有 Rust HTTP 栈与代理/证书设置；本地媒体代理可扩展现有 `local_server.rs` 的 Range 文件服务，新增按令牌鉴权、按插件隔离的路由，并设置正确的 CSP 源与 CORS 头；严禁让现有仅按路径访问本地文件的代理路由暴露给插件。
 - 现有 `src-tauri/tauri.conf.json` 的 CSP 与 capabilities 需要为插件 iframe、SDK 桥和受控媒体源单独放行；不要为了插件把主窗口的来源限制整体放开。SDK 注入脚本由宿主从可信协议下发，插件不能伪造宿主侧 CSP。
-- 实现顺序：安装/校验与权限 → net/storage/ui/log/theme → 覆盖层播放 → download → 侧栏导航与插件管理页 → 内嵌元素播放（`player.embed`）、登录桥（`auth.login` + 按插件隔离的持久化 Cookie 容器）、同步加密原语（`crypto`）、带登录态的预览流代理（`media.stream`）、插件会话滤镜（`filters`）、宿主控制条（`player.controls`，含 `onVisibility` / `loading` / `hovering` / `data-vbox-controls-hover`）、弹幕叠加层（`danmaku`）、独立表面（`player.surface`）、轨道（`player.tracks`）、插件播放缓存（`player.cache`）、图片批量预取/缓存（`media.prefetch`）、统一文件选择（`files.pick`）、系统时钟（`system.clock`）、统一收藏/历史（`history` / `favorites`，`library` 权限）与独立窗口角色（`app.windowKind`）均已完成；宿主 SDK 版本随能力更新递增（当前 1.12.0，新增播放缓存 `player.cache`）。仓库签名排在后面。
+- 实现顺序：安装/校验与权限 → net/storage/ui/log/theme → 覆盖层播放 → download → 侧栏导航与插件管理页 → 内嵌元素播放（`player.embed`）、登录桥（`auth.login` + 按插件隔离的持久化 Cookie 容器）、同步加密原语（`crypto`）、带登录态的预览流代理（`media.stream`）、插件会话滤镜（`filters`）、宿主控制条（`player.controls`，含 `onVisibility` / `loading` / `hovering` / `data-vbox-controls-hover`）、弹幕叠加层（`danmaku`）、独立表面（`player.surface`）、轨道（`player.tracks`）、插件播放缓存（`player.cache`）、图片批量预取/缓存（`media.prefetch`）、统一文件选择（`files.pick`）、系统时钟（`system.clock`）、统一收藏/历史（`history` / `favorites`，`library` 权限）与独立窗口角色（`app.windowKind`）均已完成；宿主 SDK 版本随能力更新递增（当前 1.13.0，新增控制条章节封面 `image` 与悬停画面预览 `preview`）。仓库签名排在后面。

@@ -44,6 +44,7 @@ import type {
   HistoryItem,
   PlayerChapter,
   PlayerHighlightPoint,
+  PlayerPreviewSheet,
   PlayerState,
   PlayerTrack,
   PluginInfo,
@@ -195,11 +196,6 @@ let embeddedActive = false
 const pluginEmbeddedActive = ref(false)
 let lastEmbeddedRect: Record<string, unknown> | null = null
 let embeddedObserver: ResizeObserver | null = null
-let embedFreezeActive = false
-let embedFreezeInFlight = false
-let embedFreezeToken = 0
-let embedResumeOnEnd = false
-let embedResumeHandleId = ''
 let embedVisibility: Promise<void> = Promise.resolve()
 
 function setEmbedVisible(visible: boolean): Promise<void> {
@@ -211,30 +207,6 @@ function setEmbedVisible(visible: boolean): Promise<void> {
   )
   embedVisibility = task.catch(() => {})
   return task
-}
-
-function resetEmbedFreeze(): void {
-  embedFreezeToken += 1
-  embedFreezeActive = false
-  embedFreezeInFlight = false
-  embedResumeOnEnd = false
-  embedResumeHandleId = ''
-}
-
-async function resumeEmbedIfNeeded(): Promise<void> {
-  const shouldResume = embedResumeOnEnd
-  const handleId = embedResumeHandleId
-  embedResumeOnEnd = false
-  embedResumeHandleId = ''
-  if (!shouldResume) return
-  if (!embeddedActive || !activeHandle || !isEmbeddedMode(activeHandle.mode) || activeHandle.id !== handleId) return
-  const status = playback.snapshot.status
-  if (status === 'idle' || status === 'ended' || status === 'error') return
-  try {
-    await api.playerPlay()
-  } catch {
-    // 恢复播放失败时由下一次状态事件体现
-  }
 }
 
 function enqueuePlayerOp<T>(operation: () => Promise<T> | T): Promise<T> {
@@ -494,7 +466,7 @@ async function restoreEmbeddedPlayback(): Promise<void> {
   markSurfaceOwned()
   applyEmbeddedRect(lastEmbeddedRect)
   try {
-    await setEmbedVisible(!embedFreezeActive && !embedFreezeInFlight)
+    await setEmbedVisible(true)
   } catch {
     // 原生窗口尚未就绪时由状态流程兜底
   }
@@ -574,7 +546,6 @@ async function restoreSurfacePlayback(): Promise<void> {
 
 async function deactivatePluginHost(): Promise<void> {
   ++hostActiveToken
-  resetEmbedFreeze()
   if (pluginFullscreen.value) {
     if (api.isTauri) void getCurrentWindow().setFullscreen(false).catch(() => {})
     if (document.fullscreenElement === pluginPageEl.value) {
@@ -948,7 +919,6 @@ function isEmbeddedMode(mode: PlayerHandle['mode']): boolean {
 }
 
 async function stopPluginPlayback(notifySdk: boolean): Promise<void> {
-  resetEmbedFreeze()
   const handle = activeHandle
   const wasSurface = handle?.mode === 'surface'
   if (handle) {
@@ -1283,97 +1253,6 @@ function refreshEmbeddedRect() {
 }
 
 /**
- * 滚动降级：iframe 内检测到滚动时立刻暂停、隐藏原生画面并抓一帧返回给插件，
- * 由插件在自己的 DOM 里同步覆盖冻结帧（随页面滚动/溢出裁剪零延迟）；
- * 滚动结束后按最新洞位置恢复并继续播放。
- */
-async function beginEmbedFreeze(): Promise<{ dataUrl: string; width: number; height: number } | null> {
-  if (embedFreezeActive || embedFreezeInFlight) return null
-  if (!props.active || embeddedSuspended) return null
-  if (!embeddedActive || !activeHandle || !isEmbeddedMode(activeHandle.mode)) return null
-  const snap = playback.snapshot
-  if (
-    !snap.videoReady ||
-    !['playing', 'paused', 'buffering', 'ended'].includes(snap.status)
-  ) {
-    return null
-  }
-  embedFreezeInFlight = true
-  embedResumeHandleId = activeHandle.id
-  embedResumeOnEnd = !snap.paused && (snap.status === 'playing' || snap.status === 'buffering')
-  const token = ++embedFreezeToken
-  // 立即关洞，不再等截图完成：避免滚动一开始旧洞位置滞后错位。
-  void setEmbedVisible(false)
-  const pendingPause = embedResumeOnEnd
-    ? api.playerPause().catch(() => {})
-    : Promise.resolve()
-  let frame: Awaited<ReturnType<typeof api.playerCaptureFrame>> = null
-  try {
-    frame = await api.playerCaptureFrame()
-  } catch {
-    frame = null
-  }
-  await pendingPause
-  if (token !== embedFreezeToken) return null
-  embedFreezeInFlight = false
-  if (!frame?.dataUrl || !embeddedActive || !activeHandle || !isEmbeddedMode(activeHandle.mode)) {
-    if (embeddedActive && activeHandle && isEmbeddedMode(activeHandle.mode)) {
-      await setEmbedVisible(true)
-    }
-    await resumeEmbedIfNeeded()
-    return null
-  }
-  embedFreezeActive = true
-  return { dataUrl: frame.dataUrl, width: frame.width ?? 0, height: frame.height ?? 0 }
-}
-
-async function endEmbedFreeze(): Promise<void> {
-  embedFreezeToken += 1
-  const wasHidden = embedFreezeActive || embedFreezeInFlight
-  embedFreezeActive = false
-  embedFreezeInFlight = false
-  if (wasHidden && embeddedActive && activeHandle && isEmbeddedMode(activeHandle.mode)) {
-    applyEmbeddedRect(lastEmbeddedRect)
-    await setEmbedVisible(true)
-  }
-  await resumeEmbedIfNeeded()
-}
-
-async function handlePlayerScroll(params: Record<string, unknown>): Promise<unknown> {
-  requirePermission('player')
-  const phase = asString(params.phase)
-  if (phase === 'precapture') {
-    if (!embeddedActive || !activeHandle || !isEmbeddedMode(activeHandle.mode)) return null
-    if (embedFreezeActive || embedFreezeInFlight) return null
-    const snap = playback.snapshot
-    if (
-      !snap.videoReady ||
-      !['playing', 'paused', 'buffering', 'ended'].includes(snap.status)
-    ) {
-      return null
-    }
-    try {
-      const frame = await api.playerCaptureFrame()
-      if (!frame?.dataUrl) return null
-      return { dataUrl: frame.dataUrl, width: frame.width ?? 0, height: frame.height ?? 0 }
-    } catch {
-      return null
-    }
-  }
-  if (phase === 'start') return beginEmbedFreeze()
-  if (phase === 'end') {
-    const fresh = asRecord(params.rect)
-    if (fresh && embeddedActive && activeHandle && isEmbeddedMode(activeHandle.mode)) {
-      lastEmbeddedRect = fresh
-      applyEmbeddedRect(fresh)
-    }
-    await endEmbedFreeze()
-    return null
-  }
-  return null
-}
-
-/**
  * mpv 以主窗口表面渲染后，亚克力半透明外壳会透出视频表面的黑色。
  * 普通 PlayerPane 在 open() 里会调用 markSurfaceOwned；内嵌播放直接走 usePlayer，
  * 这里同样补上，让外壳改用不透明主题色，避免整页出现黑色蒙层。
@@ -1408,7 +1287,6 @@ async function startPluginPlay(params: Record<string, unknown>): Promise<unknown
   }
   activeHandle = handle
   if (canReuseEmbedded && previousHandle) {
-    resetEmbedFreeze()
     previousHandle.state = 'idle'
     sendPlayerEvent(previousHandle.id, 'state', 'idle')
   }
@@ -1450,7 +1328,7 @@ async function startPluginPlay(params: Record<string, unknown>): Promise<unknown
     lastEmbeddedRect = asRecord(options.rect)
     applyEmbeddedRect(lastEmbeddedRect)
     try {
-      await setEmbedVisible(!embedFreezeActive && !embedFreezeInFlight)
+      await setEmbedVisible(true)
     } catch {
       // 原生窗口尚未就绪时由状态流程兜底
     }
@@ -1570,7 +1448,7 @@ async function startSurfacePlayback(
   lastEmbeddedRect = surface.rect
   applyEmbeddedRect(lastEmbeddedRect)
   try {
-    await setEmbedVisible(!embedFreezeActive && !embedFreezeInFlight)
+    await setEmbedVisible(true)
   } catch {
     // 原生窗口尚未就绪时由状态流程兜底
   }
@@ -1980,6 +1858,13 @@ function normalizePlayerControlsPatch(raw: Record<string, unknown>): PluginPlaye
       if (typeof row.title === 'string' && row.title.trim()) {
         chapter.title = row.title.trim().slice(0, 120)
       }
+      if (typeof row.image === 'string' && row.image.trim()) {
+        const image = row.image.trim()
+        if (!/^https?:\/\//i.test(image) || image.length > 2048) {
+          throw rpcError('E_INVALID_ARGUMENT', 'chapters 的 image 必须是有效的 http(s) 图片地址')
+        }
+        chapter.image = image
+      }
       return chapter
     })
     out.chapters = chapters.sort((a, b) => a.startSec - b.startSec)
@@ -2005,6 +1890,72 @@ function normalizePlayerControlsPatch(raw: Record<string, unknown>): PluginPlaye
       return { timeSec, value: Math.min(1, Math.max(0, value)) }
     })
     out.highlightPoints = points.sort((a, b) => a.timeSec - b.timeSec)
+  }
+  if (has('preview')) {
+    if (raw.preview === null) {
+      out.preview = null
+    } else {
+      const node = asRecord(raw.preview)
+      if (!node) throw rpcError('E_INVALID_ARGUMENT', 'preview 必须是对象或 null')
+      const intervalSec = Number(node.intervalSec)
+      if (!Number.isFinite(intervalSec) || intervalSec <= 0 || intervalSec > 3600) {
+        throw rpcError('E_INVALID_ARGUMENT', 'preview 的 intervalSec 必须是 (0, 3600] 的数字')
+      }
+      if (!Array.isArray(node.sheets) || node.sheets.length > 64) {
+        throw rpcError('E_INVALID_ARGUMENT', 'preview 的 sheets 必须是不超过 64 项的数组')
+      }
+      let totalFrames = 0
+      const sheets: PlayerPreviewSheet[] = node.sheets.map((item) => {
+        const row = asRecord(item)
+        if (!row) throw rpcError('E_INVALID_ARGUMENT', 'preview 的每一项必须是对象')
+        const url = typeof row.url === 'string' ? row.url.trim() : ''
+        if (!/^https?:\/\//i.test(url) || url.length > 2048) {
+          throw rpcError('E_INVALID_ARGUMENT', 'preview 的 url 必须是有效的 http(s) 地址')
+        }
+        const cols = Math.floor(Number(row.cols))
+        const rows = Math.floor(Number(row.rows))
+        const cellWidth = Number(row.cellWidth)
+        const cellHeight = Number(row.cellHeight)
+        if (!Number.isFinite(cols) || cols < 1 || cols > 32) {
+          throw rpcError('E_INVALID_ARGUMENT', 'preview 的 cols 必须在 1-32 之间')
+        }
+        if (!Number.isFinite(rows) || rows < 1 || rows > 32) {
+          throw rpcError('E_INVALID_ARGUMENT', 'preview 的 rows 必须在 1-32 之间')
+        }
+        if (!Number.isFinite(cellWidth) || cellWidth <= 0 || cellWidth > 4096) {
+          throw rpcError('E_INVALID_ARGUMENT', 'preview 的 cellWidth 必须在 (0, 4096] 之间')
+        }
+        if (!Number.isFinite(cellHeight) || cellHeight <= 0 || cellHeight > 4096) {
+          throw rpcError('E_INVALID_ARGUMENT', 'preview 的 cellHeight 必须在 (0, 4096] 之间')
+        }
+        if (totalFrames >= 5000) {
+          throw rpcError('E_INVALID_ARGUMENT', 'preview 的总帧数不能超过 5000')
+        }
+        const maxFrames = cols * rows
+        let frameCount = maxFrames
+        if (row.frameCount !== undefined && row.frameCount !== null) {
+          const parsed = Math.floor(Number(row.frameCount))
+          if (!Number.isFinite(parsed) || parsed < 1 || parsed > maxFrames) {
+            throw rpcError('E_INVALID_ARGUMENT', 'preview 的 frameCount 必须在 1 到 cols × rows 之间')
+          }
+          frameCount = parsed
+        }
+        totalFrames += frameCount
+        if (totalFrames > 5000) {
+          throw rpcError('E_INVALID_ARGUMENT', 'preview 的总帧数不能超过 5000')
+        }
+        const sheet: PlayerPreviewSheet = { url, cols, rows, cellWidth, cellHeight, frameCount }
+        if (row.startSec !== undefined && row.startSec !== null) {
+          const startSec = Number(row.startSec)
+          if (!Number.isFinite(startSec) || startSec < 0) {
+            throw rpcError('E_INVALID_ARGUMENT', 'preview 的 startSec 必须是非负数')
+          }
+          sheet.startSec = startSec
+        }
+        return sheet
+      })
+      out.preview = { intervalSec, sheets }
+    }
   }
   if (has('hidden')) {
     if (typeof raw.hidden !== 'boolean') {
@@ -2063,6 +2014,7 @@ function createPlayerControlsConfig(
     outroSec: null,
     chapters: [],
     highlightPoints: [],
+    preview: null,
     hidden: false,
     downloadState: 'idle',
     loading: false,
@@ -3274,8 +3226,6 @@ async function dispatchRpc(method: string, params: Record<string, unknown>): Pro
       return handlePlayerPlay(params)
     case 'player.prefetch':
       return handlePlayerPrefetch(params)
-    case 'player.scroll':
-      return handlePlayerScroll(params)
     case 'player.rect':
       handlePlayerRect(params)
       return undefined
@@ -3549,7 +3499,7 @@ watch(iframeEl, (el, prev) => {
       @load="onIframeLoad"
     />
 
-    <!-- 原生视频区的占位层：只提供位置同步（滚动冻结帧由插件 DOM 内同步绘制）。 -->
+    <!-- 原生视频区的占位层：只提供位置同步（固定挖空区，不随插件内容滚动）。 -->
     <div ref="embedStageEl" class="plugin-embed-stage" aria-hidden="true" />
 
     <PluginDanmaku

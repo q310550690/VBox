@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -24,7 +24,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use url::Url;
 
-pub const SDK_VERSION: &str = "1.12.0";
+pub const SDK_VERSION: &str = "1.13.0";
 
 const ROOT_NAME: &str = "extensions";
 const DATA_ROOT_NAME: &str = "extensions-data";
@@ -1141,19 +1141,83 @@ struct PluginCookieJar {
     dirty: AtomicBool,
 }
 
+/// 判断序列化后的单条 Cookie 是否可被 `cookie_store` 解析：
+/// 上游偶发返回空 Cookie 名（如 `Set-Cookie: =douyin.com; ...`），保存后会导致
+/// 整个 cookies.json 解析失败并清空登录态，加载时需过滤掉这类条目。
+fn is_valid_cookie_entry(entry: &Value) -> bool {
+    let Some(raw) = entry.get("raw_cookie").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(first) = raw.split(';').next() else {
+        return false;
+    };
+    let Some((name, _)) = first.split_once('=') else {
+        return false;
+    };
+    let name = name.trim();
+    !name.is_empty() && !name.chars().any(|c| c.is_control() || c == ' ' || c == '\t')
+}
+
+/// 过滤 cookies.json 数组里的无效 Cookie 条目；没有变化时返回 None。
+fn sanitize_cookie_store_json(text: &str) -> Option<String> {
+    let mut value: Value = serde_json::from_str(text).ok()?;
+    let entries = value.as_array_mut()?;
+    let before = entries.len();
+    entries.retain(is_valid_cookie_entry);
+    if entries.len() == before {
+        return None;
+    }
+    serde_json::to_string(&value).ok()
+}
+
 impl PluginCookieJar {
     fn load(path: PathBuf) -> Self {
+        let mut rewrite = false;
         let store = match File::open(&path) {
-            Ok(file) => match cookie_store::serde::json::load_all(BufReader::new(file)) {
-                Ok(store) => store,
-                Err(err) => {
+            Ok(mut file) => {
+                let mut text = String::new();
+                if let Err(err) = file.read_to_string(&mut text) {
                     eprintln!(
-                        "[vbox] 插件 Cookie 文件解析失败（{}）: {err}，使用空容器",
+                        "[vbox] 插件 Cookie 文件读取失败（{}）: {err}，使用空容器",
                         path.display()
                     );
                     CookieStoreImpl::default()
+                } else {
+                    match cookie_store::serde::json::load_all(Cursor::new(text.as_bytes())) {
+                        Ok(store) => store,
+                        Err(err) => match sanitize_cookie_store_json(&text) {
+                            Some(clean) => {
+                                match cookie_store::serde::json::load_all(
+                                    Cursor::new(clean.into_bytes()),
+                                ) {
+                                    Ok(store) => {
+                                        eprintln!(
+                                            "[vbox] 插件 Cookie 文件包含无效条目，已忽略（{}）: {err}",
+                                            path.display()
+                                        );
+                                        rewrite = true;
+                                        store
+                                    }
+                                    Err(retry_err) => {
+                                        eprintln!(
+                                            "[vbox] 插件 Cookie 文件解析失败（{}）: {err}；过滤后仍失败: {retry_err}，使用空容器",
+                                            path.display()
+                                        );
+                                        CookieStoreImpl::default()
+                                    }
+                                }
+                            }
+                            None => {
+                                eprintln!(
+                                    "[vbox] 插件 Cookie 文件解析失败（{}）: {err}，使用空容器",
+                                    path.display()
+                                );
+                                CookieStoreImpl::default()
+                            }
+                        },
+                    }
                 }
-            },
+            }
             Err(err) if err.kind() == io::ErrorKind::NotFound => CookieStoreImpl::default(),
             Err(err) => {
                 eprintln!(
@@ -1163,11 +1227,15 @@ impl PluginCookieJar {
                 CookieStoreImpl::default()
             }
         };
-        Self {
+        let jar = Self {
             store: Mutex::new(store),
             path,
-            dirty: AtomicBool::new(false),
+            dirty: AtomicBool::new(rewrite),
+        };
+        if rewrite {
+            jar.flush();
         }
+        jar
     }
 
     /// 把内存容器刷到磁盘。原子替换（写临时文件再 rename），避免中途崩溃写坏。
@@ -1288,6 +1356,10 @@ impl PluginCookieJar {
 
     /// 从登录 WebView 导入一批 Cookie（domain/path 已随 Cookie 携带）。
     fn import_cookies(&self, cookies: Vec<cookie::Cookie<'static>>, url: &Url) {
+        let cookies: Vec<_> = cookies
+            .into_iter()
+            .filter(|cookie| !cookie.name().is_empty())
+            .collect();
         if cookies.is_empty() {
             return;
         }
@@ -1318,7 +1390,7 @@ impl reqwest::cookie::CookieStore for PluginCookieJar {
         let cookies = cookie_headers.filter_map(|header| {
             let text = header.to_str().ok()?;
             cookie::Cookie::parse(text).ok().map(|cookie| cookie.into_owned())
-        });
+        }).filter(|cookie| !cookie.name().is_empty());
         lock(&self.store).store_response_cookies(cookies, url);
         self.dirty.store(true, Ordering::Release);
         self.flush();
@@ -5301,7 +5373,7 @@ mod tests {
 
     #[test]
     fn sdk_version_is_bumped_with_capabilities() {
-        assert_eq!(SDK_VERSION, "1.12.0");
+        assert_eq!(SDK_VERSION, "1.13.0");
         assert!(SDK_SOURCE.contains("'player.cache'"));
         assert!(SDK_SOURCE.contains("playerCache"));
         assert!(PERMISSIONS.contains(&"files"));
@@ -5323,6 +5395,7 @@ mod tests {
         assert!(SDK_SOURCE.contains("windowKind"));
         assert!(SDK_SOURCE.contains("onVisibility"));
         assert!(SDK_SOURCE.contains("data-vbox-controls-hover"));
+        assert!(SDK_SOURCE.contains("hasOwnKey(src, 'preview')"));
     }
 
     #[test]

@@ -54,7 +54,6 @@ import type {
   PlaybackPrefs,
   PlayResult,
   PlayerState,
-  PlayerFrame,
   PluginOverview,
   PluginWindowInfo,
   PythonStatus,
@@ -733,10 +732,6 @@ export function playerDragWindow() {
 // 读取当前播放器状态
 export function playerState() {
   return invoke<PlayerState>('player_state')
-}
-// 截取当前视频帧（data URL）
-export function playerCaptureFrame() {
-  return invoke<PlayerFrame>('player_capture_frame')
 }
 // 切换音轨（id 为 mpv track id 字符串，'no' 表示关闭）
 export function playerSetAudioTrack(id: string) {
