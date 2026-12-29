@@ -38,9 +38,9 @@ VBox 是 Windows / macOS 上的桌面 TVBox 播放器：导入自备订阅，可
 | **抖音** `vbox-douyin` | 竖屏信息流，接入宿主控制条与播放器 |
 | **哔哩哔哩** | 基于同一套 SDK 接入宿主控制条、弹幕层、滤镜、登录容器与下载队列 |
 
-在「设置 → 插件 → 插件仓库」安装插件、检查更新，支持官方源、自定义源和本地包。切到别的插件只隐藏并暂停，不卸载会话；插件也可以单独开浮窗。
+点击侧栏「插件」标题右侧的 `+` 打开插件中心内容页：按分类浏览插件市场、搜索、安装/更新/卸载，安装后按钮变为「打开」并默认加入侧栏；主侧边栏插件可直接拖动排序，也可点侧栏项右侧菜单或插件中心右上角「侧边栏插件」按钮固定置顶、取消显示；「开发文档」按钮会单独打开 Tauri 文档窗口。切到别的插件只隐藏并暂停，不卸载会话；插件也可以单独开浮窗。
 
-宿主提供网络请求、图片代理与预取、mpv 播放与内嵌、宿主控制条（章节 / 高能进度条）、弹幕层、下载队列、滤镜、加解密、存储、独立登录 Cookie、文件选择、收藏历史互通和 UI Kit。开发者模式支持加载本地目录或连接 Vite dev server 热更新，当前 SDK 为 1.9.0。
+宿主提供网络请求、图片代理与预取、mpv 播放与内嵌、宿主控制条（章节 / 高能进度条 / 倍速同步）、弹幕层、下载队列、滤镜、加解密、存储、插件播放缓存、独立登录 Cookie、文件选择、收藏历史互通和 UI Kit。开发者模式支持加载本地目录或连接 Vite dev server 热更新，当前 SDK 为 1.12.0。
 
 插件源码与发行包在 [VBox-plugins](https://github.com/q310550690/VBox-plugins)，开发文档在 [src/docs/plugins](./src/docs/plugins/README.md)。
 
@@ -97,8 +97,10 @@ npm run dev                 # 只跑前端，浏览器里预览
 
 ## 打包与发布
 
-- 随包运行时、构建参数和极简包说明见 `package.json` 脚本和 `.github/workflows/`。
-- 自动更新用 Tauri updater，更新包带签名校验；发布流程见 `docs/功能设计/发布与自动更新.md`（文档仓库）。
+- Windows 提供 **完整版 Full**（内置 FFmpeg / Python / Node / JRE）与 **极简版 Lite**（仅应用 + libmpv）两个安装包；极简版在首次需要特定运行时（`.py` 蜘蛛、drpy 规则、jar 蜘蛛、FFmpeg 解密/合并）时弹窗确认后在线下载，安装后无需重启。
+- 运行时归档按 `vbox-runtime-<id>-<version>-win-x64.zip` 独立命名并做 SHA-256 校验；构建脚本见 `scripts/build-runtime-pack.mjs`，列表见 `src-tauri/resources/runtime-manifest.json`。
+- 自动更新用 Tauri updater，完整版与极简版分通道（`latest-full.json` / `latest-lite.json`，并保留 `latest.json` 指向完整版）；发布流程见 `docs/功能设计/发布与自动更新.md`（文档仓库）。
+- 构建参数见 `package.json` 脚本：`npm run tauri:build -- --bundle all --variant full` / `--bundle none --variant lite`；CI 会自动构建并发布上述产物。
 - Windows 安装包未签名，SmartScreen 提示时选「更多信息 → 仍要运行」；macOS 未公证，首次打开被拦截时右键打开。
 
 ## 目录结构

@@ -21,6 +21,7 @@ const plugins = usePluginsStore()
 const standalone = computed(
   () =>
     route.name === 'log-window' ||
+    route.name === 'plugin-docs-window' ||
     route.name === 'player-window' ||
     route.name === 'plugin-window',
 )
@@ -85,17 +86,17 @@ async function checkPluginUpdates() {
   const suffix = available.length > 4 ? ` 等 ${available.length} 个插件` : ''
   try {
     await ElMessageBox.confirm(
-      `检测到 ${available.length} 个插件有新版本：${names}${suffix}。前往「设置 → 插件」安装更新。`,
+      `检测到 ${available.length} 个插件有新版本：${names}${suffix}。前往「插件中心」安装更新。`,
       '发现插件更新',
       {
-        confirmButtonText: '去插件管理',
+        confirmButtonText: '打开插件中心',
         cancelButtonText: '稍后',
         type: 'info',
         closeOnClickModal: false,
         distinguishCancelAndClose: true,
       },
     )
-    await router.push({ name: 'settings', query: { section: 'anchor-app-plugins' } })
+    await router.push({ name: 'plugin-center', query: { view: 'updates' } })
   } catch {
     // 用户选择「稍后」
   }

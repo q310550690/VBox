@@ -184,8 +184,8 @@ defineExpose({ updateArrows })
   padding: 7px 10px;
   border: 0;
   border-radius: var(--radius-pill);
-  background: var(--surface-inset);
-  color: var(--text-regular);
+  background: var(--el-fill-color);
+  color: var(--el-text-color-regular);
   font: inherit;
   font-size: 12.5px;
   line-height: 1;
@@ -197,8 +197,8 @@ defineExpose({ updateArrows })
 }
 
 .line-chip:hover {
-  background: color-mix(in srgb, var(--el-color-primary) 10%, var(--surface-inset));
-  color: var(--text);
+  background: var(--fill-1);
+  color: var(--el-text-color-primary);
 }
 
 /* 当前线路：主色染底 + 提亮文字，不实心（实心只给"正在播放"和主按钮） */

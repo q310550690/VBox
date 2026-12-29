@@ -289,6 +289,112 @@ function elementCornerRadius(el: HTMLElement): number {
   }
 }
 
+/* ---------------- 共享事件订阅（按窗口引用计数，状态事件合帧） ---------------- */
+
+/**
+ * 同一窗口内可能有多个 usePlayer 实例（详情页、插件覆盖层等），
+ * 它们订阅的是同一份 `player-state`。以前每个实例各自监听、各自 normalize 并
+ * 整包写入 store；现在合并成一份订阅 + 合帧，既减少 IPC 监听数，也避免 5Hz
+ * 状态突发时重复刷新。
+ */
+const STATE_COALESCE_MS = 50
+
+let subscriberCount = 0
+let sharedStore: ReturnType<typeof usePlaybackStore> | null = null
+let sharedUnlisteners: UnlistenFn[] = []
+let subscribeToken = 0
+let hasPendingState = false
+let pendingRawState: unknown = undefined
+let pendingTimer: number | null = null
+
+function flushPendingState(): void {
+  pendingTimer = null
+  if (!hasPendingState) return
+  hasPendingState = false
+  const raw = pendingRawState
+  pendingRawState = undefined
+  sharedStore?.applySnapshot(normalizeState(raw))
+}
+
+function scheduleStateApply(raw: unknown): void {
+  pendingRawState = raw
+  hasPendingState = true
+  if (pendingTimer !== null) return
+  pendingTimer = window.setTimeout(flushPendingState, STATE_COALESCE_MS)
+}
+
+/** 关闭/复位播放器时丢弃尚未应用的旧快照，避免迟到的合帧把 idle 覆盖回旧状态。 */
+function discardPendingState(): void {
+  hasPendingState = false
+  pendingRawState = undefined
+  if (pendingTimer !== null) {
+    window.clearTimeout(pendingTimer)
+    pendingTimer = null
+  }
+}
+
+function acquirePlayerEvents(playback: ReturnType<typeof usePlaybackStore>): void {
+  subscriberCount += 1
+  sharedStore = playback
+  if (subscriberCount > 1) return
+
+  const token = subscribeToken
+  const track = (fn: UnlistenFn) => {
+    if (token !== subscribeToken || subscriberCount === 0) fn()
+    else sharedUnlisteners.push(fn)
+  }
+  // 插件独立窗口各有一路独立 libmpv，状态事件单独路由，不能串到主窗口或其它插件窗口。
+  const pluginWindow = api.isTauri && getCurrentWindow().label.startsWith('plugin-window-')
+  const stateEvent = pluginWindow ? 'plugin-window-player-state' : 'player-state'
+  void listen<PlayerState>(stateEvent, (event) => {
+    if (token !== subscribeToken) return
+    scheduleStateApply(event.payload)
+  })
+    .then(track)
+    .catch(() => {
+      // 事件总线不可用：保留本地乐观状态，不阻塞页面
+    })
+  void listen('playback:host', (event) => {
+    if (token !== subscribeToken) return
+    sharedStore?.applyHost((event.payload ?? null) as HostEventPayload | null)
+  })
+    .then(track)
+    .catch(() => {
+      // 旧版后端没有该事件：忽略
+    })
+  void listen<{ scope?: string; message?: string; recoverable?: boolean }>(
+    'playback:error',
+    (event) => {
+      if (token !== subscribeToken) return
+      const scope = event.payload?.scope
+      sharedStore?.setError({
+        scope: scope === 'session' || scope === 'host' ? scope : 'handoff',
+        message: event.payload?.message || '播放器错误',
+        recoverable: Boolean(event.payload?.recoverable),
+      })
+    },
+  )
+    .then(track)
+    .catch(() => {
+      // 同上
+    })
+}
+
+function releasePlayerEvents(): void {
+  subscriberCount = Math.max(0, subscriberCount - 1)
+  if (subscriberCount > 0) return
+  subscribeToken += 1
+  discardPendingState()
+  for (const off of sharedUnlisteners.splice(0)) {
+    try {
+      off()
+    } catch {
+      // 解绑失败不影响页面卸载
+    }
+  }
+  sharedStore = null
+}
+
 export function usePlayer() {
   const playback = usePlaybackStore()
   /** 播放器状态（唯一真相在 playback store；Tauri 下由 player-state 事件驱动） */
@@ -297,63 +403,15 @@ export function usePlayer() {
   /** 当前「视频洞」矩形（CSS px / 视口坐标）；null = 洞关闭（无原生画面） */
   const videoRect = ref<CssRect | null>(null)
 
-  let unlisteners: UnlistenFn[] = []
-  let disposed = false
-
   /* ---------------- 事件订阅 ---------------- */
 
   onMounted(() => {
     if (!api.isTauri) return
-    const track = (fn: UnlistenFn) => {
-      if (disposed) fn()
-      else unlisteners.push(fn)
-    }
-    // 插件独立窗口各有一路独立 libmpv，状态事件单独路由，不能串到主窗口或其它插件窗口。
-    const pluginWindow =
-      api.isTauri && getCurrentWindow().label.startsWith('plugin-window-')
-    const stateEvent = pluginWindow ? 'plugin-window-player-state' : 'player-state'
-    void listen<PlayerState>(stateEvent, (event) => {
-      if (disposed) return
-      playback.applySnapshot(normalizeState(event.payload))
-    })
-      .then(track)
-      .catch(() => {
-        // 事件总线不可用：保留本地乐观状态，不阻塞页面
-      })
-    void listen('playback:host', (event) => {
-      if (!disposed) playback.applyHost((event.payload ?? null) as HostEventPayload | null)
-    })
-      .then(track)
-      .catch(() => {
-        // 旧版后端没有该事件：忽略
-      })
-    void listen<{ scope?: string; message?: string; recoverable?: boolean }>(
-      'playback:error',
-      (event) => {
-        if (disposed) return
-        const scope = event.payload?.scope
-        playback.setError({
-          scope: scope === 'session' || scope === 'host' ? scope : 'handoff',
-          message: event.payload?.message || '播放器错误',
-          recoverable: Boolean(event.payload?.recoverable),
-        })
-      },
-    )
-      .then(track)
-      .catch(() => {
-        // 同上
-      })
+    acquirePlayerEvents(playback)
   })
 
   onUnmounted(() => {
-    disposed = true
-    for (const off of unlisteners.splice(0)) {
-      try {
-        off()
-      } catch {
-        // 解绑失败不影响页面卸载
-      }
-    }
+    if (api.isTauri) releasePlayerEvents()
     stopRectSync()
   })
 
@@ -416,6 +474,7 @@ export function usePlayer() {
     } catch {
       // 关闭失败不影响页面离开
     } finally {
+      discardPendingState()
       playback.reset()
     }
   }

@@ -38,7 +38,7 @@ const enabled = computed(
   <div class="plugin-danmaku-layer">
     <DanmakuOverlay
       :items="config.items"
-      :current-time="state.positionSec"
+      :player-state="state"
       :playing="isPlaying"
       :enabled="enabled"
       :epoch="config.epoch"

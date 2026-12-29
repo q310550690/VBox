@@ -1,27 +1,28 @@
-<!-- 设置页：顶部 tab 切换分区（订阅管理 / 播放与下载 / 搜索与历史 / 滤镜 / 插件 / 运行环境 / 网络与日志 / 外观 / 关于）。
+<!-- 设置页：顶部 tab 切换分区（订阅管理 / 播放与下载 / 搜索与历史 / 滤镜 / 运行环境 / 网络与日志 / 外观 / 关于）。
      一次只展示一个分区的卡片，不再整页纵向堆叠滚动；分区首次点击才挂载，之后保活。
      旧锚点（云盘搜索 / 高级）走别名表映射到新分区，深链继续可用。 -->
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue'
+import { defineAsyncComponent, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import StatusTabs from '@/components/StatusTabs.vue'
 import PageScroll from '@/components/PageScroll.vue'
-import AboutSection from './components/AboutSection.vue'
-import AppearanceSection from './components/AppearanceSection.vue'
-import CloudSearchSection from './components/CloudSearchSection.vue'
-import DownloadSection from './components/DownloadSection.vue'
-import HistorySection from './components/HistorySection.vue'
-import LogsSection from './components/LogsSection.vue'
-import NetworkProxySection from './components/NetworkProxySection.vue'
-import NetworkSection from './components/NetworkSection.vue'
-import PlaybackCacheSection from './components/PlaybackCacheSection.vue'
-import PlaybackSection from './components/PlaybackSection.vue'
-import PluginManagerSection from './components/PluginManagerSection.vue'
-import PluginSection from './components/PluginSection.vue'
-import RuntimeSection from './components/RuntimeSection.vue'
-import SearchSection from './components/SearchSection.vue'
-import SourceHealthSection from './components/SourceHealthSection.vue'
-import SubscriptionSection from './components/SubscriptionSection.vue'
+// 设置页各分区按需异步加载：首次切到对应 tab 才拉取该分区 chunk，
+// 避免进入设置页就一次性下载/解析全部 1.5 万行设置组件。
+const AboutSection = defineAsyncComponent(() => import('./components/AboutSection.vue'))
+const AppearanceSection = defineAsyncComponent(() => import('./components/AppearanceSection.vue'))
+const CloudSearchSection = defineAsyncComponent(() => import('./components/CloudSearchSection.vue'))
+const DownloadSection = defineAsyncComponent(() => import('./components/DownloadSection.vue'))
+const HistorySection = defineAsyncComponent(() => import('./components/HistorySection.vue'))
+const LogsSection = defineAsyncComponent(() => import('./components/LogsSection.vue'))
+const NetworkProxySection = defineAsyncComponent(() => import('./components/NetworkProxySection.vue'))
+const NetworkSection = defineAsyncComponent(() => import('./components/NetworkSection.vue'))
+const PlaybackCacheSection = defineAsyncComponent(() => import('./components/PlaybackCacheSection.vue'))
+const PlaybackSection = defineAsyncComponent(() => import('./components/PlaybackSection.vue'))
+const PluginSection = defineAsyncComponent(() => import('./components/PluginSection.vue'))
+const RuntimeSection = defineAsyncComponent(() => import('./components/RuntimeSection.vue'))
+const SearchSection = defineAsyncComponent(() => import('./components/SearchSection.vue'))
+const SourceHealthSection = defineAsyncComponent(() => import('./components/SourceHealthSection.vue'))
+const SubscriptionSection = defineAsyncComponent(() => import('./components/SubscriptionSection.vue'))
 
 /** 设置页共享样式：各 section 完全一致的重复规则统一放这里（作用域 .settings-page） */
 import './sections.css'
@@ -34,7 +35,6 @@ const SECTION_TABS: { value: string; label: string }[] = [
   { value: 'anchor-playback', label: '播放与下载' },
   { value: 'anchor-search', label: '搜索与历史' },
   { value: 'anchor-plugins', label: '滤镜' },
-  { value: 'anchor-app-plugins', label: '插件' },
   { value: 'anchor-runtime', label: '运行环境' },
   { value: 'anchor-network', label: '网络与日志' },
   { value: 'anchor-appearance', label: '外观' },
@@ -45,7 +45,6 @@ const SECTION_TABS: { value: string; label: string }[] = [
 const SECTION_ALIASES: Record<string, string> = {
   'anchor-cloudsearch': 'anchor-search',
   'anchor-advanced': 'anchor-network',
-  'anchor-plugin-docs': 'anchor-app-plugins',
 }
 
 function resolveSection(section: string): string | null {
@@ -179,16 +178,6 @@ watch(() => route.query.section, applySectionQuery)
         class="settings-cards"
       >
         <PluginSection />
-      </div>
-
-      <!-- 插件：应用型插件管理（安装 / 启停 / 卸载），开发文档在组件内二级切换 -->
-      <div
-        v-if="mountedSections.has('anchor-app-plugins')"
-        v-show="activeSection === 'anchor-app-plugins'"
-        id="anchor-app-plugins"
-        class="settings-cards"
-      >
-        <PluginManagerSection />
       </div>
 
       <!-- 外观：主题 / 亚克力 / 配色 -->

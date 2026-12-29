@@ -176,6 +176,8 @@ export interface AddResult {
   enabled: string | null
   /** 首个订阅/自动启用时返回的新加载结果 */
   loaded?: LoadedConfig | null
+  /** 首个订阅自动启用失败时的错误（订阅已保存，可手动启用） */
+  error?: string | null
   /** @deprecated 仅演示 mock 兼容字段（真实命令返回 loaded） */
   config?: TvConfig | null
 }
@@ -1177,6 +1179,40 @@ export interface FfmpegProvisionProgress {
   message: string
 }
 
+/* ---------------- 可选运行时在线安装 ---------------- */
+
+export type RuntimeId = 'python' | 'node' | 'jvm' | 'ffmpeg'
+
+/** 统一运行时状态（`runtime_catalog`） */
+export interface RuntimeCatalogItem {
+  id: RuntimeId
+  label: string
+  summary: string
+  description: string
+  version?: string | null
+  available: boolean
+  bundled: boolean
+  managed: boolean
+  /** bundled / managed / system / missing */
+  source: string
+  path?: string | null
+  downloadSize: number
+  downloadVersion?: string | null
+  canInstall: boolean
+  provisioning: boolean
+  error?: string | null
+}
+
+/** 运行时下载安装进度（事件 `runtime-provision`） */
+export interface RuntimeProvisionProgress {
+  runtime: RuntimeId
+  /** download / verify / extract / done / error */
+  phase: string
+  downloaded: number
+  total: number
+  message: string
+}
+
 /* ---------------- 在线字幕（弹窗搜索） ---------------- */
 
 /** 在线字幕源（后端 `subtitle_sources`） */
@@ -1475,6 +1511,8 @@ export interface AppPluginRepoPlugin {
   id: string
   name: string
   summary: string
+  /** 索引声明的插件分类（可省略；前端会按名称/简介回退分类） */
+  categories?: string[]
   icon: string | null
   homepage: string | null
   /** 索引声明的全部版本，按版本号降序 */
@@ -1582,6 +1620,21 @@ export interface ExtNetResponse {
 export interface ExtStorageResult {
   found: boolean
   value?: unknown
+}
+
+/** 插件播放缓存条目（player.cache） */
+export interface ExtCacheEntry {
+  value: unknown
+  savedAt: number
+  expiresAt: number
+}
+
+/** 插件播放缓存写入选项 */
+export interface ExtCacheSetOptions {
+  /** 相对 TTL 秒数（宿主夹到 60–604800，默认 86400） */
+  ttlSec?: number
+  /** 绝对过期时间戳（Unix 毫秒）；与 ttlSec 计算值取较早者 */
+  expiresAt?: number
 }
 
 /** 按 catvod 稳定码聚合的失败统计（设置页「错误码分布」） */

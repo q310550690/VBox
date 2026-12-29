@@ -5,7 +5,7 @@
        独立窗口用于解决 webview 挖洞定位不准 / HDR 无法播放的问题，保留不删。
      - 解析失败 / 取消 / 重试逻辑沿用原有进度面板；不伪造播放成功。 -->
 <script setup lang="ts">
-import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
+import { computed, markRaw, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { emit, listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
@@ -29,6 +29,7 @@ import { useHistoryStore } from '@/store/history'
 import { useUiStore } from '@/store/ui'
 import { clearResolveCache, getResolveCache, resolveCacheKey, setResolveCache } from '@/utils/resolveCache'
 import { detectCatvodErrorCode } from '@/utils/catvodErrors'
+import { detectMissingRuntime, promptMissingRuntime } from '@/utils/runtimePrompt'
 import { lineLabelAt } from '@/utils/episodeLines'
 import { evictDetailView } from '@/layouts/vodDetailCache'
 import { isSameNavRoute, navReturnTarget } from '@/router/navMemory'
@@ -470,10 +471,18 @@ async function loadDetail() {
       error.value = '详情为空：后端未返回有效数据'
       return
     }
-    detail.value = res
+    detail.value = markRaw(res)
   } catch (e) {
     if (seq !== reqSeq) return
-    error.value = api.formatError(e)
+    const message = api.formatError(e)
+    error.value = message
+    const missing = detectMissingRuntime(message)
+    if (missing) {
+      void promptMissingRuntime(missing, {
+        reason: message,
+        onInstalled: () => loadDetail(),
+      })
+    }
   } finally {
     if (seq === reqSeq) loading.value = false
   }
@@ -1001,11 +1010,21 @@ async function playEpisode(
     if (cancelRequested.value) {
       ui.notify('已取消解析', 'info')
     } else {
-      ui.notify('解析失败：' + message, 'error')
-      // 记录当前线路失败（源健康度），并准备自动换线路重试一次
-      const lineKey = config.enabled || config.loaded?.activeLine || ''
-      if (lineKey) void api.sourceHealthRecord('line', lineKey, config.activeLineName, false, message)
-      if (!fallbackUsed) fallback = pickFallbackLine(index, ep.title)
+      const missing = detectMissingRuntime(message)
+      if (missing) {
+        void promptMissingRuntime(missing, {
+          reason: message,
+          onInstalled: () => playEpisode(ep, index, startOverride, fallbackUsed),
+        })
+      } else {
+        ui.notify('解析失败：' + message, 'error')
+        // 记录当前线路失败（源健康度），并准备自动换线路重试一次
+        const lineKey = config.enabled || config.loaded?.activeLine || ''
+        if (lineKey) {
+          void api.sourceHealthRecord('line', lineKey, config.activeLineName, false, message)
+        }
+        if (!fallbackUsed) fallback = pickFallbackLine(index, ep.title)
+      }
     }
   } finally {
     resolving.value = false
@@ -1190,7 +1209,16 @@ async function onDownloadConfirm(payload: { lineIndex: number; scope: 'current' 
       ui.notify(`已加入下载队列：${epTitle}`, 'success')
       downloadDialogOpen.value = false
     } catch (e) {
-      ui.notify('加入下载失败：' + api.formatError(e), 'error')
+      const message = api.formatError(e)
+      const missing = detectMissingRuntime(message)
+      if (missing) {
+        void promptMissingRuntime(missing, {
+          reason: message,
+          onInstalled: () => onDownloadConfirm(payload),
+        })
+      } else {
+        ui.notify('加入下载失败：' + message, 'error')
+      }
     } finally {
       downloading.value = false
     }
@@ -1202,6 +1230,8 @@ async function onDownloadConfirm(payload: { lineIndex: number; scope: 'current' 
   downloadingAll.value = true
   let added = 0
   let failed = 0
+  let missingRuntime: ReturnType<typeof detectMissingRuntime> = null
+  let missingMessage = ''
   ui.notify(`正在解析并加入 ${list.length} 集下载任务…`, 'info')
   try {
     for (let i = 0; i < list.length; i += 1) {
@@ -1222,14 +1252,29 @@ async function onDownloadConfirm(payload: { lineIndex: number; scope: 'current' 
           headers,
         })
         added += 1
-      } catch {
+      } catch (e) {
         // 单集失败不影响后续；最终统一汇总提示
         failed += 1
+        if (!missingRuntime) {
+          const message = api.formatError(e)
+          const detected = detectMissingRuntime(message)
+          if (detected) {
+            missingRuntime = detected
+            missingMessage = message
+          }
+        }
       }
     }
   } finally {
     downloadingAll.value = false
     downloadDialogOpen.value = false
+  }
+  if (missingRuntime) {
+    void promptMissingRuntime(missingRuntime, {
+      reason: missingMessage,
+      onInstalled: () => onDownloadConfirm({ lineIndex, scope: 'all' }),
+    })
+    return
   }
   if (added > 0 && failed > 0) {
     ui.notify(`已加入 ${added} 个下载任务，${failed} 集解析失败`, 'warning')

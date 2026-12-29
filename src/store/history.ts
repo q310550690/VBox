@@ -1,5 +1,6 @@
 // 观看历史状态（Pinia）：桌面端走 Rust SQLite 后端；浏览器预览走 mock + localStorage（页面标注「本地演示数据」）
 // 后端语义：每个「站点 + 影片」只保留一行（新集覆盖旧行），列表按 updatedAt 倒序，写入后自动按保留策略裁剪。
+import { markRaw } from 'vue'
 import { defineStore } from 'pinia'
 import * as api from '@/api'
 import type { HistoryFilter, HistoryItem, HistorySettings } from '@/types'
@@ -68,6 +69,7 @@ function normalizeHistoryItems(items: HistoryItem[]): HistoryItem[] {
   return [...merged.values()]
     .filter((item) => Boolean(item.siteKey) || !openable.has(`${item.id}\u0000${item.name}`))
     .sort((a, b) => b.updatedAt - a.updatedAt)
+    .map((item) => markRaw(item))
 }
 
 export const useHistoryStore = defineStore('history', {

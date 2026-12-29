@@ -1,8 +1,8 @@
 // `npm run tauri:build` 的入口：打包时可选择内置哪些原生依赖。
 //
-// 用法（参数会透传给 `tauri build`，除了 --bundle）：
-//   npm run tauri:build                          # 默认全内置（ffmpeg+python+node）
-//   npm run tauri:build -- --bundle none         # 极简包，不内置任何外部工具
+// 用法（参数会透传给 `tauri build`，除了 --bundle / --variant）：
+//   npm run tauri:build                          # 默认完整包（ffmpeg+python+node+jvm）
+//   npm run tauri:build -- --bundle none --variant lite  # 极简包，不内置任何运行时
 //   npm run tauri:build -- --bundle ffmpeg,node  # 只内置 FFmpeg 和 Node
 //   npm run tauri:build -- --bundle python --debug
 //
@@ -34,17 +34,23 @@ for (const key of [
 
 const argv = process.argv.slice(2)
 let bundleRaw = process.env.VBOX_BUNDLE
+let variant = process.env.VBOX_VARIANT || ''
 let dryRun = false
 const passthrough = []
 for (let i = 0; i < argv.length; i += 1) {
   const arg = argv[i]
   if (arg === '--dry-run') {
     dryRun = true
+  } else if (arg === '--variant' || arg === '-v') {
+    variant = argv[i + 1] || ''
+    i += 1
+  } else if (arg.startsWith('--variant=')) {
+    variant = arg.slice('--variant='.length)
   } else if (arg === '--bundle' || arg === '-b') {
     bundleRaw = argv[i + 1]
     i += 1
     if (bundleRaw === undefined) {
-      console.error('用法：npm run tauri:build -- --bundle <all|none|ffmpeg,python,node>')
+      console.error('用法：npm run tauri:build -- --bundle <all|none|ffmpeg,python,node,jvm> [--variant full|lite]')
       process.exit(1)
     }
   } else if (arg.startsWith('--bundle=')) {
@@ -62,10 +68,18 @@ try {
   process.exit(1)
 }
 
+if (variant && variant !== 'full' && variant !== 'lite') {
+  console.error(`[build] 未知 variant：${variant}（可选 full / lite）`)
+  process.exit(1)
+}
+if (!variant) {
+  variant = selection.length ? 'full' : 'lite'
+}
+
 // 内置的 ffmpeg/python/node 目前都是 Windows 产物；macOS/Linux 先走系统安装。
 if (process.platform !== 'win32' && selection.length) {
   console.warn(
-    `[build] 当前平台（${process.platform}）暂不支持内置 FFmpeg/Python/Node（产物只有 Windows 版），已忽略选择`,
+    `[build] 当前平台（${process.platform}）暂不支持内置 FFmpeg/Python/Node/JVM（产物只有 Windows 版），已忽略选择`,
   )
   selection = []
 }
@@ -105,13 +119,24 @@ if (process.env.WINDOWS_CERT_THUMBPRINT) {
 }
 
 const outPath = path.join(root, 'src-tauri', 'tauri.build.conf.json')
+// 自动更新按变体拆分：full / lite 各自读取对应 manifest，避免 Lite 更新成 Full。
+const repo = process.env.GITHUB_REPOSITORY || 'q310550690/VBox'
+const updateEndpoint = `https://github.com/${repo}/releases/latest/download/latest-${variant}.json`
+conf.plugins = {
+  ...(conf.plugins || {}),
+  updater: {
+    ...((conf.plugins && conf.plugins.updater) || {}),
+    endpoints: [updateEndpoint],
+  },
+}
 writeFileSync(outPath, `${JSON.stringify(conf, null, 2)}\n`, 'utf8')
 
 console.log(
   selection.length
     ? `[build] 内置：${selection.map((name) => TOOLS[name].label).join(' + ')}`
-    : '[build] 不内置任何外部工具（极简包）',
+    : `[build] 不内置任何外部运行时（${variant === 'lite' ? '极简包' : '当前变体'}）`,
 )
+console.log(`[build] 变体：${variant}，更新清单：latest-${variant}.json`)
 console.log(`[build] 生成配置：${path.relative(root, outPath)}`)
 
 if (dryRun) {
@@ -129,6 +154,7 @@ const env = {
   ...process.env,
   // 不能用空串表示「不内置」：ensure-tools 里空串按「没有设置」会回退成全内置。
   VBOX_BUNDLE: selection.length ? selection.join(',') : 'none',
+  VBOX_VARIANT: variant,
 }
 const result = spawnSync(
   process.execPath,

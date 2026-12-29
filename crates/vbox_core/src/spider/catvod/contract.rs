@@ -132,7 +132,7 @@ impl ErrorClass {
             ErrorClass::JvmShellUnsupported => {
                 "该 jar 是加固壳，init 阶段要 ARM native 解密；当前没有可用载荷。可改用带普通 jar 的同站线路，或把解密产物放到 payloads/<jar sha>/ 并建 index.json"
             }
-            ErrorClass::JvmUnavailable => "JVM 运行时未就位：先跑 npm run build:jvm 与 npm run fetch:jre",
+            ErrorClass::JvmUnavailable => "JVM 运行时未安装或未就绪：请在「设置 → 运行环境」下载 JRE / JVM 运行时",
             ErrorClass::Network => "网络层失败（DNS/连接/超时/TLS），可稍后重试、换镜像或检查代理",
             ErrorClass::NetworkDns => "域名解析失败：检查域名拼写、DNS 或被墙情况",
             ErrorClass::NetworkConnect => "连接失败：目标不可达或被拒绝，可换镜像/代理后重试",
@@ -340,7 +340,7 @@ impl ErrorClass {
             ErrorClass::JvmDex2Jar => "重试一次；仍失败则在设置里重建组件缓存",
             ErrorClass::JvmCrashed => "重试；仍失败则查看日志并反馈",
             ErrorClass::JvmShellUnsupported => "换用非加固 jar，或改用同站的其他线路",
-            ErrorClass::JvmUnavailable => "运行 npm run build:jvm 与 npm run fetch:jre 后重启应用",
+            ErrorClass::JvmUnavailable => "前往「设置 → 运行环境」下载 JRE 运行时",
         }
     }
 

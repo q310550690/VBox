@@ -256,6 +256,7 @@ onDeactivated(() => {
           :src="coverOf(card.item)"
           :alt="card.item.title"
           loading="lazy"
+          decoding="async"
           draggable="false"
           @error="failed[card.item.id] = true"
         />

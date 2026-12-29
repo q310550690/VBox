@@ -73,6 +73,32 @@ fn sanitize_title(raw: &str) -> String {
     trimmed.chars().take(80).collect()
 }
 
+/// 打开（或聚焦已有）独立的插件开发文档窗口。
+#[tauri::command]
+pub async fn open_plugin_docs_window(app: AppHandle) -> Result<(), String> {
+    let label = "vbox-plugin-docs";
+    if let Some(window) = app.get_webview_window(label) {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        return Ok(());
+    }
+    let window = WebviewWindowBuilder::new(
+        &app,
+        label,
+        WebviewUrl::App("index.html#/plugin-docs-window".into()),
+    )
+    .title("VBox 插件开发文档")
+    .inner_size(1080.0, 760.0)
+    .min_inner_size(640.0, 480.0)
+    .center()
+    .build()
+    .map_err(|err| format!("创建插件开发文档窗口失败: {err}"))?;
+    let _ = window.set_focus();
+    crate::logs::push("info", "打开插件开发文档窗口");
+    Ok(())
+}
+
 /// 打开（或聚焦已有）插件独立窗口。
 /// 注意必须是 async 命令：同步命令在主线程执行，直接 build 新 WebView2 窗口会卡死主线程。
 #[tauri::command]

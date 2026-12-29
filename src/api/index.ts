@@ -19,6 +19,8 @@ import type {
   ExtNetResponse,
   ExtPickedFile,
   ExtSessionInfo,
+  ExtCacheEntry,
+  ExtCacheSetOptions,
   ExtStorageResult,
   CachePlay,
   CachedEpisode,
@@ -68,6 +70,9 @@ import type {
   PlayerFrame,
   PluginOverview,
   PluginWindowInfo,
+  RuntimeCatalogItem,
+  RuntimeId,
+  RuntimeProvisionProgress,
   SearchHit,
   SearchPageResult,
   SearchPrefs,
@@ -679,6 +684,12 @@ export async function openLogWindow(): Promise<void> {
   return core.openLogWindow()
 }
 
+/** 打开独立的插件开发文档窗口（桌面端；演示模式忽略） */
+export async function openPluginDocsWindow(): Promise<void> {
+  if (demoMode) return
+  return core.openPluginDocsWindow()
+}
+
 /* ---------------- 直播（Tauri 真实调用；demo 仍用 mock） ---------------- */
 
 /** 配置里的直播源列表 */
@@ -900,7 +911,7 @@ export async function ffmpegStatus(): Promise<FfmpegStatus> {
   return core.ffmpegStatus()
 }
 
-/** 保存 FFmpeg 路径（null = 自动：已下载集成 → 随包集成 → VBOX_FFMPEG → PATH） */
+/** 保存 FFmpeg 路径（null = 自动：VBOX_FFMPEG → 随包集成 → 在线安装副本 → PATH） */
 export async function ffmpegSetPath(path: string | null): Promise<FfmpegStatus> {
   if (demoMode) throw new Error('浏览器预览无法修改 FFmpeg 路径（需桌面端）')
   return core.ffmpegSetPath(path)
@@ -931,6 +942,35 @@ export async function ffmpegPick(): Promise<string | null> {
 export async function ffmpegOpenDownload(): Promise<void> {
   if (demoMode) return
   await core.ffmpegOpenDownload()
+}
+
+/* ---------------- 可选运行时在线安装 ---------------- */
+
+export async function runtimeCatalog(): Promise<RuntimeCatalogItem[]> {
+  if (demoMode) return []
+  try {
+    return await core.runtimeCatalog()
+  } catch {
+    return []
+  }
+}
+
+export async function runtimeInstall(id: RuntimeId): Promise<RuntimeCatalogItem[]> {
+  if (demoMode) throw new Error('浏览器预览无法下载运行时（需桌面端）')
+  return core.runtimeInstall(id)
+}
+
+export async function runtimeUninstall(id: RuntimeId): Promise<RuntimeCatalogItem[]> {
+  if (demoMode) throw new Error('浏览器预览无法卸载运行时（需桌面端）')
+  return core.runtimeUninstall(id)
+}
+
+export async function onRuntimeProvision(
+  callback: (progress: RuntimeProvisionProgress) => void,
+): Promise<() => void> {
+  if (demoMode) return () => {}
+  const { listen } = await import('@tauri-apps/api/event')
+  return listen<RuntimeProvisionProgress>('runtime-provision', (event) => callback(event.payload))
 }
 
 /**
@@ -1136,6 +1176,22 @@ const DEMO_APP_PLUGIN: AppPluginInfo = {
 
 let demoAppPluginInstalled = true
 let demoAppPluginEnabled = true
+let demoPreviewSeq = 0
+
+function demoAppPluginPreview(url: string): AppPluginPreview {
+  demoPreviewSeq += 1
+  return {
+    ...DEMO_APP_PLUGIN,
+    token: `demo-preview-${demoPreviewSeq}`,
+    size: 24800,
+    isUpdate: false,
+    isDowngrade: false,
+    oldVersion: null,
+    addedPermissions: [],
+    addedNet: [],
+    source: url,
+  }
+}
 
 function demoAppPluginOverview(): AppPluginOverview {
   const plugins = demoAppPluginInstalled
@@ -1144,7 +1200,7 @@ function demoAppPluginOverview(): AppPluginOverview {
   return {
     root: '',
     dataRoot: '',
-    sdkVersion: '1.9.0',
+    sdkVersion: '1.12.0',
     disabled: false,
     lastError: '',
     plugins,
@@ -1168,12 +1224,22 @@ export function appPluginPickPackage(): Promise<AppPluginPreview | null> {
 }
 
 export function appPluginDownload(url: string, sha256?: string): Promise<AppPluginPreview> {
-  if (demoMode) return Promise.reject(new Error('浏览器预览不支持网络安装，请在桌面端使用'))
+  if (demoMode) {
+    if (!/^https:\/\//i.test(url.trim())) {
+      return Promise.reject(new Error('插件包地址必须使用 HTTPS'))
+    }
+    void sha256
+    return Promise.resolve(demoAppPluginPreview(url.trim()))
+  }
   return core.extDownload(url, sha256)
 }
 
 export function appPluginCommit(token: string): Promise<AppPluginOverview> {
-  return demoMode ? Promise.resolve(demoAppPluginOverview()) : core.extCommit(token)
+  if (!demoMode) return core.extCommit(token)
+  // 浏览器预览：提交后模拟安装成功并默认启用，便于验证「安装 → 打开」与侧栏添加。
+  demoAppPluginInstalled = true
+  demoAppPluginEnabled = true
+  return Promise.resolve(demoAppPluginOverview())
 }
 
 export function appPluginCancel(token: string): Promise<void> {
@@ -1221,6 +1287,7 @@ function demoAppPluginRepoOverview(): AppPluginRepoOverview {
             id: DEMO_APP_PLUGIN.id,
             name: DEMO_APP_PLUGIN.name,
             summary: DEMO_APP_PLUGIN.description,
+            categories: ['开发工具'],
             icon: null,
             homepage: null,
             versions: [latest],
@@ -1370,6 +1437,36 @@ export function appPluginStorageClear(sid: string): Promise<void> {
 export function appPluginStorageKeys(sid: string): Promise<string[]> {
   if (demoMode) return pluginRuntimeUnavailable()
   return core.extStorageKeys(sid)
+}
+
+export function appPluginCacheGet(sid: string, key: string): Promise<ExtCacheEntry | null> {
+  if (demoMode) return pluginRuntimeUnavailable()
+  return core.extCacheGet(sid, key)
+}
+
+export function appPluginCacheSet(
+  sid: string,
+  key: string,
+  value: unknown,
+  options?: ExtCacheSetOptions,
+): Promise<void> {
+  if (demoMode) return pluginRuntimeUnavailable()
+  return core.extCacheSet(sid, key, value, options)
+}
+
+export function appPluginCacheRemove(sid: string, key: string): Promise<void> {
+  if (demoMode) return pluginRuntimeUnavailable()
+  return core.extCacheRemove(sid, key)
+}
+
+export function appPluginCacheClear(sid: string): Promise<void> {
+  if (demoMode) return pluginRuntimeUnavailable()
+  return core.extCacheClear(sid)
+}
+
+export function appPluginCacheKeys(sid: string): Promise<string[]> {
+  if (demoMode) return pluginRuntimeUnavailable()
+  return core.extCacheKeys(sid)
 }
 
 export interface AppPluginMediaStream {

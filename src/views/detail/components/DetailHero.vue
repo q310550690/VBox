@@ -143,6 +143,7 @@ const facts = computed(() => {
           :src="detail.cover"
           :alt="detail.name"
           loading="lazy"
+          decoding="async"
           @error="coverFailed = true"
         />
         <div
@@ -283,6 +284,7 @@ const facts = computed(() => {
               :src="person.avatar"
               :alt="person.name"
               loading="lazy"
+              decoding="async"
             />
             <span v-else class="person-fallback">{{ person.name.slice(0, 1) }}</span>
             <span class="person-name">{{ person.name }}</span>

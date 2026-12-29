@@ -73,7 +73,6 @@ export default defineConfig(() => {
         "vue",
         "vue-router",
         "pinia",
-        "element-plus",
         "element-plus/es/locale/lang/zh-cn",
         "@tauri-apps/api/core",
         "@tauri-apps/api/event",

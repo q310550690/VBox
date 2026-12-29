@@ -632,7 +632,7 @@ fn detect_python() -> std::result::Result<PythonCmd, String> {
     }
 
     Err(format!(
-        "未找到可用的 Python 解释器（Python spider 需要本机 CPython 3.8+；可用环境变量 VBOX_PYTHON 指定解释器路径，或在设置页手动填写）。已尝试: {}",
+        "未找到可用的 Python 解释器（Python spider 需要 CPython 3.8+；请在「设置 → 运行环境」下载运行时，或用 VBOX_PYTHON / 设置页指定解释器路径）。已尝试: {}",
         tried.join("；")
     ))
 }

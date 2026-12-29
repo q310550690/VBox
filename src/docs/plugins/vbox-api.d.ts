@@ -1,5 +1,5 @@
 /**
- * VBox 应用型插件 SDK 类型声明（插件规范 v1.1 契约；当前宿主 SDK 1.9.0）
+ * VBox 应用型插件 SDK 类型声明（插件规范 v1.1 契约；当前宿主 SDK 1.12.0）
  *
  * 用法：把本文件复制到插件工程的 src/vbox-api.d.ts（保持 .d.ts 后缀即可），
  * TypeScript 会自动获得 window.vbox 的类型；不需要 import。
@@ -89,6 +89,7 @@ type VBoxCapability =
   | 'player.controls'
   | 'player.surface'
   | 'player.tracks'
+  | 'player.cache'
   | 'danmaku'
   | 'download'
   | 'filters'
@@ -208,6 +209,12 @@ interface VBoxCrypto {
   aesCbcEncryptNoPad(key: Uint8Array, iv: Uint8Array, data: Uint8Array): VBoxCryptoBuffer
   /** AES-CBC 解密，无填充 */
   aesCbcDecryptNoPad(key: Uint8Array, iv: Uint8Array, data: Uint8Array): VBoxCryptoBuffer
+  /** AES-ECB 加密，无填充（SDK 1.11.0） */
+  aesEcbEncryptNoPad(key: Uint8Array, data: Uint8Array): VBoxCryptoBuffer
+  /** AES-ECB 解密，无填充（SDK 1.11.0） */
+  aesEcbDecryptNoPad(key: Uint8Array, data: Uint8Array): VBoxCryptoBuffer
+  /** HMAC-SHA256，返回 32 字节摘要（SDK 1.11.0） */
+  hmacSha256(key: Uint8Array | ArrayBuffer | string, data: Uint8Array | ArrayBuffer | string): VBoxCryptoBuffer
   gzipSync(data: Uint8Array | ArrayBuffer | string, options?: { level?: number }): VBoxCryptoBuffer
   gunzipSync(data: Uint8Array | ArrayBuffer): VBoxCryptoBuffer
   /** 密码学安全随机字节；count 会被钳制到 0..1048576 */
@@ -290,7 +297,7 @@ interface VBoxPosterCardOptions {
 }
 
 interface VBoxUi {
-  /** VBox SDK UI Kit 版本（当前 1.2.0） */
+  /** VBox SDK UI Kit 版本（当前 1.3.0） */
   readonly kitVersion: string
   /**
    * 创建与 VBox 首页一致的海报卡片 DOM（结构使用 SDK 注入的 vbox-ui-kit 样式）。
@@ -522,6 +529,8 @@ interface VBoxPlayOptions {
   muted?: boolean
   /** 0–100，默认 100 */
   volume?: number
+  /** 初始播放倍速（0.25–4，默认 1；SDK 1.10.0，旧宿主忽略） */
+  rate?: number
   /**
    * 传入插件页面中的占位元素时，VBox 把原生 mpv 画面绘制到该元素的位置
    * （内嵌元素模式，需 supports('player.embed')）。元素本身不渲染视频像素，
@@ -553,6 +562,8 @@ interface VBoxPlaybackHandle {
   seek(seconds: number): Promise<void>
   setVolume(volume: number): Promise<void>
   setMuted(muted: boolean): Promise<void>
+  /** 设置播放倍速（0.25–4；SDK 1.10.0） */
+  setRate(rate: number): Promise<void>
   stop(): Promise<void>
   on(event: 'state', listener: (state: VBoxPlaybackState) => void): () => void
   on(event: 'progress', listener: (progress: VBoxPlaybackProgress) => void): () => void
@@ -723,6 +734,7 @@ interface VBoxPlayerControlsAction {
     | 'set-danmaku-color'
     | 'toggle-mini-progress'
     | 'select-quality'
+    | 'rate'
     | 'set-intro'
     | 'clear-intro'
     | 'set-outro'
@@ -740,7 +752,7 @@ interface VBoxPlayerControlsAction {
   fontWeight?: number
   /** set-danmaku-color 动作附带的颜色 */
   color?: string
-  /** volume 动作附带 0-100 的音量值 */
+  /** volume 动作附带 0-100 的音量值；set-danmaku-opacity/speed/font-size 与 rate 动作附带对应数值（SDK 1.10.0 起宿主应用倍速后回传 rate） */
   value?: number
   /** mute/volume 同步宿主执行后的静音状态 */
   muted?: boolean
@@ -757,7 +769,7 @@ interface VBoxPlayerControlsHandle {
   /**
    * 监听宿主交互事件。播放/暂停/进度/音量/静音/倍速/全屏由宿主直接作用于
    * 当前播放器；插件需要处理选集、重播、循环、弹幕、分辨率、片头片尾等事件。
-   * volume/mute 事件仅用于同步宿主已执行后的状态。
+   * volume/mute/rate 事件仅用于同步宿主已执行后的状态（SDK 1.10.0 起回传 rate）。
    * 打开插件自己的抽屉/弹层时用 setHidden(true)，加载/切集用 update({ loading: true })。
    */
   on(event: 'action', listener: (action: VBoxPlayerControlsAction) => void): () => void
@@ -779,6 +791,41 @@ interface VBoxPlayerControls {
   onVisibility(listener: (visible: boolean) => void): () => void
 }
 
+/* ---------------- 插件播放缓存（player.cache，SDK 1.12.0） ---------------- */
+
+interface VBoxCacheEntry<T = unknown> {
+  /** 写入时的 JSON 值 */
+  value: T
+  /** 写入时间戳（Unix 毫秒） */
+  savedAt: number
+  /** 实际过期时间戳（Unix 毫秒，取 now + ttl 与 options.expiresAt 的较早值） */
+  expiresAt: number
+}
+
+interface VBoxCacheSetOptions {
+  /** 相对 TTL 秒数；默认 86400，超出 60–604800 会被夹到范围内 */
+  ttlSec?: number
+  /** 绝对过期时间戳（Unix 毫秒）；与 ttlSec 计算出的过期时间取较早值；已过期则不写入 */
+  expiresAt?: number
+}
+
+interface VBoxPlayerCache {
+  /** 读取未过期条目；不存在或已过期返回 null（过期条目由宿主清理） */
+  get<T = unknown>(key: string): Promise<VBoxCacheEntry<T> | null>
+  /**
+   * 写入 JSON 兼容值；需 player 权限。过期时间 = min(now + ttlSec, expiresAt)。
+   * 键 1–128 字符（禁止控制字符）；单值序列化后 ≤ 1 MB；总容量 ≤ 8 MB / 256 条，
+   * 超限时按 savedAt 淘汰最旧条目。仅支持 JSON 值，undefined 非法。
+   */
+  set<T = unknown>(key: string, value: T, options?: VBoxCacheSetOptions): Promise<void>
+  /** 删除指定键；不存在时也成功 */
+  remove(key: string): Promise<void>
+  /** 清空本插件的全部播放缓存 */
+  clear(): Promise<void>
+  /** 返回尚未过期的缓存键（排序） */
+  keys(): Promise<string[]>
+}
+
 interface VBoxPlayer {
   /**
    * 预加载原生播放源：对 CENC 加密 MP4 在后台下载并解密到共享缓存，
@@ -794,6 +841,11 @@ interface VBoxPlayer {
   play(source: VBoxPlaySource, options?: VBoxPlayOptions): Promise<VBoxPlaybackHandle>
   controls: VBoxPlayerControls
   tracks: VBoxPlayerTracks
+  /**
+   * 插件播放缓存（`player.cache`，SDK 1.12.0）：持久化详情/解析结果/短期播放地址，
+   * 独立文件不占 `vbox.storage` 配额。需 `player` 权限。
+   */
+  cache: VBoxPlayerCache
   /**
    * 在插件页面内嵌原生 mpv 表面（`player.surface`）。
    * 传入页面中的占位元素，宿主把原生画面绘制到该元素的位置，并在

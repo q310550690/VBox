@@ -11,7 +11,7 @@
 //!    并用内置 SHA-256 校验（开发/非 Windows 环境同样可用）；
 //! 3. **兼容外部**：用户指定路径 → `VBOX_FFMPEG` → 系统 `PATH`（老用户/自建 ffmpeg 不受影响）。
 //!
-//! 解析顺序：用户指定 → 已下载副本 → 随包集成 → `VBOX_FFMPEG` → PATH。
+//! 解析顺序：用户指定 → `VBOX_FFMPEG` → 随包集成 → 已下载/在线安装副本 → PATH。
 //! 配置持久化在 `<app_data_dir>/ffmpeg.json`。
 
 use std::io::{BufWriter, Read, Write};
@@ -159,24 +159,26 @@ impl FfmpegPrefsStore {
     }
 
     /// 当前解析结果与来源。
+    ///
+    /// 顺序与其余运行时一致：用户指定 → 环境变量 → 随包内置 → 在线安装副本 → PATH。
     fn resolve(&self) -> (String, &'static str) {
         let configured = self.configured();
         if !configured.is_empty() {
             return (configured, "configured");
         }
-        let managed = self.managed_bin();
-        if managed.is_file() {
-            return (path_text(&managed), "managed");
+        if let Ok(env) = std::env::var("VBOX_FFMPEG")
+            && !env.trim().is_empty()
+        {
+            return (strip_verbatim_prefix(env.trim()), "env");
         }
         if let Some(bundled) = self.inner.bundled.as_ref()
             && bundled.is_file()
         {
             return (path_text(bundled), "bundled");
         }
-        if let Ok(env) = std::env::var("VBOX_FFMPEG")
-            && !env.trim().is_empty()
-        {
-            return (strip_verbatim_prefix(env.trim()), "env");
+        let managed = self.managed_bin();
+        if managed.is_file() {
+            return (path_text(&managed), "managed");
         }
         ("ffmpeg".to_string(), "path")
     }
@@ -204,7 +206,7 @@ impl FfmpegPrefsStore {
         std::fs::rename(&tmp, &self.inner.file).map_err(|e| format!("保存 FFmpeg 设置失败: {e}"))
     }
 
-    /// 保存并应用路径（None / 空串 = 自动：已下载 → 随包 → 环境变量 → PATH）。
+    /// 保存并应用路径（None / 空串 = 自动：环境变量 → 随包 → 在线安装副本 → PATH）。
     ///
     /// 保存前去掉 Windows `\\?\` 前缀：这个前缀只对 Win32 API 有意义，存下来会让
     /// 设置页展示成 `\\?\D:\...`。功能上普通路径等价，不影响启动子进程。
@@ -222,6 +224,12 @@ impl FfmpegPrefsStore {
         }
         self.apply();
         Ok(self.status())
+    }
+
+    /// 运行时安装/卸载后重新应用解析结果并返回最新状态。
+    pub fn refresh(&self) -> FfmpegStatus {
+        self.apply();
+        self.status()
     }
 
     /// 当前解析结果 + `-version` 探测。
@@ -368,16 +376,20 @@ fn find_bundled(resource_dir: Option<&Path>) -> Option<PathBuf> {
         candidates.push(dir.join(BUNDLED_SUBDIR).join(EXE_NAME));
         candidates.push(dir.join("resources").join("ffmpeg").join(EXE_NAME));
         candidates.push(dir.join("ffmpeg").join(EXE_NAME));
-        if let Some(root) = dir.parent().and_then(Path::parent) {
-            candidates.push(root.join(BUNDLED_SUBDIR).join(EXE_NAME));
+        if cfg!(debug_assertions) {
+            if let Some(root) = dir.parent().and_then(Path::parent) {
+                candidates.push(root.join(BUNDLED_SUBDIR).join(EXE_NAME));
+            }
         }
     }
-    candidates.push(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("resources")
-            .join("ffmpeg")
-            .join(EXE_NAME),
-    );
+    if cfg!(debug_assertions) {
+        candidates.push(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("resources")
+                .join("ffmpeg")
+                .join(EXE_NAME),
+        );
+    }
     candidates
         .into_iter()
         .find(|path| path.is_file())
@@ -837,9 +849,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 随包副本的探测：把假 ffmpeg 放进 `resources/ffmpeg/`，应被识别为 bundled。
+    /// 随包副本的探测：把假 ffmpeg 放进 `resources/ffmpeg/`，应被识别为 bundled；
+    /// 在线安装副本存在时随包内置仍优先，随包缺失时回退到在线安装副本。
     #[test]
-    fn detects_bundled_copy_and_prefers_managed() {
+    fn detects_bundled_and_managed_with_bundled_priority() {
         let dir = temp_dir("bundled");
         let resources = dir.join("resources");
         let bundled_dir = resources.join("ffmpeg");
@@ -855,17 +868,23 @@ mod tests {
             Some(bundled.to_string_lossy().as_ref())
         );
 
-        // 已下载副本优先级高于随包副本
+        // 在线安装副本存在时，随包内置仍优先（查找顺序：随包内置 → 在线安装）
         let managed = store.managed_bin();
         std::fs::create_dir_all(managed.parent().expect("managed 无父目录"))
             .expect("创建 managed 目录失败");
         std::fs::write(&managed, b"").expect("写 managed 副本失败");
         let status = store.status();
-        assert_eq!(status.source, "managed");
+        assert_eq!(status.source, "bundled");
         assert_eq!(
             status.managed.as_deref(),
             Some(managed.to_string_lossy().as_ref())
         );
+
+        // 去掉随包副本后，应回退到在线安装副本
+        std::fs::remove_file(&bundled).expect("删除随包副本失败");
+        let store = FfmpegPrefsStore::new(&dir, None);
+        let status = store.status();
+        assert_eq!(status.source, "managed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

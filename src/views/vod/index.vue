@@ -3,7 +3,7 @@
      首页：豆瓣热播轮播（10 条）+ 豆瓣分类标签 + 卡片网格；选中源分类则是该源的视频列表。
      KeepAlive include="VodView" 保存分类/分页/滚动位置 -->
 <script setup lang="ts">
-import { computed, onActivated, onMounted, ref, watch } from 'vue'
+import { computed, markRaw, onActivated, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import SolarIcon from '@/components/SolarIcon.vue'
 import * as api from '@/api'
@@ -21,6 +21,7 @@ import SiteUiDialog from '@/components/SiteUiDialog.vue'
 import { useConfigStore } from '@/store/config'
 import { useHistoryStore } from '@/store/history'
 import { useUiStore } from '@/store/ui'
+import { detectMissingRuntime, promptMissingRuntime } from '@/utils/runtimePrompt'
 import type { Category, DoubanHome as DoubanHomeData, DoubanItem, HistoryItem, SourceTabItem, VideoItem } from '@/types'
 
 defineOptions({ name: 'VodView' })
@@ -219,19 +220,27 @@ async function loadCategories(force = false) {
   } catch (e) {
     categories.value = []
     catError.value = api.formatError(e)
-    ui.notify('分类加载失败：' + catError.value, 'error')
-    // 源健康度：连续失败达到阈值 → 自动切到下一个未禁用的可用源
-    const currentKey = config.activeSite?.key ?? ''
-    if (currentKey) {
-      await config.loadHealth()
-      if (config.isSiteDisabled(currentKey)) {
-        const next = config.nextHealthySite(currentKey)
-        if (next) {
-          config.setActiveSite('vod', next)
-          ui.notify(
-            `当前源连续失败，已自动切换源：${config.siteByKey(next)?.name ?? next}`,
-            'warning',
-          )
+    const missingRuntime = detectMissingRuntime(catError.value)
+    if (missingRuntime) {
+      void promptMissingRuntime(missingRuntime, {
+        reason: catError.value,
+        onInstalled: () => loadAll(true),
+      })
+    } else {
+      ui.notify('分类加载失败：' + catError.value, 'error')
+      // 源健康度：连续失败达到阈值 → 自动切到下一个未禁用的可用源
+      const currentKey = config.activeSite?.key ?? ''
+      if (currentKey) {
+        await config.loadHealth()
+        if (config.isSiteDisabled(currentKey)) {
+          const next = config.nextHealthySite(currentKey)
+          if (next) {
+            config.setActiveSite('vod', next)
+            ui.notify(
+              `当前源连续失败，已自动切换源：${config.siteByKey(next)?.name ?? next}`,
+              'warning',
+            )
+          }
         }
       }
     }
@@ -256,7 +265,7 @@ async function loadHome(force = false) {
       try {
         const cached = await api.doubanHomeCached()
         if (cached) {
-          home.value = cached
+          home.value = markRaw(cached)
           homeLoaded = true
         }
       } catch {
@@ -264,7 +273,7 @@ async function loadHome(force = false) {
       }
     }
     homeLoading.value = true
-    home.value = await api.doubanHome(force)
+    home.value = markRaw(await api.doubanHome(force))
     homeLoaded = true
   } catch (e) {
     homeError.value = api.formatError(e)
@@ -306,6 +315,13 @@ async function loadList() {
     error.value = api.formatError(e)
     items.value = []
     hasNext.value = false
+    const missingRuntime = detectMissingRuntime(error.value)
+    if (missingRuntime) {
+      void promptMissingRuntime(missingRuntime, {
+        reason: error.value,
+        onInstalled: () => loadList(),
+      })
+    }
   } finally {
     if (seq === reqSeq) listLoading.value = false
   }

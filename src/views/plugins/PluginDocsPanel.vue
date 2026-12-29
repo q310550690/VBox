@@ -1,4 +1,4 @@
-<!-- 设置页 · 插件文档（插件管理的二级内容）：规范 / 开发手册 / AI 开发规范 / 类型声明
+<!-- 插件中心 · 插件文档（规范 / 开发手册 / AI 开发规范 / 类型声明）
      文档源在仓库 src/docs/plugins/，通过 ?raw 随应用打包，不依赖网络。 -->
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref } from 'vue'
@@ -10,11 +10,11 @@ import StatusTabs from '@/components/StatusTabs.vue'
 import { copyToClipboard } from '@/utils/clipboard'
 import { renderMarkdown } from '@/utils/markdown'
 import { useUiStore } from '@/store/ui'
-import readmeSource from '../../../docs/plugins/README.md?raw'
-import specSource from '../../../docs/plugins/spec.md?raw'
-import manualSource from '../../../docs/plugins/manual.md?raw'
-import aiSource from '../../../docs/plugins/ai-development.md?raw'
-import typesSource from '../../../docs/plugins/vbox-api.d.ts?raw'
+import readmeSource from '../../docs/plugins/README.md?raw'
+import specSource from '../../docs/plugins/spec.md?raw'
+import manualSource from '../../docs/plugins/manual.md?raw'
+import aiSource from '../../docs/plugins/ai-development.md?raw'
+import typesSource from '../../docs/plugins/vbox-api.d.ts?raw'
 
 type DocKey = 'readme' | 'spec' | 'manual' | 'ai' | 'types'
 
@@ -34,10 +34,6 @@ const DOCS: readonly PluginDoc[] = [
 ]
 
 const DOC_TABS = DOCS.map((doc) => ({ value: doc.key, label: doc.label }))
-
-const props = defineProps<{
-  embedded?: boolean
-}>()
 
 const ui = useUiStore()
 const activeKey = ref<DocKey>('readme')
@@ -106,7 +102,7 @@ async function onLink(href: string) {
     return
   }
 
-  ui.notify('暂不支持在设置页打开此链接', 'info')
+  ui.notify('暂不支持在插件中心打开此链接', 'info')
 }
 
 async function copyCurrent() {
@@ -128,23 +124,18 @@ onBeforeUnmount(clearCopyTimer)
 </script>
 
 <template>
-  <section
-    ref="sectionEl"
-    class="settings-section docs-section"
-    :class="{ 'is-embedded': props.embedded }"
-    :aria-labelledby="props.embedded ? undefined : 'settings-plugin-docs'"
-    :aria-label="props.embedded ? '插件开发文档' : undefined"
-  >
-    <header v-if="!props.embedded" class="section-head">
-      <div class="section-heading">
-        <h2 id="settings-plugin-docs" class="section-title">插件开发</h2>
-        <span class="docs-version">规范 v1.0</span>
+  <section ref="sectionEl" class="docs-section" aria-label="插件开发文档">
+    <div class="docs-head">
+      <div class="docs-head-main">
+        <span class="docs-version">规范 v1.1 · SDK 1.10.0</span>
+        <p class="docs-head-desc">
+          插件运行在沙箱 iframe 中，通过宿主注入的 <code>window.vbox</code> 调用网络、播放、下载、滤镜、存储与 UI Kit 能力。
+        </p>
       </div>
-    </header>
-
-    <HintBar variant="info" class="docs-hint">
-      插件是运行在沙箱 iframe 里的 HTML 应用，通过宿主注入的 <code>window.vbox</code> 调用播放、下载、滤镜与存储能力。带「规划」标记的能力需要更新版本的 VBox，调用前先用 <code>vbox.supports()</code> 检测。
-    </HintBar>
+      <HintBar variant="info" class="docs-hint">
+        带「规划」标记的能力需要更新版本的 VBox；调用前先用 <code>vbox.supports()</code> 检测并准备降级。
+      </HintBar>
+    </div>
 
     <div class="docs-toolbar">
       <StatusTabs
@@ -197,20 +188,36 @@ onBeforeUnmount(clearCopyTimer)
 
 /* 保留：文档提示 code 样式，内容样式 */
 .docs-section {
-  scroll-margin-top: 64px;
-}
-
-.docs-section.is-embedded {
   scroll-margin-top: 12px;
-  padding: 0;
 }
 
-.docs-section.is-embedded .docs-toc {
-  top: 12px;
+.docs-head {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-bottom: var(--space-4);
 }
 
-.docs-section.is-embedded .docs-toc-list {
-  max-height: calc(100vh - 330px);
+.docs-head-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.docs-head-desc {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: var(--fs-meta);
+  line-height: 1.65;
+}
+
+.docs-head-desc code {
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: var(--surface-2);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
 }
 
 .docs-version {
@@ -313,7 +320,7 @@ onBeforeUnmount(clearCopyTimer)
 
 .docs-toc {
   position: sticky;
-  top: 64px;
+  top: 12px;
   min-width: 0;
   padding-right: var(--space-3);
   border-right: 1px solid var(--border-light);
@@ -332,7 +339,7 @@ onBeforeUnmount(clearCopyTimer)
   display: flex;
   flex-direction: column;
   gap: 2px;
-  max-height: calc(100vh - 190px);
+  max-height: calc(100vh - 330px);
   overflow-y: auto;
   scrollbar-width: thin;
 }

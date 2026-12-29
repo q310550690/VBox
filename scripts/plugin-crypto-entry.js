@@ -3,8 +3,9 @@
 // then injected into every plugin iframe so `vbox.crypto` is fully synchronous
 // (no postMessage round-trip — signing code performs hundreds of hashes).
 import { md5 } from '@noble/hashes/legacy.js'
+import { hmac } from '@noble/hashes/hmac.js'
 import { sha256, sha512 } from '@noble/hashes/sha2.js'
-import { cbc } from '@noble/ciphers/aes.js'
+import { cbc, ecb } from '@noble/ciphers/aes.js'
 import { gzipSync as fflateGzip, gunzipSync as fflateGunzip } from 'fflate'
 import { Buffer } from 'buffer'
 
@@ -109,6 +110,20 @@ function aesCbcDecryptNoPad(key, iv, data) {
   return Buffer.from(cipher.decrypt(asBytes(data)))
 }
 
+function aesEcbEncryptNoPad(key, data) {
+  const cipher = ecb(asBytes(key), { disablePadding: true })
+  return Buffer.from(cipher.encrypt(asBytes(data)))
+}
+
+function aesEcbDecryptNoPad(key, data) {
+  const cipher = ecb(asBytes(key), { disablePadding: true })
+  return Buffer.from(cipher.decrypt(asBytes(data)))
+}
+
+function hmacSha256(key, data) {
+  return Buffer.from(hmac(sha256, asBytes(key), asBytes(data)))
+}
+
 function base64Encode(data) {
   return Buffer.from(asBytes(data)).toString('base64')
 }
@@ -159,6 +174,9 @@ globalThis.__VBOX_CRYPTO_IMPL__ = {
   sm3,
   aesCbcEncryptNoPad,
   aesCbcDecryptNoPad,
+  aesEcbEncryptNoPad,
+  aesEcbDecryptNoPad,
+  hmacSha256,
   gzipSync,
   gunzipSync,
   randomBytes,

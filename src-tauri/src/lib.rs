@@ -29,6 +29,7 @@ mod player_host;
 mod player_prefs;
 mod plugins;
 mod progress;
+mod runtime_manager;
 mod search_prefs;
 mod site_ui;
 mod source_health;
@@ -275,6 +276,8 @@ pub fn run() {
                 .app_data_dir()
                 .unwrap_or_else(|_| std::path::PathBuf::from("."));
             let _ = std::fs::create_dir_all(&data_dir);
+            // JVM 在线安装目录：极简包安装后无需重启即可在 locate() 中找到
+            vbox_jvm::set_managed_root(Some(data_dir.join("runtime").join("jvm")));
             // drpy 运行缓存落在应用数据目录：沙箱 / 只读 HOME 下系统临时目录不可写。
             vbox_core::node::set_drpy_root(Some(data_dir.join("drpy")));
 
@@ -575,6 +578,7 @@ pub fn run() {
             app_plugins::ext_open_dir,
             app_plugins::ext_session_open,
             app_plugins::ext_session_close,
+            plugin_window::open_plugin_docs_window,
             plugin_window::plugin_window_open,
             plugin_window::plugin_window_retract,
             plugin_window::plugin_window_list,
@@ -595,6 +599,11 @@ pub fn run() {
             app_plugins::ext_storage_remove,
             app_plugins::ext_storage_clear,
             app_plugins::ext_storage_keys,
+            app_plugins::ext_cache_get,
+            app_plugins::ext_cache_set,
+            app_plugins::ext_cache_remove,
+            app_plugins::ext_cache_clear,
+            app_plugins::ext_cache_keys,
             app_plugins::ext_media_stream,
             app_plugins::ext_media_stream_release,
             app_plugins::ext_auth_status,
@@ -645,6 +654,9 @@ pub fn run() {
             ffmpeg_prefs::ffmpeg_provision,
             ffmpeg_prefs::ffmpeg_pick,
             ffmpeg_prefs::ffmpeg_open_download,
+            runtime_manager::runtime_catalog,
+            runtime_manager::runtime_install,
+            runtime_manager::runtime_uninstall,
             // W13：网盘账号登录（协议登录 + 网页兜底 + 账号管理）
             commands_cloud::cloud_search,
             commands_cloud::cloud_check_links,

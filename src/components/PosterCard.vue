@@ -116,6 +116,7 @@ function onKeydown(event: KeyboardEvent) {
         :src="cover ?? ''"
         :alt="alt ?? title"
         loading="lazy"
+        decoding="async"
         @error="coverFailed = true"
       />
       <span v-else class="vbox-poster-card__fallback" aria-hidden="true">{{ initial }}</span>

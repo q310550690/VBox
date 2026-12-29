@@ -4,7 +4,7 @@
 
 **规范的效力顺序**：`spec.md`（行为契约）＞ `vbox-api.d.ts`（类型）＞ `manual.md`（实操）＞ 本文。任何文档与类型冲突时，以 `spec.md` 为准，并在插件仓库的 issue 里报告文档差异；不要自行猜测新接口。
 
-> 状态（SDK 1.9.0）：插件管理、运行时、内嵌元素播放（`player.embed`）、独立表面（`player.surface`）、字幕/音轨轨道（`player.tracks`）、宿主播放器控制条（`player.controls`，含 `loading` / `hovering` / `onVisibility` / `data-vbox-controls-hover`，以及章节进度条 `chapters` / 高能进度条 `highlightPoints`）、弹幕叠加层（`danmaku`）、图片批量预取与缓存（`media.prefetch`）、统一本地文件选择与本地字幕选择（`files.pick` + `player.tracks`）、同步加密原语（`crypto`）、受控视频预览流（`media.stream`）、登录（`auth.login`）、会话滤镜（`filters`）、收藏与历史（`history` / `favorites`，需 `library` 权限）、系统时钟（`system.clock`）、SDK UI Kit 公共样式 / `vbox.ui.posterCard()`（`ui.kit`）、独立窗口角色（`vbox.app.windowKind`）与开发者模式均已实现。调用任何能力前仍应先用 `vbox.supports()` 检测，并为不支持的情况准备降级。开发者模式可在「设置 → 插件 → 开发者模式」中登记本地目录（重启后保留），填写 Vite dev server 地址后可直接带 HMR 调试、无需反复 build；清单变更会自动刷新重载。完整示例见 `VBox-plugins` 仓库的 `plugins/vbox-hello/`（演示常用公开能力与降级；个别新能力以本文档和 `vbox-api.d.ts` 为准）。
+> 状态（SDK 1.12.0）：插件管理、运行时、内嵌元素播放（`player.embed`）、独立表面（`player.surface`）、字幕/音轨轨道（`player.tracks`）、插件播放缓存（`player.cache`）、宿主播放器控制条（`player.controls`，含 `loading` / `hovering` / `onVisibility` / `data-vbox-controls-hover`，以及章节进度条 `chapters` / 高能进度条 `highlightPoints`）、弹幕叠加层（`danmaku`）、图片批量预取与缓存（`media.prefetch`）、统一本地文件选择与本地字幕选择（`files.pick` + `player.tracks`）、同步加密原语（`crypto`）、受控视频预览流（`media.stream`）、登录（`auth.login`）、会话滤镜（`filters`）、收藏与历史（`history` / `favorites`，需 `library` 权限）、系统时钟（`system.clock`）、播放倍速（`options.rate` / `handle.setRate`）、SDK UI Kit 公共样式（含视频插件评论/回复、选集等，UI Kit 1.3.0）/ `vbox.ui.posterCard()`（`ui.kit`）、独立窗口角色（`vbox.app.windowKind`）与开发者模式均已实现。调用任何能力前仍应先用 `vbox.supports()` 检测，并为不支持的情况准备降级。开发者模式可在插件中心（点击侧栏「插件」标题右侧的 + 打开）左侧「开发者模式」中登记本地目录（重启后保留），填写 Vite dev server 地址后可直接带 HMR 调试、无需反复 build；清单变更会自动刷新重载。完整示例见 `VBox-plugins` 仓库的 `plugins/vbox-hello/`（演示常用公开能力与降级；个别新能力以本文档和 `vbox-api.d.ts` 为准）。
 
 ## 1. 给 AI 的固定输入
 
@@ -37,9 +37,10 @@
 
 - 远程请求 → `vbox.net.request/json/text`。请求的主机必须在清单 `net` 白名单里。
 - 图片 → `vbox.media.image`。远程 `<img src>` 被 CSP 禁止。
-- 原生播放（VBox 的 mpv、覆盖层控件、滤镜、字幕）→ `vbox.player.play`；要把原生 mpv 画面嵌进插件页面的元素，传 `options.element`（`player.embed`，调用前检查 `vbox.supports('player.embed')`）。需要 `fit: 'cover'`、`setSource()`、`autoPause` 时用 `vbox.player.mount(element, source, options)`（`player.surface`，先 `supports('player.surface')`）。内嵌播放时可挂载 `vbox.player.controls` 声明并复用 VBox 原版播放器控制条（`buttons` 选择按钮，`qualities` 提供分辨率选择，`episodes` 提供选集，`episodesExternal: true` 改由插件自绘选集弹窗；`chapters` 提供章节刻度与章节名，`highlightPoints` 提供 0-1 热度曲线，用 `controls.update({ chapters, highlightPoints })` 整体替换，传 `[]` 清除）。
+- 原生播放（VBox 的 mpv、覆盖层控件、滤镜、字幕）→ `vbox.player.play`；要把原生 mpv 画面嵌进插件页面的元素，传 `options.element`（`player.embed`，调用前检查 `vbox.supports('player.embed')`）。需要 `fit: 'cover'`、`setSource()`、`autoPause` 时用 `vbox.player.mount(element, source, options)`（`player.surface`，先 `supports('player.surface')`）。内嵌播放时可挂载 `vbox.player.controls` 声明并复用 VBox 原版播放器控制条（`buttons` 选择按钮，`qualities` 提供分辨率选择，`episodes` 提供选集，`episodesExternal: true` 改由插件自绘选集弹窗；`chapters` 提供章节刻度与章节名，`highlightPoints` 提供 0-1 热度曲线，用 `controls.update({ chapters, highlightPoints })` 整体替换，传 `[]` 清除；`rate` 由宿主执行并派发 `rate` action 供插件同步）。播放倍速用 `play(source, { rate })` / `mount(element, source, { rate })` 或 `handle.setRate(rate)`（0.25–4，SDK 1.10.0），旧宿主忽略。
 - 控制条显隐与自绘 UI：用 `vbox.player.controls.onVisibility(listener)` 跟随宿主控制条整体显隐（旧宿主退回 `vbox:controls-visible` 事件；SDK 同时维护 `data-player-controls` / `data-player-fullscreen` 属性）。加载/切集阶段用 `controls.update({ loading: true })` 保持控制条显示，开始播放后再设 `false`；自绘 UI 容器加 `data-vbox-controls-hover` 属性，SDK 自动跟踪悬停并更新 `hovering`，也可手动传 `hovering`。不要在插件里复制宿主控制条的隐藏计时器；宿主只在真正播放且鼠标空闲约 2.8 秒后自动隐藏。
 - 字幕 / 音轨 → `vbox.player.tracks.get / setAudio / setSubtitle / pickSubtitle / addSubtitle / onChange`（需 `player` 权限）；统一选文件用 `vbox.files.pick / pickMultiple`（需 `files` 权限）；`addSubtitle` 仅接受本会话由宿主文件选择器选过的路径。
+- 详情/解析结果/播放地址缓存 → 优先 `vbox.player.cache`（SDK 1.12.0，需 `player` 权限；`get/set/remove/clear/keys`，不占 `vbox.storage` 配额，支持 `ttlSec` 与绝对 `expiresAt`）；旧宿主 `vbox.supports('player.cache')` 为 false 时再降级到 `vbox.storage`。缓存不加密，不要存 Cookie、账号密码等长期凭据；签名地址过期或播放失败要自动失效重解析。
 - 图片预取与缓存 → `vbox.media.prefetch(sources, { cache, ttlSec, concurrency, load })`（能力键 `media.prefetch`，需 `media` 权限）；`vbox.media.image(source, { cache, ttlSec })`（`cache`: `auto` / `refresh` / `no-store`）；受控预览流用 `vbox.media.stream(source)`（需 `media` 权限，用毕 `release()`）。
 - 竖屏视频流的上下滑动切换用 `scroll-snap-type: y mandatory` + `IntersectionObserver`；当前卡片挂载一个透明的 `.video-screen` 元素，通过 `vbox.player.play(source, { element, muted: true })` 让宿主 libmpv 画在该元素位置，切换前 `stop()` 旧句柄；不要用 iframe 内 `<video>` 播放信息流来冒充 mpv。需要播放画面裁剪/自动暂停/换源时用 `player.surface`（`vbox.player.mount`）。
 - 收藏与历史 → `vbox.history.*` / `vbox.favorites.*`（需 `library` 权限，先 `supports('history' / 'favorites')`）；系统时钟 → `vbox.system.clock()`（`supports('system.clock')`，旧宿主回退 `Date`）；网速来自 `progress` 事件的 `bufferSpeedBps`（0 也显示 0）。
@@ -113,10 +114,14 @@ AI 应按下面的顺序工作，每一步产出可见结果，再进入下一�
 | 登录 | `vbox.auth.openLogin` | 已实现 | 不支持时提示升级，不伪造登录 |
 | 信息流内嵌 mpv | `vbox.player.play` + `options.element`（`player.embed`）或 `vbox.player.mount`（`player.surface`） | 首期 | 不支持 `player.surface` 时降级为 `player.embed` / 覆盖层 `player.play` |
 | 字幕 / 音轨 / 本地字幕 | `vbox.player.tracks` + `vbox.files.pick` | 已实现 | 能力/权限缺失时隐藏对应 UI；`addSubtitle` 仅用本会话选过的路径 |
+| 详情/播放地址缓存 | `vbox.player.cache`（SDK 1.12.0，`player` 权限） | 已实现 | 不占 `vbox.storage` 配额；旧宿主回退 `vbox.storage`；`expiresAt` 处理签名 URL 过期 |
 | 下载 | `vbox.download.create` | 首期 | 进入 VBox 下载队列 |
 | 滤镜 | `vbox.filters.apply` | 已实现 | 只引用已安装的包 id；不可用时提示 |
-| 控制条 / 自绘 UI 显隐 | `vbox.player.controls`（`onVisibility` / `loading` / `hovering` / `data-vbox-controls-hover`；`chapters` / `highlightPoints` 进度条为 SDK 1.9.0） | 已实现 | 缺失时退覆盖层播放；不要自建隐藏计时器；旧宿主忽略进度条字段，按普通进度条降级 |
+| 控制条 / 自绘 UI 显隐 | `vbox.player.controls`（`onVisibility` / `loading` / `hovering` / `data-vbox-controls-hover`；`chapters` / `highlightPoints` 进度条为 SDK 1.9.0；`rate` 动作回传为 SDK 1.10.0） | 已实现 | 缺失时退覆盖层播放；不要自建隐藏计时器；旧宿主忽略进度条与倍速字段，按普通进度条/默认 1x 降级 |
+| 播放倍速 | `options.rate` / `handle.setRate`（SDK 1.10.0） | 已实现 | 旧宿主忽略 `rate` 选项；`setRate` 调用前检查存在，回退隐藏倍速 UI |
+| 评论 / 回复 UI | `@vbox/ui-kit` `VideoCommentDrawer` + UI Kit 1.3.0 `.vbox-video-comment-replies`（SDK 1.10.0） | 已实现 | 未传 `loadReplies` / `submitReply` 时保持一级评论降级界面 |
 | 弹幕叠加 | `vbox.danmaku` | 已实现 | 缺失时保持无弹幕叠加，不伪装成 CSS 弹幕 |
+| HMAC-SHA256 / AES-ECB | `vbox.crypto.hmacSha256` / `aesEcbEncryptNoPad` / `aesEcbDecryptNoPad`（SDK 1.11.0） | 已实现 | 无填充模式，PKCS#7 由插件处理；缺失时禁用对应协议解析并提示升级 VBox，不在插件内降级打包加密库 |
 | 收藏 / 历史 | `vbox.history` / `vbox.favorites`（`library` 权限） | 已实现 | 缺失或未授权时降级为本地 `vbox.storage` |
 | 系统时钟 / 网速 HUD | `vbox.system.clock()` + `progress.bufferSpeedBps` | 已实现 | 旧宿主回退 `Date`；网速 0 也显示 0 KB/s |
 | 独立窗口状态接力 | `vbox.app.windowKind` + `vbox.storage` 快照 | 已实现 | 版本/时间戳/校验/TTL；不存 URL、密钥、Cookie |
@@ -260,7 +265,7 @@ AI 完成任务时，用下面的结构汇报，避免只说「已完成」：
 - 网络只用 `vbox.net.*`；图片只用 `vbox.media.image/prefetch`；预览视频流只用 `vbox.media.stream` 并 `release()`；下载只用 `vbox.download`；滤镜只用已安装包的 id；存储只用 `vbox.storage`；登录态只用 `vbox.auth`。
 - 不修改 VBox 源码，不依赖 VBox 内部 CSS/组件；UI 只用主题 token。
 - 清单权限最小化；`net` 逐主机列出，禁止宽泛通配。
-- 能力是否可用先用 `vbox.supports()` 检查并提供降级；`player.embed`、`player.surface`、`player.tracks`、`player.controls`、`danmaku`、`media.prefetch`、`media.stream`、`files.pick`、`auth.login`、`filters`、`history`/`favorites`（`library` 权限）、`system.clock`、`ui.kit` 均已实现，但仍需按能力检测并准备降级。
+- 能力是否可用先用 `vbox.supports()` 检查并提供降级；`player.embed`、`player.surface`、`player.tracks`、`player.cache`、`player.controls`、`danmaku`、`media.prefetch`、`media.stream`、`files.pick`、`auth.login`、`filters`、`history`/`favorites`（`library` 权限）、`system.clock`、`ui.kit` 均已实现，但仍需按能力检测并准备降级。
 - 宿主控制条：用 `vbox.player.controls.onVisibility()` 同步自绘 UI，加载/切集阶段 `update({ loading: true })`，自绘 UI 容器加 `data-vbox-controls-hover`（或手动 `hovering`）；不要自己写控制条隐藏计时器。有章节或高能数据时用 `update({ chapters, highlightPoints })` 交给宿主绘制章节刻度与热度曲线，不要自制进度条。
 - 宿主会保活多个插件 iframe（切走只隐藏并暂停、不卸载）；重要状态要在变化/暂停/切集时主动保存，卸载时才做完整清理。
 - 独立窗口是新的 iframe 会话：用 `vbox.app.windowKind === 'popup'` 判断，通过共享 `vbox.storage` 写带版本/时间戳/校验/TTL 的非敏感快照接力；不存播放地址、密钥或 Cookie。

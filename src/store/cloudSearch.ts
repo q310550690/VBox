@@ -1,6 +1,7 @@
 // 云盘聚合搜索状态（W14 §7.3）：关键词、筛选、排序、分页、结果缓存与加载/错误态。
 // KeepAlive 从详情/其它页返回本页时，同一「关键词|筛选|排序|页码」在 TTL 内直接复用缓存，
 // 不重复请求后端；后端另有 50 关键词 LRU 兜底。
+import { markRaw } from 'vue'
 import { defineStore } from 'pinia'
 import * as api from '@/api'
 import type {
@@ -239,7 +240,7 @@ export const useCloudSearchStore = defineStore('cloudSearch', {
       if (!force) {
         const hit = this.cache[key]
         if (hit) {
-          this.result = hit.page
+          this.result = markRaw(hit.page)
           this.error = ''
           return
         }
@@ -248,16 +249,18 @@ export const useCloudSearchStore = defineStore('cloudSearch', {
       this.error = ''
       try {
         if (api.demoMode) {
-          this.result = emptyPage()
+          this.result = markRaw(emptyPage())
           return
         }
-        const page = await api.cloudSearch({
-          keyword: this.keyword,
-          page: this.page,
-          pageSize: this.pageSize,
-          providers: this.provider ? [this.provider] : [],
-          sort: this.sort,
-        })
+        const page = markRaw(
+          await api.cloudSearch({
+            keyword: this.keyword,
+            page: this.page,
+            pageSize: this.pageSize,
+            providers: this.provider ? [this.provider] : [],
+            sort: this.sort,
+          }),
+        )
         this.result = page
         this.cache[key] = { page, at: Date.now() }
       } catch (err) {

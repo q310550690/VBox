@@ -76,7 +76,7 @@ const summary = computed(() => {
       :class="{ 'is-partial': !entry.complete }"
     >
       <div class="cover">
-        <img v-if="entry.cover" class="cover-img" :src="entry.cover" :alt="entry.name" loading="lazy" />
+        <img v-if="entry.cover" class="cover-img" :src="entry.cover" :alt="entry.name" loading="lazy" decoding="async" />
         <span v-else class="cover-fallback">{{ (entry.name || '缓').charAt(0) }}</span>
       </div>
 

@@ -34,6 +34,8 @@ export interface ParseStep {
 const MAX_STEPS = 80
 /** 本地计时刷新间隔 */
 const TICK_MS = 200
+/** 事件合批窗口：抓包嗅探等阶段可能瞬时连发多条 parse-progress，按窗口合并刷新 */
+const EVENT_BATCH_MS = 100
 /** 生成 requestId：优先 crypto.randomUUID，不可用时用时间戳 + 随机串兜底 */
 function createRequestId(): string {
   const c = globalThis.crypto as Crypto | undefined
@@ -94,6 +96,9 @@ export function useParseProgress() {
   let unlisten: UnlistenFn | null = null
   /** 组件已卸载：异步回调里不再改状态 */
   let disposed = false
+  /** 待合批处理的事件（保持到达顺序） */
+  let pendingEvents: ParseProgressEvent[] = []
+  let flushTimer: number | null = null
 
   /** 当前宏观步骤：0=解析直链 1=抓包嗅探 2=完成/失败 */
   const stage = computed<0 | 1 | 2>(() => {
@@ -182,11 +187,36 @@ export function useParseProgress() {
     }
   }
 
+  function clearPendingEvents() {
+    pendingEvents = []
+    if (flushTimer !== null) {
+      window.clearTimeout(flushTimer)
+      flushTimer = null
+    }
+  }
+
+  function flushPendingEvents() {
+    if (flushTimer !== null) {
+      window.clearTimeout(flushTimer)
+      flushTimer = null
+    }
+    if (!pendingEvents.length) return
+    const batch = pendingEvents
+    pendingEvents = []
+    for (const ev of batch) applyEvent(ev)
+  }
+
+  function schedulePendingFlush() {
+    if (flushTimer !== null) return
+    flushTimer = window.setTimeout(flushPendingEvents, EVENT_BATCH_MS)
+  }
+
   /* ---------------- 对外方法 ---------------- */
 
   /** 开始一次解析：重置日志/计时，返回新的 requestId（必须在 invoke 之前调用） */
   function begin(opts: { title?: string } = {}): string {
     clearTimers()
+    clearPendingEvents()
     requestId.value = createRequestId()
     title.value = opts.title?.trim() || ''
     steps.value = []
@@ -203,6 +233,7 @@ export function useParseProgress() {
 
   /** 收尾：页面拿到结果 / 抛错后调用（成功后保持展开，由用户手动关闭；失败保留日志） */
   function finish(result: 'success' | 'error', message?: string): void {
+    flushPendingEvents()
     stopTicker()
     if (result === 'success') {
       state.value = 'success'
@@ -262,6 +293,7 @@ export function useParseProgress() {
   /** 彻底复位到 idle（切换集 / 使用已有直链时调用） */
   function reset(): void {
     clearTimers()
+    clearPendingEvents()
     state.value = 'idle'
     requestId.value = ''
     steps.value = []
@@ -287,7 +319,8 @@ export function useParseProgress() {
     if (!isTauri) return
     void listen<ParseProgressEvent>('parse-progress', (event) => {
       if (disposed) return
-      applyEvent(event.payload)
+      pendingEvents.push(event.payload)
+      schedulePendingFlush()
     })
       .then((fn) => {
         if (disposed) {
@@ -305,6 +338,7 @@ export function useParseProgress() {
   onUnmounted(() => {
     disposed = true
     clearTimers()
+    clearPendingEvents()
     if (unlisten) {
       unlisten()
       unlisten = null

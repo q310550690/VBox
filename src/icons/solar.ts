@@ -17,6 +17,8 @@ import { ArrowRightIcon as ArrowRightLinear } from '@solar-icons/vue/linear/arro
 import { ArrowRightIcon as ArrowRightLineDuotone } from '@solar-icons/vue/line-duotone/arrow-right'
 import { ArrowUpIcon as ArrowUpLinear } from '@solar-icons/vue/linear/arrow-up'
 import { ArrowUpIcon as ArrowUpLineDuotone } from '@solar-icons/vue/line-duotone/arrow-up'
+import { Book2Icon as Book2Linear } from '@solar-icons/vue/linear/book-2'
+import { Book2Icon as Book2LineDuotone } from '@solar-icons/vue/line-duotone/book-2'
 import { BoxIcon as BoxLinear } from '@solar-icons/vue/linear/box'
 import { BoxIcon as BoxLineDuotone } from '@solar-icons/vue/line-duotone/box'
 import { Chart2Icon as Chart2Linear } from '@solar-icons/vue/linear/chart-2'
@@ -51,6 +53,10 @@ import { DownloadIcon as DownloadLinear } from '@solar-icons/vue/linear/download
 import { DownloadIcon as DownloadLineDuotone } from '@solar-icons/vue/line-duotone/download'
 import { DownloadMinimalisticIcon as DownloadMinimalisticLinear } from '@solar-icons/vue/linear/download-minimalistic'
 import { DownloadMinimalisticIcon as DownloadMinimalisticLineDuotone } from '@solar-icons/vue/line-duotone/download-minimalistic'
+import { EyeIcon as EyeLinear } from '@solar-icons/vue/linear/eye'
+import { EyeIcon as EyeLineDuotone } from '@solar-icons/vue/line-duotone/eye'
+import { EyeClosedIcon as EyeClosedLinear } from '@solar-icons/vue/linear/eye-closed'
+import { EyeClosedIcon as EyeClosedLineDuotone } from '@solar-icons/vue/line-duotone/eye-closed'
 import { FilePenIcon as FilePenLinear } from '@solar-icons/vue/linear/file-pen'
 import { FilePenIcon as FilePenLineDuotone } from '@solar-icons/vue/line-duotone/file-pen'
 import { FlameIcon as FlameLinear } from '@solar-icons/vue/linear/flame'
@@ -61,6 +67,8 @@ import { Flag2Icon as Flag2Linear } from '@solar-icons/vue/linear/flag-2'
 import { Flag2Icon as Flag2LineDuotone } from '@solar-icons/vue/line-duotone/flag-2'
 import { FolderOpenIcon as FolderOpenLinear } from '@solar-icons/vue/linear/folder-open'
 import { FolderOpenIcon as FolderOpenLineDuotone } from '@solar-icons/vue/line-duotone/folder-open'
+import { GripVerticalIcon as GripVerticalLinear } from '@solar-icons/vue/linear/grip-vertical'
+import { GripVerticalIcon as GripVerticalLineDuotone } from '@solar-icons/vue/line-duotone/grip-vertical'
 import { FullScreenIcon as FullScreenLinear } from '@solar-icons/vue/linear/full-screen'
 import { FullScreenIcon as FullScreenLineDuotone } from '@solar-icons/vue/line-duotone/full-screen'
 import { HeadphonesRoundIcon as HeadphonesRoundLinear } from '@solar-icons/vue/linear/headphones-round'
@@ -69,6 +77,8 @@ import { HighQualityIcon as HighQualityLinear } from '@solar-icons/vue/linear/hi
 import { HighQualityIcon as HighQualityLineDuotone } from '@solar-icons/vue/line-duotone/high-quality'
 import { InfoCircleIcon as InfoCircleLinear } from '@solar-icons/vue/linear/info-circle'
 import { InfoCircleIcon as InfoCircleLineDuotone } from '@solar-icons/vue/line-duotone/info-circle'
+import { LayersIcon as LayersLinear } from '@solar-icons/vue/linear/layers'
+import { LayersIcon as LayersLineDuotone } from '@solar-icons/vue/line-duotone/layers'
 import { LinkRoundIcon as LinkRoundLinear } from '@solar-icons/vue/linear/link-round'
 import { LinkRoundIcon as LinkRoundLineDuotone } from '@solar-icons/vue/line-duotone/link-round'
 import { ListArrowDownIcon as ListArrowDownLinear } from '@solar-icons/vue/linear/list-arrow-down'
@@ -101,6 +111,10 @@ import { PanelLeftOpenIcon as PanelLeftOpenLinear } from '@solar-icons/vue/linea
 import { PanelLeftOpenIcon as PanelLeftOpenLineDuotone } from '@solar-icons/vue/line-duotone/panel-left-open'
 import { PauseIcon as PauseLinear } from '@solar-icons/vue/linear/pause'
 import { PauseIcon as PauseLineDuotone } from '@solar-icons/vue/line-duotone/pause'
+import { PinIcon as PinLinear } from '@solar-icons/vue/linear/pin'
+import { PinIcon as PinLineDuotone } from '@solar-icons/vue/line-duotone/pin'
+import { PinOffIcon as PinOffLinear } from '@solar-icons/vue/linear/pin-off'
+import { PinOffIcon as PinOffLineDuotone } from '@solar-icons/vue/line-duotone/pin-off'
 import { PipIcon as PipLinear } from '@solar-icons/vue/linear/pip'
 import { PipIcon as PipLineDuotone } from '@solar-icons/vue/line-duotone/pip'
 import { Plane3Icon as Plane3Linear } from '@solar-icons/vue/linear/plane-3'
@@ -111,6 +125,8 @@ import { PlaybackSpeedIcon as PlaybackSpeedLinear } from '@solar-icons/vue/linea
 import { PlaybackSpeedIcon as PlaybackSpeedLineDuotone } from '@solar-icons/vue/line-duotone/playback-speed'
 import { PlaylistIcon as PlaylistLinear } from '@solar-icons/vue/linear/playlist'
 import { PlaylistIcon as PlaylistLineDuotone } from '@solar-icons/vue/line-duotone/playlist'
+import { PuzzleIcon as PuzzleLinear } from '@solar-icons/vue/linear/puzzle'
+import { PuzzleIcon as PuzzleLineDuotone } from '@solar-icons/vue/line-duotone/puzzle'
 import { QuitFullScreenIcon as QuitFullScreenLinear } from '@solar-icons/vue/linear/quit-full-screen'
 import { QuitFullScreenIcon as QuitFullScreenLineDuotone } from '@solar-icons/vue/line-duotone/quit-full-screen'
 import { QuitPipIcon as QuitPipLinear } from '@solar-icons/vue/linear/quit-pip'
@@ -174,6 +190,7 @@ export const solarIcons = {
   'arrow-left': { linear: ArrowLeftLinear, lineDuotone: ArrowLeftLineDuotone },
   'arrow-right': { linear: ArrowRightLinear, lineDuotone: ArrowRightLineDuotone },
   'arrow-up': { linear: ArrowUpLinear, lineDuotone: ArrowUpLineDuotone },
+  'book-2': { linear: Book2Linear, lineDuotone: Book2LineDuotone },
   box: { linear: BoxLinear, lineDuotone: BoxLineDuotone },
   'chart-2': { linear: Chart2Linear, lineDuotone: Chart2LineDuotone },
   'chat-round-line': { linear: ChatRoundLineLinear, lineDuotone: ChatRoundLineLineDuotone },
@@ -191,15 +208,19 @@ export const solarIcons = {
   'danger-triangle': { linear: DangerTriangleLinear, lineDuotone: DangerTriangleLineDuotone },
   download: { linear: DownloadLinear, lineDuotone: DownloadLineDuotone },
   'download-minimalistic': { linear: DownloadMinimalisticLinear, lineDuotone: DownloadMinimalisticLineDuotone },
+  eye: { linear: EyeLinear, lineDuotone: EyeLineDuotone },
+  'eye-closed': { linear: EyeClosedLinear, lineDuotone: EyeClosedLineDuotone },
   'file-pen': { linear: FilePenLinear, lineDuotone: FilePenLineDuotone },
   flag: { linear: FlagLinear, lineDuotone: FlagLineDuotone },
   flame: { linear: FlameLinear, lineDuotone: FlameLineDuotone },
   'flag-2': { linear: Flag2Linear, lineDuotone: Flag2LineDuotone },
   'folder-open': { linear: FolderOpenLinear, lineDuotone: FolderOpenLineDuotone },
+  'grip-vertical': { linear: GripVerticalLinear, lineDuotone: GripVerticalLineDuotone },
   'full-screen': { linear: FullScreenLinear, lineDuotone: FullScreenLineDuotone },
   'headphones-round': { linear: HeadphonesRoundLinear, lineDuotone: HeadphonesRoundLineDuotone },
   'high-quality': { linear: HighQualityLinear, lineDuotone: HighQualityLineDuotone },
   'info-circle': { linear: InfoCircleLinear, lineDuotone: InfoCircleLineDuotone },
+  layers: { linear: LayersLinear, lineDuotone: LayersLineDuotone },
   'link-round': { linear: LinkRoundLinear, lineDuotone: LinkRoundLineDuotone },
   'list-arrow-down': { linear: ListArrowDownLinear, lineDuotone: ListArrowDownLineDuotone },
   lock: { linear: LockLinear, lineDuotone: LockLineDuotone },
@@ -216,11 +237,14 @@ export const solarIcons = {
   'panel-left-close': { linear: PanelLeftCloseLinear, lineDuotone: PanelLeftCloseLineDuotone },
   'panel-left-open': { linear: PanelLeftOpenLinear, lineDuotone: PanelLeftOpenLineDuotone },
   pause: { linear: PauseLinear, lineDuotone: PauseLineDuotone },
+  pin: { linear: PinLinear, lineDuotone: PinLineDuotone },
+  'pin-off': { linear: PinOffLinear, lineDuotone: PinOffLineDuotone },
   pip: { linear: PipLinear, lineDuotone: PipLineDuotone },
   'plane-3': { linear: Plane3Linear, lineDuotone: Plane3LineDuotone },
   play: { linear: PlayLinear, lineDuotone: PlayLineDuotone },
   'playback-speed': { linear: PlaybackSpeedLinear, lineDuotone: PlaybackSpeedLineDuotone },
   playlist: { linear: PlaylistLinear, lineDuotone: PlaylistLineDuotone },
+  puzzle: { linear: PuzzleLinear, lineDuotone: PuzzleLineDuotone },
   'quit-full-screen': { linear: QuitFullScreenLinear, lineDuotone: QuitFullScreenLineDuotone },
   'quit-pip': { linear: QuitPipLinear, lineDuotone: QuitPipLineDuotone },
   ranking: { linear: RankingLinear, lineDuotone: RankingLineDuotone },

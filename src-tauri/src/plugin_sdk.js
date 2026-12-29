@@ -9,7 +9,7 @@
     pluginId: '',
     name: '',
     version: '',
-    sdkVersion: '1.9.0',
+    sdkVersion: '1.12.0',
     hostVersion: '',
     isDev: false,
     permissions: [],
@@ -47,6 +47,7 @@
     'player.controls',
     'player.surface',
     'player.tracks',
+    'player.cache',
     'danmaku',
     'download',
     'filters',
@@ -569,6 +570,9 @@
       },
       setMuted: function (muted) {
         return rpc('player.handle', { handleId: handleId, action: 'setMuted', value: Boolean(muted) })
+      },
+      setRate: function (rate) {
+        return rpc('player.handle', { handleId: handleId, action: 'setRate', value: Number(rate) })
       },
       stop: function () {
         // 立刻停掉 rect 追踪 / 冻结覆盖，避免切换视频时滚动事件又触发旧画面的冻结层。
@@ -1349,7 +1353,85 @@
     if (hasOwnKey(src, 'autoPause') && src.autoPause !== undefined) {
       out.autoPause = Boolean(src.autoPause)
     }
+    if (hasOwnKey(src, 'rate') && src.rate !== undefined) out.rate = Number(src.rate)
     return out
+  }
+
+  function ensurePlayerCache() {
+    if (!supports('player.cache')) {
+      return rpcError('E_NOT_SUPPORTED', '当前宿主不支持 player.cache')
+    }
+    return null
+  }
+
+  function normalizeCacheOptions(options) {
+    var src = options && typeof options === 'object' ? options : {}
+    var out = {}
+    if (hasOwnKey(src, 'ttlSec') && src.ttlSec !== undefined) {
+      var ttl = Number(src.ttlSec)
+      if (!Number.isFinite(ttl)) {
+        throw rpcError('E_INVALID_ARGUMENT', 'player.cache ttlSec 必须是数字')
+      }
+      out.ttlSec = ttl
+    }
+    if (hasOwnKey(src, 'expiresAt') && src.expiresAt !== undefined) {
+      var expiresAt = Number(src.expiresAt)
+      if (!Number.isFinite(expiresAt)) {
+        throw rpcError('E_INVALID_ARGUMENT', 'player.cache expiresAt 必须是数字')
+      }
+      out.expiresAt = expiresAt
+    }
+    return out
+  }
+
+  var playerCache = {
+    get: function (key) {
+      var unsupported = ensurePlayerCache()
+      if (unsupported) return Promise.reject(unsupported)
+      return rpc('player.cache.get', { key: String(key) }).then(function (result) {
+        if (!result || typeof result !== 'object') return null
+        return {
+          value: result.value,
+          savedAt: Number(result.savedAt) || 0,
+          expiresAt: Number(result.expiresAt) || 0,
+        }
+      })
+    },
+    set: function (key, value, options) {
+      var unsupported = ensurePlayerCache()
+      if (unsupported) return Promise.reject(unsupported)
+      if (value === undefined) {
+        return Promise.reject(rpcError('E_INVALID_ARGUMENT', 'player.cache.set 不支持 undefined'))
+      }
+      var normalizedOptions
+      try {
+        normalizedOptions = normalizeCacheOptions(options)
+      } catch (error) {
+        return Promise.reject(error)
+      }
+      return rpc('player.cache.set', {
+        key: String(key),
+        value: value,
+        options: normalizedOptions,
+      }).then(function () {})
+    },
+    remove: function (key) {
+      var unsupported = ensurePlayerCache()
+      if (unsupported) return Promise.reject(unsupported)
+      return rpc('player.cache.remove', { key: String(key) }).then(function () {})
+    },
+    clear: function () {
+      var unsupported = ensurePlayerCache()
+      if (unsupported) return Promise.reject(unsupported)
+      return rpc('player.cache.clear', {}).then(function () {})
+    },
+    keys: function () {
+      var unsupported = ensurePlayerCache()
+      if (unsupported) return Promise.reject(unsupported)
+      return rpc('player.cache.keys', {}).then(function (result) {
+        return Array.isArray(result) ? result : []
+      })
+    },
   }
 
   var player = {
@@ -1425,7 +1507,7 @@
             return original.apply(handle, arguments)
           }
         }
-        ;['play', 'pause', 'toggle', 'seek', 'setVolume', 'setMuted', 'stop', 'on'].forEach(wrap)
+        ;['play', 'pause', 'toggle', 'seek', 'setVolume', 'setMuted', 'setRate', 'stop', 'on'].forEach(wrap)
         handle.setFit = function (fit) {
           if (destroyed) return rejectDestroyed()
           if (fit !== 'contain' && fit !== 'cover') {
@@ -1470,6 +1552,7 @@
     },
     controls: playerControls,
     tracks: playerTracks,
+    cache: playerCache,
   }
 
   var download = {
@@ -1604,6 +1687,9 @@
         sm3: cryptoImpl.sm3,
         aesCbcEncryptNoPad: cryptoImpl.aesCbcEncryptNoPad,
         aesCbcDecryptNoPad: cryptoImpl.aesCbcDecryptNoPad,
+        aesEcbEncryptNoPad: cryptoImpl.aesEcbEncryptNoPad,
+        aesEcbDecryptNoPad: cryptoImpl.aesEcbDecryptNoPad,
+        hmacSha256: cryptoImpl.hmacSha256,
         gzipSync: cryptoImpl.gzipSync,
         gunzipSync: cryptoImpl.gunzipSync,
         randomBytes: cryptoImpl.randomBytes,
@@ -1766,7 +1852,7 @@
 
   var ui = {
     /** VBox SDK UI Kit 版本；样式由宿主随 SDK 以 <style id="vbox-ui-kit"> 注入 */
-    kitVersion: '1.2.0',
+    kitVersion: '1.3.0',
     /** 创建与 VBox 首页一致的海报卡片 DOM（Vue/React/原生均可直接插入节点） */
     posterCard: createPosterCard,
     toast: function (message, options) {
@@ -1831,7 +1917,7 @@
     id: boot.pluginId || '',
     name: boot.name || '',
     version: boot.version || '',
-    sdkVersion: boot.sdkVersion || '1.9.0',
+    sdkVersion: boot.sdkVersion || '1.12.0',
     hostVersion: boot.hostVersion || '',
     isDev: Boolean(boot.isDev),
     windowKind: detectWindowKind(),

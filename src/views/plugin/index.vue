@@ -153,6 +153,7 @@ let lastEmbeddedPosition = 0
 let lastEmbeddedWasPlaying = false
 let lastEmbeddedMuted = false
 let lastEmbeddedVolume = 100
+let lastEmbeddedRate = 1
 let hostActiveToken = 0
 
 const key = computed(() => props.pluginKey || String(route.params.key ?? ''))
@@ -435,6 +436,7 @@ function rememberEmbeddedSnapshot(force = false): void {
     !snap.paused
   lastEmbeddedMuted = snap.muted
   lastEmbeddedVolume = snap.volume
+  lastEmbeddedRate = Number.isFinite(snap.rate) && snap.rate > 0 ? snap.rate : 1
 }
 
 /** 切换插件时单一 libmpv 不能同时保留两个插件的媒体：挂起当前页并释放后端。 */
@@ -500,6 +502,7 @@ async function restoreEmbeddedPlayback(): Promise<void> {
   const shouldResume = embeddedSuspendResume
   const savedMuted = lastEmbeddedMuted
   const savedVolume = lastEmbeddedVolume
+  const savedRate = lastEmbeddedRate
   handle.state = 'opening'
   handle.lastProgressAt = 0
   sendPlayerEvent(handle.id, 'state', 'opening')
@@ -518,6 +521,9 @@ async function restoreEmbeddedPlayback(): Promise<void> {
         try {
           if (Number.isFinite(savedVolume)) await embeddedPlayer.setVolume(savedVolume)
           await embeddedPlayer.setMute(savedMuted)
+          if (Number.isFinite(savedRate) && savedRate > 0) {
+            await embeddedPlayer.setRate(Math.min(4, Math.max(0.25, savedRate)))
+          }
         } catch {
           // 音量为尽力恢复
         }
@@ -549,7 +555,12 @@ async function restoreSurfacePlayback(): Promise<void> {
   const shouldResume = embeddedSuspendResume
   const startSec = Math.max(0, Number(lastEmbeddedPosition) || 0)
   surface.source = { ...surface.source, startSec }
-  const restored = await startSurfacePlayback(surface, surface.source, surface.rect)
+  const restored = await startSurfacePlayback(
+    surface,
+    surface.source,
+    surface.rect,
+    lastEmbeddedRate,
+  )
   sendPlayerEvent(restored.id, 'state', 'opening')
   if (!shouldResume) {
     await restored.ready.catch(() => {})
@@ -918,6 +929,7 @@ watch(
     playback.snapshot.paused,
     playback.snapshot.muted,
     playback.snapshot.volume,
+    playback.snapshot.rate,
   ] as const,
   () => {
     rememberEmbeddedSnapshot()
@@ -1411,6 +1423,14 @@ async function startPluginPlay(params: Record<string, unknown>): Promise<unknown
       await api.playerSetVolume(volume).catch(() => {})
     }
   }
+  const requestedRate = Number(options.rate)
+  const initialRate = Number.isFinite(requestedRate)
+    ? Math.min(4, Math.max(0.25, requestedRate))
+    : 1
+  const applyRate = async (): Promise<void> => {
+    await embeddedPlayer.setRate(initialRate).catch(() => {})
+  }
+  lastEmbeddedRate = initialRate
   if (embedded) {
     await detachForeignPlayback()
     embeddedSuspended = false
@@ -1445,6 +1465,7 @@ async function startPluginPlay(params: Record<string, unknown>): Promise<unknown
     ).then(
       () => {
         void applyVolume()
+        void applyRate()
       },
       (error) => {
         if (activeHandle?.id !== handle.id) return
@@ -1473,6 +1494,7 @@ async function startPluginPlay(params: Record<string, unknown>): Promise<unknown
   ).then(
     () => {
       void applyVolume()
+      void applyRate()
     },
     (error) => {
       if (activeHandle?.id !== handle.id) return
@@ -1513,7 +1535,12 @@ async function startSurfacePlayback(
   surface: PluginSurfaceState,
   source: PluginPlaySource,
   initialRect?: Record<string, unknown> | null,
+  rate?: number,
 ): Promise<PlayerHandle> {
+  const targetRate =
+    typeof rate === 'number' && Number.isFinite(rate)
+      ? Math.min(4, Math.max(0.25, rate))
+      : 1
   const handle: PlayerHandle = {
     id: surface.id,
     state: 'opening',
@@ -1535,6 +1562,7 @@ async function startSurfacePlayback(
   lastEmbeddedWasPlaying = true
   lastEmbeddedMuted = surface.muted
   lastEmbeddedVolume = surface.volume
+  lastEmbeddedRate = targetRate
   await nextTick()
   markSurfaceOwned()
   embeddedActive = true
@@ -1562,6 +1590,7 @@ async function startSurfacePlayback(
     () => {
       if (activeHandle?.id !== handle.id) return
       void applySurfaceAudio(surface)
+      void embeddedPlayer.setRate(targetRate).catch(() => {})
       evaluateSurfaceAutoPause()
     },
     (error) => handleSurfaceOpenError(handle, error),
@@ -1599,7 +1628,11 @@ async function startPluginSurface(params: Record<string, unknown>): Promise<unkn
   }
   pluginSurface = surface
   try {
-    await startSurfacePlayback(surface, source, rect)
+    const requestedRate = Number(options.rate)
+    const initialRate = Number.isFinite(requestedRate)
+      ? Math.min(4, Math.max(0.25, requestedRate))
+      : 1
+    await startSurfacePlayback(surface, source, rect, initialRate)
   } catch (error) {
     pluginSurface = null
     throw error
@@ -2407,7 +2440,9 @@ async function handlePluginControlsAction(action: PluginPlayerControlsAction): P
       case 'rate': {
         const rate = Number(action.value)
         if (!Number.isFinite(rate)) return
-        await embeddedPlayer.setRate(Math.min(4, Math.max(0.25, rate)))
+        const clamped = Math.min(4, Math.max(0.25, rate))
+        await embeddedPlayer.setRate(clamped)
+        sendControlsAction({ type: 'rate', value: clamped })
         break
       }
       case 'fullscreen':
@@ -2504,6 +2539,12 @@ async function handlePlayerControl(params: Record<string, unknown>): Promise<voi
       lastEmbeddedVolume = Math.min(100, Math.max(0, volume))
     } else if (action === 'setMuted') {
       lastEmbeddedMuted = Boolean(value)
+    } else if (action === 'setRate') {
+      const rate = Number(value)
+      if (!Number.isFinite(rate) || rate <= 0) {
+        throw rpcError('E_INVALID_ARGUMENT', 'setRate 需要 0.25–4 之间的倍速数字')
+      }
+      lastEmbeddedRate = Math.min(4, Math.max(0.25, rate))
     }
     return
   }
@@ -2540,6 +2581,16 @@ async function handlePlayerControl(params: Record<string, unknown>): Promise<voi
     case 'setMuted':
       await api.playerSetMute(Boolean(value))
       break
+    case 'setRate': {
+      const rate = Number(value)
+      if (!Number.isFinite(rate) || rate <= 0) {
+        throw rpcError('E_INVALID_ARGUMENT', 'setRate 需要 0.25–4 之间的倍速数字')
+      }
+      const clamped = Math.min(4, Math.max(0.25, rate))
+      lastEmbeddedRate = clamped
+      await embeddedPlayer.setRate(clamped)
+      break
+    }
     case 'stop':
       await enqueuePlayerOp(() => stopPluginPlayback(true))
       break
@@ -3169,6 +3220,42 @@ async function handleUiCall(method: string, params: Record<string, unknown>): Pr
   throw rpcError('E_NOT_SUPPORTED', `ui.${method} 尚未支持`)
 }
 
+async function handlePluginCacheCall(
+  method: string,
+  params: Record<string, unknown>,
+): Promise<unknown> {
+  requirePermission('player')
+  const current = requireSession()
+  const key = asString(params.key)
+  if (method === 'get') return api.appPluginCacheGet(current.sessionId, key)
+  if (method === 'set') {
+    if (!Object.prototype.hasOwnProperty.call(params, 'value') || params.value === undefined) {
+      throw rpcError('E_INVALID_ARGUMENT', 'player.cache.set 需要 value')
+    }
+    const rawOptions = asRecord(params.options) ?? {}
+    const options: { ttlSec?: number; expiresAt?: number } = {}
+    if (rawOptions.ttlSec !== undefined) {
+      const ttl = Number(rawOptions.ttlSec)
+      if (!Number.isFinite(ttl)) {
+        throw rpcError('E_INVALID_ARGUMENT', 'player.cache ttlSec 必须是数字')
+      }
+      options.ttlSec = ttl
+    }
+    if (rawOptions.expiresAt !== undefined) {
+      const expiresAt = Number(rawOptions.expiresAt)
+      if (!Number.isFinite(expiresAt)) {
+        throw rpcError('E_INVALID_ARGUMENT', 'player.cache expiresAt 必须是数字')
+      }
+      options.expiresAt = expiresAt
+    }
+    return api.appPluginCacheSet(current.sessionId, key, params.value, options)
+  }
+  if (method === 'remove') return api.appPluginCacheRemove(current.sessionId, key)
+  if (method === 'clear') return api.appPluginCacheClear(current.sessionId)
+  if (method === 'keys') return api.appPluginCacheKeys(current.sessionId)
+  throw rpcError('E_NOT_SUPPORTED', `player.cache.${method} 尚未支持`)
+}
+
 async function dispatchRpc(method: string, params: Record<string, unknown>): Promise<unknown> {
   const current = requireSession()
   switch (method) {
@@ -3213,6 +3300,12 @@ async function dispatchRpc(method: string, params: Record<string, unknown>): Pro
     case 'player.tracks.addSubtitle':
     case 'player.tracks.pickSubtitle':
       return handleTracksCall(method.split('.')[2], params)
+    case 'player.cache.get':
+    case 'player.cache.set':
+    case 'player.cache.remove':
+    case 'player.cache.clear':
+    case 'player.cache.keys':
+      return handlePluginCacheCall(method.split('.')[2], params)
     case 'player.handle':
       await handlePlayerControl(params)
       return undefined

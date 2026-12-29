@@ -142,6 +142,7 @@ function onOpenLocation(task: DownloadTask) {
           :src="group.cover"
           :alt="group.name"
           loading="lazy"
+          decoding="async"
         />
         <span v-else class="series-cover-fallback" aria-hidden="true">{{ initial }}</span>
       </div>

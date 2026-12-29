@@ -5,9 +5,13 @@ import SolarIcon from '@/components/SolarIcon.vue'
 import HintBar from '@/components/HintBar.vue'
 import * as api from '@/api'
 import { useUiStore } from '@/store/ui'
+import { useRuntimeStore } from '@/store/runtime'
 import type { PythonStatus } from '@/types'
 
 const ui = useUiStore()
+const runtimeStore = useRuntimeStore()
+const emit = defineEmits<{ changed: [] }>()
+const managedActive = computed(() => runtimeStore.itemOf('python')?.source === 'managed')
 
 /**
  * Windows 扩展长度路径前缀（`\\?\`）只对 Win32 API 有意义，展示给用户时还原成普通路径：
@@ -80,6 +84,7 @@ async function save() {
       next.available ? 'Python 解释器已保存并可用' : '已保存，但未检测到可用解释器',
       next.available ? 'success' : 'warning',
     )
+    emit('changed')
   } catch (e) {
     error.value = api.formatError(e)
     ui.notify('保存失败：' + error.value, 'error')
@@ -101,6 +106,7 @@ async function refresh() {
     const next = await api.refreshPythonStatus()
     status.value = next
     pathInput.value = prettyPath(next.preferred)
+    emit('changed')
   } catch (e) {
     error.value = api.formatError(e)
   } finally {
@@ -137,8 +143,8 @@ onMounted(() => {
     <header class="section-head">
       <h2 id="settings-python" class="section-title">Python 运行时</h2>
       <p class="section-desc">
-        VBox 的 <code>.py</code> spider 通过 CPython 执行。正式安装包可内置一份
-        CPython + 常用依赖（随包分发）；没有内置时会自动探测本机解释器，也可手动指定。
+        VBox 的 <code>.py</code> spider 通过 CPython 执行。完整版安装包内置一份
+        CPython + 常用依赖；极简版可在上方「下载并安装」，也可使用本机已安装的解释器。
       </p>
     </header>
 
@@ -151,7 +157,9 @@ onMounted(() => {
       <div class="status-text">
         <strong>{{ statusText }}</strong>
         <span v-if="status?.label" class="status-label">解释器：{{ prettyPath(status.label) }}</span>
-        <span v-if="status?.bundled" class="status-label">随应用集成：{{ prettyPath(status.bundled) }}</span>
+        <span v-if="status?.bundled" class="status-label">
+          {{ managedActive ? '在线安装' : '随应用集成' }}：{{ prettyPath(status.bundled) }}
+        </span>
         <span v-if="status?.preferred" class="status-label">已保存路径：{{ prettyPath(status.preferred) }}</span>
         <span v-else-if="!status?.bundled" class="status-label">当前为自动探测（VBOX_PYTHON → 已知安装目录 / py launcher → python → python3）</span>
         <span v-if="status?.error" class="status-error">{{ status.error }}</span>

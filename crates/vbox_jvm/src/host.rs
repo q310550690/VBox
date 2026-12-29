@@ -660,8 +660,10 @@ impl HostProcess {
             ),
         );
         // 壳内的 dalvik.system.BaseDexClassLoader 需要「自带 dex2jar」才能转换解密出来的裸 dex。
-        if let Some(java) = rt.java_bin().to_str() {
-            args.insert(0, format!("-Dtvbox.d2j.java={java}"));
+        if let Ok(java_rt) = rt.java_runtime() {
+            if let Some(java) = java_rt.java.to_str() {
+                args.insert(0, format!("-Dtvbox.d2j.java={java}"));
+            }
         }
         let d2j: Vec<String> = rt
             .dex2jar_dir()

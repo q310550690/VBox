@@ -45,7 +45,7 @@ pub use errors::{JvmError, Result};
 pub use host::{Call, HostOptions, HostProcess, Reply};
 pub use pool::{HostItem, Lease, Pool, PoolConfig, PoolKey, PoolSpawnError, PoolStats, Slot};
 pub use proto::{Envelope, Probe};
-pub use runtime::{java_major, read_java_version, JavaRuntime, Runtime, RuntimeManifest};
+pub use runtime::{java_major, read_java_version, set_managed_root, JavaRuntime, Runtime, RuntimeManifest};
 pub use shell::{
     describe as describe_payload, install_payload, payload_root, reset_payload,
     resolve as resolve_payload, unsupported_hint, Payload,

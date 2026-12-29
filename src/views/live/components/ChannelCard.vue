@@ -22,7 +22,7 @@ const initial = computed(() => props.channel.name.trim().charAt(0) || '频')
     @click="emit('select', channel)"
   >
     <span class="channel-logo" aria-hidden="true">
-      <img v-if="channel.logo" class="logo-img" :src="channel.logo" :alt="channel.name" loading="lazy" />
+      <img v-if="channel.logo" class="logo-img" :src="channel.logo" :alt="channel.name" loading="lazy" decoding="async" />
       <template v-else>{{ initial }}</template>
       <i v-if="!channel.logo" class="logo-dot" />
     </span>

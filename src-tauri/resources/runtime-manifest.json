@@ -1,0 +1,60 @@
+{
+  "version": 1,
+  "releaseTag": "v0.1.7",
+  "baseUrl": "https://github.com/q310550690/VBox/releases/download/v0.1.7",
+  "generatedAt": "2026-01-01T00:00:00Z",
+  "runtimes": [
+    {
+      "id": "python",
+      "label": "Python",
+      "version": "3.12.8",
+      "summary": "执行 .py 蜘蛛脚本",
+      "description": "CPython 3.12 嵌入式运行时，含 requests / bs4 / lxml / pycryptodome / pyquery 依赖。",
+      "fileName": "vbox-runtime-python-3.12.8-win-x64.zip",
+      "url": "https://github.com/q310550690/VBox/releases/download/v0.1.7/vbox-runtime-python-3.12.8-win-x64.zip",
+      "sha256": "4a4ecb75df85384d167fe307998b192b0d5da83af998e7566f9097d603a3f614",
+      "size": 21493226,
+      "target": "python",
+      "executable": "python.exe"
+    },
+    {
+      "id": "node",
+      "label": "Node.js",
+      "version": "22.11.0",
+      "summary": "运行 drpy 规则",
+      "description": "Node.js 22 运行时，供 drpy / drpy2 规则脚本执行。",
+      "fileName": "vbox-runtime-node-22.11.0-win-x64.zip",
+      "url": "https://github.com/q310550690/VBox/releases/download/v0.1.7/vbox-runtime-node-22.11.0-win-x64.zip",
+      "sha256": "7228404a3687da0e751349a0976286b64855c8479e789e52fc9fa0284b583b7c",
+      "size": 31641441,
+      "target": "node",
+      "executable": "node.exe"
+    },
+    {
+      "id": "jvm",
+      "label": "JRE / JVM",
+      "version": "17.0.21",
+      "summary": "运行 jar 蜘蛛（兼容层）",
+      "description": "Temurin JRE 17 + VBox JVM 兼容层（stubs / libs / dex2jar / unidbg），用于运行 jar 蜘蛛。",
+      "fileName": "vbox-runtime-jvm-17.0.21-win-x64.zip",
+      "url": "https://github.com/q310550690/VBox/releases/download/v0.1.7/vbox-runtime-jvm-17.0.21-win-x64.zip",
+      "sha256": "772d4bc8ef99b9c29cf5d6c75484f9afa0fc6a4b008c1a865d81e1657151fb53",
+      "size": 114334513,
+      "target": "jvm",
+      "executable": "jre/bin/java.exe"
+    },
+    {
+      "id": "ffmpeg",
+      "label": "FFmpeg",
+      "version": "2026-11-02",
+      "summary": "AES 解密与音轨合并",
+      "description": "FFmpeg 静态构建，用于 SAMPLE-AES 解密、音轨合并与 DASH/MP4 兜底保存。",
+      "fileName": "vbox-runtime-ffmpeg-2026-11-02-win-x64.zip",
+      "url": "https://github.com/q310550690/VBox/releases/download/v0.1.7/vbox-runtime-ffmpeg-2026-11-02-win-x64.zip",
+      "sha256": "2bd9432e833601f5fd34490298a1e3536a1a9044ca44a8ddd8e1eb18856a767b",
+      "size": 40575662,
+      "target": "ffmpeg",
+      "executable": "ffmpeg.exe"
+    }
+  ]
+}

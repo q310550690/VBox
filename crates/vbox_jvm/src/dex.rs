@@ -386,7 +386,8 @@ fn run_java(
     timeout: Duration,
     mut on_stderr: impl FnMut(&str) + Send + 'static,
 ) -> Result<(bool, String)> {
-    let mut command = Command::new(runtime.java_bin());
+    let java = runtime.java_runtime()?.java;
+    let mut command = Command::new(&java);
     crate::hide_console(&mut command);
     let mut child = command
         .arg(format!("-Djava.io.tmpdir={}", plain_path(tmpdir).display()))
@@ -491,7 +492,7 @@ fn repair_new_sites(
     }
     let d2j_cp = d2j_jars.join(&cp_sep().to_string());
     let cp = format!("{}{}{}", d2j_cp, cp_sep(), plain_path(&tools).display());
-    let java = runtime.java_bin();
+    let java = runtime.java_runtime().ok()?.java;
     if std::env::var("VBOX_DEBUG_DEX").is_ok() {
         eprintln!("[dex] repair java={} d2jCp={}", java.display(), d2j_cp);
     }

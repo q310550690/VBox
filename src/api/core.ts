@@ -8,6 +8,8 @@ import type {
   AppPluginOverview,
   AppPluginPreview,
   AppPluginRepoOverview,
+  ExtCacheEntry,
+  ExtCacheSetOptions,
   ExtDevSessionInfo,
   ExtFilePickOptions,
   ExtNetResponse,
@@ -56,6 +58,8 @@ import type {
   PluginOverview,
   PluginWindowInfo,
   PythonStatus,
+  RuntimeCatalogItem,
+  RuntimeId,
   JvmConvertSnapshot,
   JvmPrepareReport,
   JvmPrepareSnapshot,
@@ -320,6 +324,10 @@ export function logsExport(limit?: number) {
 // 打开独立的「运行日志」窗口（已打开则聚焦）
 export function openLogWindow() {
   return invoke<void>('open_log_window')
+}
+// 打开独立的「插件开发文档」窗口（已打开则聚焦）
+export function openPluginDocsWindow() {
+  return invoke<void>('open_plugin_docs_window')
 }
 
 /* ---------------- 直播 ---------------- */
@@ -622,6 +630,42 @@ export function extStorageKeys(sid: string) {
   return invoke<string[]>('ext_storage_keys', { sid })
 }
 
+/** 读取插件播放缓存（不存在或已过期返回 null） */
+export function extCacheGet(sid: string, key: string) {
+  return invoke<ExtCacheEntry | null>('ext_cache_get', { sid, key })
+}
+
+/** 写入插件播放缓存 */
+export function extCacheSet(
+  sid: string,
+  key: string,
+  value: unknown,
+  options?: ExtCacheSetOptions,
+) {
+  return invoke<void>('ext_cache_set', {
+    sid,
+    key,
+    value,
+    ttlSec: options?.ttlSec ?? null,
+    expiresAt: options?.expiresAt ?? null,
+  })
+}
+
+/** 删除插件播放缓存中的一个键 */
+export function extCacheRemove(sid: string, key: string) {
+  return invoke<void>('ext_cache_remove', { sid, key })
+}
+
+/** 清空插件播放缓存 */
+export function extCacheClear(sid: string) {
+  return invoke<void>('ext_cache_clear', { sid })
+}
+
+/** 列出插件播放缓存中尚未过期的键 */
+export function extCacheKeys(sid: string) {
+  return invoke<string[]>('ext_cache_keys', { sid })
+}
+
 export interface ExtMediaStream {
   url: string
   sessionId: string
@@ -745,6 +789,18 @@ export function ffmpegPick() {
 // 打开 ffmpeg 官方下载页
 export function ffmpegOpenDownload() {
   return invoke<void>('ffmpeg_open_download')
+}
+
+/* ---------------- 可选运行时在线安装 ---------------- */
+
+export function runtimeCatalog() {
+  return invoke<RuntimeCatalogItem[]>('runtime_catalog')
+}
+export function runtimeInstall(id: RuntimeId) {
+  return invoke<RuntimeCatalogItem[]>('runtime_install', { id })
+}
+export function runtimeUninstall(id: RuntimeId) {
+  return invoke<RuntimeCatalogItem[]>('runtime_uninstall', { id })
 }
 // 「播放时自动保存」：把本集登记为 HLS 代理导出目标；返回 false 表示当前无 HLS 会话（应回退下载队列）
 export function playerArmAutoSave(info: {

@@ -4,7 +4,7 @@
      账号管理从设置页迁移到这里的右上角按钮（点击弹出账号管理弹窗）。
      KeepAlive include="CloudHomeView"：从搜索/管理返回时保留输入与滚动。 -->
 <script setup lang="ts">
-import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
+import { computed, markRaw, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import SolarIcon from '@/components/SolarIcon.vue'
 import PageScroll from '@/components/PageScroll.vue'
@@ -126,11 +126,11 @@ async function loadDouban() {
     // 优先展示后端缓存，避免首页白屏；随后再拉一次（后端 10 分钟缓存）
     try {
       const cached = await api.doubanHomeCached()
-      if (cached) douban.value = cached
+      if (cached) douban.value = markRaw(cached)
     } catch {
       // 缓存不可用忽略
     }
-    douban.value = await api.doubanHome(false)
+    douban.value = markRaw(await api.doubanHome(false))
     doubanIndex.value = Math.min(doubanIndex.value, Math.max(0, carouselItems.value.length - 1))
     syncDoubanPage()
     schedule()

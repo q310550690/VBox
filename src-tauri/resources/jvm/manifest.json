@@ -1,23 +1,23 @@
 {
-  "rev": "6584a0d99caf",
-  "builtAt": "2026-12-10T15:58:36.144Z",
+  "rev": "d72bec660361",
+  "builtAt": "2026-12-29T08:07:15.176Z",
   "release": 17,
-  "javac": "javac 21.0.13",
+  "javac": "javac 21.0.12.1",
   "stubs": {
-    "bytes": 423376,
-    "sha256": "134b69c497cfe3fb60bcb3830343c5dc800c19e65d28a113368d966324c5fc71",
+    "bytes": 423371,
+    "sha256": "42c4c44b67a9289bee91b51d3f8820a61157bc41667ff2089a97866afdd1cdd9",
     "classes": 362
   },
   "gapStubs": {
-    "bytes": 434687,
-    "sha256": "029a1a8bf2b85c9c1794ababc4ef44607d6a1ef4067793636a7ba08264df9c07",
+    "bytes": 434682,
+    "sha256": "c0d0c641d225a2b124e364bfdbd014aee0e0e9f016a641924584afe06f16eaaa",
     "added": 259,
     "skipped": 2,
     "patchedClasses": 36
   },
   "host": {
-    "bytes": 30071,
-    "sha256": "b7211cedf2652056ab1cbf41e5313d21fd6737d11aed39249f977b2500ae9240",
+    "bytes": 30066,
+    "sha256": "56002b5b7170636c72d1ed3c8f9974ad3335606c3b65d8d7573d4b2391d6f37b",
     "classes": 9
   },
   "libs": [
@@ -98,9 +98,9 @@
     }
   ],
   "tools": {
-    "bytes": 48733,
-    "sha256": "d9586959555d1d8cc7bbc8a835d68de6e3bac6377dfb8b973271f5a634a36c47",
-    "classes": 33,
+    "bytes": 47489,
+    "sha256": "c6b274d385aa66bed7b16f93b4be8a0afe6288c57efbcd3e0521f2ee52a999a7",
+    "classes": 32,
     "gapTools": [
       "ClassIndex.java",
       "GapScan.java",
@@ -108,8 +108,8 @@
     ]
   },
   "nativeBridge": {
-    "bytes": 101142,
-    "sha256": "da9d0bfdeeba39e516130453b265606d1483685063146e26d4c1ad658d2aabbb",
+    "bytes": 101137,
+    "sha256": "b83081a6226bada2287a89ed17b0bc8fbcee5eac616726bd641e9598a0f22c3a",
     "classes": 42,
     "unidbg": [
       {
@@ -149,10 +149,6 @@
         "bytes": 4731494
       },
       {
-        "name": "native-lib-loader-2.3.5.jar",
-        "bytes": 20352
-      },
-      {
         "name": "unicorn-1.0.15.jar",
         "bytes": 6193524
       },
@@ -175,8 +171,8 @@
     ]
   },
   "shellShim": {
-    "bytes": 6170,
-    "sha256": "0604a2af490255a54f78e7b44882e715278adaafdd0d594009f8a8db213d8c93",
+    "bytes": 6165,
+    "sha256": "1b2f30ad2bc22677b7b4512d3c66cc6851ff6d5eba38addab3572ae29d692940",
     "classes": 1
   }
 }

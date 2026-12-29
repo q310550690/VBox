@@ -84,8 +84,6 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
                 'LiveLayout',
                 'HistoryLayout',
                 'FavoritesLayout',
-                'SettingsView',
-                'DownloadsView',
               ]"
             >
               <component :is="Component" />

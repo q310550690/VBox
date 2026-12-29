@@ -34,6 +34,8 @@ pub struct AddResult {
     pub subscriptions: Vec<Subscription>,
     pub enabled: Option<String>,
     pub loaded: Option<LoadedConfig>,
+    /// 首个订阅自动启用失败时的错误（订阅本身已保存，前端可提示并允许手动启用）
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, serde::Deserialize)]
@@ -503,24 +505,31 @@ pub async fn add_subscription(
     }
 
     let mut loaded = None;
+    let mut auto_enable_error = None;
     if store.enabled.is_none() {
         // 首个订阅：加载第一条线路（单配置即自身；合集取 urls[0]）
         let opts = state.load_options(false);
         let target = url.clone();
-        if let Ok(result) = run_blocking("订阅配置加载", move || {
+        match run_blocking("订阅配置加载", move || {
             wrap(load_config_with_options(&target, &opts))
         })
         .await
         {
-            store.enabled = Some(result.active_line.clone());
-            store.source = Some(result.source_url.clone());
-            *state
-                .loaded
-                .lock()
-                .map_err(|_| "配置状态锁损坏".to_string())? = Some(result.clone());
-            // 首个订阅生效：不等用户搜索，先在后台把 jar 备好。
-            kick_jvm_prepare(result.config.clone());
-            loaded = Some(result);
+            Ok(result) => {
+                store.enabled = Some(result.active_line.clone());
+                store.source = Some(result.source_url.clone());
+                *state
+                    .loaded
+                    .lock()
+                    .map_err(|_| "配置状态锁损坏".to_string())? = Some(result.clone());
+                // 首个订阅生效：不等用户搜索，先在后台把 jar 备好。
+                kick_jvm_prepare(result.config.clone());
+                loaded = Some(result);
+            }
+            Err(err) => {
+                // 订阅已保存但自动启用失败：返回错误给前端提示，用户可稍后在列表中手动启用
+                auto_enable_error = Some(err);
+            }
         }
     }
 
@@ -529,6 +538,7 @@ pub async fn add_subscription(
         subscriptions: store.subscriptions.clone(),
         enabled: store.enabled.clone(),
         loaded,
+        error: auto_enable_error,
     })
 }
 

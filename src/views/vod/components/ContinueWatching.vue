@@ -72,6 +72,7 @@ function percent(item: HistoryItem): number {
             :src="item.cover"
             :alt="item.name"
             loading="lazy"
+            decoding="async"
             @error="failedCovers[coverKey(item)] = true"
           />
           <span

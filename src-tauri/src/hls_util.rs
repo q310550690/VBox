@@ -497,7 +497,7 @@ fn run_ffmpeg(
         Err(err) => {
             let _ = std::fs::remove_file(&log_path);
             return Err(format!(
-                "未找到 ffmpeg（当前格式的离线保存需要）：{err}。请在「设置 → 外部工具 · FFmpeg」点「一键下载并集成」，或安装 ffmpeg / 指定可执行文件（也可设 VBOX_FFMPEG）"
+                "未找到 FFmpeg（当前格式的离线保存需要）：{err}。请在「设置 → 运行环境 → FFmpeg」下载安装，或安装 ffmpeg / 指定可执行文件（也可设 VBOX_FFMPEG）"
             ));
         }
     };

@@ -42,37 +42,66 @@ fn jar_origin(url: &str) -> Option<String> {
     Some(format!("{scheme}://{}", &rest[..host_end]))
 }
 
-/// 下载 jar 的网络请求，带两级回退：
-/// 1. 原样（沿用配置 UA/超时）；
-/// 2. 补 `Referer: <jar 源站 origin>` + `Accept: */*`（防盗链常见要求）；
+/// 下载 jar 的网络请求，带多级 UA / Referer 回退：
+/// 1. TVBox OkHttp UA + Accept（很多源站只对 okhttp 放行真实 jar，浏览器 UA 会跳落地页）；
+/// 2. 原客户端默认 UA + Referer + Accept（防盗链常见要求）；
 /// 3. 再换浏览器 UA（部分 CDN 对 okhttp UA 返回 403）。
-/// 只在 401/403/5xx 或网络错误时重试，404 等确定性错误直接返回。
+/// 只在 401/403/5xx、网络错误或返回 HTML 落地页时继续尝试；404 等确定性错误直接返回。
 fn fetch_jar(
     client: &reqwest::blocking::Client,
     spec: &JarSpec,
     site: &crate::model::Site,
 ) -> Result<reqwest::blocking::Response> {
-    use reqwest::header::{ACCEPT, REFERER, USER_AGENT};
+    use reqwest::header::{ACCEPT, CONTENT_TYPE, REFERER, USER_AGENT};
     // GitHub 国内代理模式：镜像 → 镜像 → 直连，每个候选内部保留 Referer/UA 重试。
     let candidates = crate::net::candidate_urls(&spec.url);
     let mut last: Option<CoreError> = None;
     for fetch_url in &candidates {
         let origin = jar_origin(fetch_url);
         for attempt in 0..3u8 {
-            let mut req = client.get(fetch_url);
-            if attempt >= 1 {
-                req = req.header(ACCEPT, "*/*");
-                if let Some(o) = &origin {
-                    req = req.header(REFERER, o.as_str());
+            let mut req = client.get(fetch_url).header(ACCEPT, "*/*");
+            match attempt {
+                0 => {
+                    req = req.header(USER_AGENT, crate::http::TVBOX_UA);
                 }
-            }
-            if attempt >= 2 {
-                req = req.header(USER_AGENT, JAR_BROWSER_UA);
+                1 => {
+                    if let Some(o) = &origin {
+                        req = req.header(REFERER, o.as_str());
+                    }
+                }
+                _ => {
+                    if let Some(o) = &origin {
+                        req = req.header(REFERER, o.as_str());
+                    }
+                    req = req.header(USER_AGENT, JAR_BROWSER_UA);
+                }
             }
             match req.send() {
                 Ok(resp) => {
                     let status = resp.status();
                     if status.is_success() {
+                        let content_type = resp
+                            .headers()
+                            .get(CONTENT_TYPE)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        if content_type.contains("text/html") {
+                            last = Some(
+                                jar_error(
+                                    ErrorClass::JarFetch,
+                                    site,
+                                    spec,
+                                    format!("下载 jar 返回 HTML 网页而非 jar: {}", spec.url),
+                                )
+                                .into_core(),
+                            );
+                            if attempt >= 2 {
+                                break;
+                            }
+                            tracing::warn!(jar = %spec.url, %status, "jar 返回 HTML 落地页，切换 UA/Referer 重试");
+                            continue;
+                        }
                         return Ok(resp);
                     }
                     let err = jar_error(

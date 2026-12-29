@@ -1,13 +1,16 @@
 <!-- 设置页 · FFmpeg：随应用集成 / 一键下载 / 手动指定；SAMPLE-AES/分离音轨/DASH 兜底保存依赖它 -->
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import SolarIcon from '@/components/SolarIcon.vue'
 import HintBar from '@/components/HintBar.vue'
 import * as api from '@/api'
 import { useUiStore } from '@/store/ui'
-import type { FfmpegProvisionProgress, FfmpegStatus } from '@/types'
+import { useRuntimeStore } from '@/store/runtime'
+import type { FfmpegStatus } from '@/types'
 
 const ui = useUiStore()
+const runtimeStore = useRuntimeStore()
+const emit = defineEmits<{ changed: [] }>()
 
 /**
  * Windows 扩展长度路径前缀（`\\?\`）只对 Win32 API 有意义，展示给用户时还原成普通路径：
@@ -26,12 +29,11 @@ const pathInput = ref('')
 const loading = ref(false)
 const saving = ref(false)
 const picking = ref(false)
-const provisioning = ref(false)
-const progress = ref<FfmpegProvisionProgress | null>(null)
 const error = ref('')
 
-/** 订阅下载进度（设置页卸载时取消） */
-let unlistenProgress: (() => void) | null = null
+const runtimeItem = computed(() => runtimeStore.itemOf('ffmpeg'))
+const provisioning = computed(() => runtimeStore.isProvisioning('ffmpeg'))
+const progress = computed(() => runtimeStore.progress.ffmpeg ?? null)
 
 /** 状态文案（与 Node 分区保持一致） */
 const statusText = computed(() => {
@@ -70,15 +72,18 @@ const percent = computed(() => {
   return Math.min(99, Math.round((value.downloaded / value.total) * 100))
 })
 
+async function syncStatus() {
+  const next = await api.ffmpegStatus()
+  status.value = next
+  pathInput.value = prettyPath(next.path)
+}
+
 async function load() {
   if (api.demoMode || loading.value) return
   loading.value = true
   error.value = ''
   try {
-    const next = await api.ffmpegStatus()
-    status.value = next
-    pathInput.value = prettyPath(next.path)
-    provisioning.value = next.provisioning
+    await Promise.all([syncStatus(), runtimeStore.load()])
   } catch (e) {
     error.value = api.formatError(e)
   } finally {
@@ -101,6 +106,7 @@ async function save() {
       next.available ? 'FFmpeg 已保存并可用' : `已保存，但未检测到可用 FFmpeg：${next.error || '未知原因'}`,
       next.available ? 'success' : 'warning',
     )
+    emit('changed')
   } catch (e) {
     error.value = api.formatError(e)
     ui.notify('保存失败：' + error.value, 'error')
@@ -109,7 +115,7 @@ async function save() {
   }
 }
 
-/** 恢复自动（已下载集成 → 随包集成 → VBOX_FFMPEG → PATH） */
+/** 恢复自动（VBOX_FFMPEG → 随包集成 → 在线安装副本 → PATH） */
 async function resetAuto() {
   pathInput.value = ''
   await save()
@@ -136,29 +142,27 @@ async function pick() {
   }
 }
 
-/** 一键下载并集成：不需要用户自己装 FFmpeg */
+/** 一键下载并安装：走统一运行时管理，安装后无需重启 */
 async function provision() {
   if (api.demoMode) {
     ui.notify('浏览器预览模式无法下载 FFmpeg（需桌面端）', 'info')
     return
   }
   if (provisioning.value) return
-  provisioning.value = true
   error.value = ''
-  progress.value = null
   try {
-    const next = await api.ffmpegProvision()
+    await runtimeStore.install('ffmpeg')
+    const next = await api.ffmpegStatus()
     status.value = next
     pathInput.value = prettyPath(next.path)
     ui.notify(
       next.available ? 'FFmpeg 已集成，无需再手动安装' : `下载完成但仍不可用：${next.error || '未知原因'}`,
       next.available ? 'success' : 'warning',
     )
+    emit('changed')
   } catch (e) {
     error.value = api.formatError(e)
-    ui.notify('集成失败：' + error.value, 'error')
-  } finally {
-    provisioning.value = false
+    ui.notify('安装失败：' + error.value, 'error')
   }
 }
 
@@ -167,10 +171,7 @@ async function refresh() {
   loading.value = true
   error.value = ''
   try {
-    const next = await api.ffmpegStatus()
-    status.value = next
-    pathInput.value = prettyPath(next.path)
-    provisioning.value = next.provisioning
+    await Promise.all([syncStatus(), runtimeStore.load()])
   } catch (e) {
     error.value = api.formatError(e)
   } finally {
@@ -187,22 +188,8 @@ async function openDownload() {
   }
 }
 
-onMounted(async () => {
-  unlistenProgress = await api.onFfmpegProvision((payload) => {
-    progress.value = payload
-    if (payload.phase === 'error') {
-      error.value = payload.message
-      provisioning.value = false
-    } else if (payload.phase === 'done') {
-      provisioning.value = false
-    }
-  })
-  await load()
-})
-
-onUnmounted(() => {
-  unlistenProgress?.()
-  unlistenProgress = null
+onMounted(() => {
+  void load()
 })
 </script>
 
@@ -212,7 +199,7 @@ onUnmounted(() => {
       <h2 id="settings-ffmpeg" class="section-title">FFmpeg</h2>
       <p class="section-desc">
         SAMPLE-AES 解密、分离音轨合并、DASH / MP4 兜底保存依赖 FFmpeg；普通播放与明文、AES-128 HLS 不需要。
-        VBox 已尽量「自带」：正式安装包内置一份，缺失时可在下方一键下载集成，无需自己安装。
+        VBox 完整版已内置一份；极简版缺失时可点击「下载并安装」，无需自己安装。
       </p>
     </header>
 
@@ -240,14 +227,14 @@ onUnmounted(() => {
       </div>
       <div class="status-actions">
         <el-button
-          v-if="status && !status.available && status.canProvision"
+          v-if="status && !status.available && runtimeItem?.canInstall"
           type="primary"
           :loading="provisioning"
-          :disabled="api.demoMode"
+          :disabled="provisioning || api.demoMode"
           @click="provision"
         >
           <template #icon><SolarIcon name="download" /></template>
-          {{ provisioning ? '正在集成…' : '一键下载并集成' }}
+          {{ provisioning ? '正在下载…' : '下载并安装' }}
         </el-button>
         <el-button text :loading="loading" :disabled="api.demoMode" @click="refresh">
           <template #icon><SolarIcon name="refresh" /></template>
@@ -256,7 +243,7 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <div v-if="provisioning || progress" class="provision-box">
+    <div v-if="provisioning || progress?.phase === 'error'" class="provision-box">
       <el-progress
         :percentage="percent"
         :status="progress?.phase === 'error' ? 'exception' : undefined"
@@ -292,12 +279,11 @@ onUnmounted(() => {
       <p class="guide-title">补齐 FFmpeg（任选一种）：</p>
       <ul class="guide-list">
         <li>
-          点上方<strong>「一键下载并集成」</strong>：VBox 自动下载固定版本并做 SHA-256 校验，
+          点上方<strong>「下载并安装」</strong>：VBox 自动下载固定版本并做 SHA-256 校验，
           只需一次（约 112 MB）
         </li>
         <li>
-          安装包自带的版本不可用/被删了：重新运行安装包，或执行
-          <code>npm run fetch:ffmpeg</code> 后重新打包
+          安装包自带的版本不可用/被删了：重新运行安装包，或在上方重新下载
         </li>
         <li>
           已有自己的 ffmpeg：Windows 可用 <code>winget install Gyan.FFmpeg</code> /

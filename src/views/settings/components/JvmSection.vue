@@ -8,6 +8,7 @@ import { useUiStore } from '@/store/ui'
 import type { JvmConvertSnapshot, JvmStatus, TelemetryStatus } from '@/types'
 
 const ui = useUiStore()
+const emit = defineEmits<{ changed: [] }>()
 
 const status = ref<JvmStatus | null>(null)
 const convert = ref<JvmConvertSnapshot | null>(null)
@@ -32,7 +33,7 @@ const modeText = computed(() => {
 
 const statusText = computed(() => {
   if (!status.value) return '未检测'
-  return status.value.available ? '运行时就绪' : '未找到 JRE / 兼容层（缺 fetch:jre 或 build:jvm 产物）'
+  return status.value.available ? '运行时就绪' : '未找到 JRE / 兼容层（可在上方下载安装）'
 })
 
 const missing = computed(() => status.value?.missingClasses ?? [])
@@ -193,7 +194,7 @@ onUnmounted(() => {
         </span>
         <span v-if="status?.cacheDir" class="status-label">转换缓存：{{ status.cacheDir }}</span>
       </div>
-      <el-button text :loading="loading" @click="load">
+      <el-button text :loading="loading" @click="load().then(() => emit('changed'))">
         <template #icon><SolarIcon name="refresh" /></template>
         刷新状态
       </el-button>

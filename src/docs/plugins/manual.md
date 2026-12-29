@@ -1,8 +1,8 @@
 # VBox 插件开发手册
 
-本手册按「从零到上架」的顺序讲解如何写一个 VBox 应用型插件。接口语义以《VBox 应用型插件规范 v1.1》为准，类型声明见 `vbox-api.d.ts`（当前宿主 SDK 1.9.0）。
+本手册按「从零到上架」的顺序讲解如何写一个 VBox 应用型插件。接口语义以《VBox 应用型插件规范 v1.1》为准，类型声明见 `vbox-api.d.ts`（当前宿主 SDK 1.12.0）。
 
-> 状态：插件管理、运行时（沙箱 iframe 与 `window.vbox` 注入）、内嵌播放（`player.embed` / `player.surface`）、宿主控制条（`player.controls`）、字幕/音轨轨道（`player.tracks`）、弹幕（`danmaku`）、统一文件选择（`files.pick`）、图片批量预取（`media.prefetch`）、受控视频预览流（`media.stream`）、登录（`auth.login`）、会话滤镜（`filters`）、收藏与历史（`history` / `favorites`）、系统时钟（`system.clock`）、SDK UI Kit（`ui.kit`）与开发者模式均已实现。调用能力前先用 `vbox.supports()` 检测，并为不支持的情况准备降级界面。
+> 状态：插件管理、运行时（沙箱 iframe 与 `window.vbox` 注入）、内嵌播放（`player.embed` / `player.surface`）、宿主控制条（`player.controls`）、字幕/音轨轨道（`player.tracks`）、插件播放缓存（`player.cache`，SDK 1.12.0）、弹幕（`danmaku`）、统一文件选择（`files.pick`）、图片批量预取（`media.prefetch`）、受控视频预览流（`media.stream`）、登录（`auth.login`）、会话滤镜（`filters`）、收藏与历史（`history` / `favorites`）、系统时钟（`system.clock`）、SDK UI Kit（`ui.kit`）与开发者模式均已实现。调用能力前先用 `vbox.supports()` 检测，并为不支持的情况准备降级界面。
 
 完整可运行示例位于 `VBox-plugins` 仓库的 `plugins/vbox-hello/`：它演示网络、媒体、播放、下载、滤镜、存储与开发者模式的常用用法及降级处理，并通过 `player.embed` 与宿主 libmpv 演示竖屏视频流的上下滑动切换；既可以通过开发者模式直接打开目录调试，也可以使用 `vbox-hello` 插件包安装运行。
 
@@ -247,7 +247,7 @@ grid.appendChild(
 ```
 
 - 公开类名：`vbox-card`、`vbox-panel`（`--inset`）、`vbox-tag`、`vbox-toolbar`（`__sep` 为胶囊内竖线分隔）、`vbox-icon-btn`、`vbox-segmented`（`--inset` / `--wrap` / `.is-scrollable`，配合 `vbox-segmented__viewport`、`vbox-segmented__item` / `.is-active` / `.is-muted`、`vbox-segmented__count` / `--alert`）、`vbox-page-scroll`（`--fill`）、`vbox-page-fixed`（固定分割整屏：统一 `padding: var(--space-4)` / `gap: var(--space-4)`，搭配 `vbox-page-scroll` 时禁用外层滚动，顶部导航与下方内容区固定在一屏内）、`vbox-page-content`（滚动页内容壳，同 `padding` / `gap`）、`vbox-page-body`（顶部导航下方主体区，撑满剩余高度）、`vbox-page-head`（`is-sticky` / `is-wrap`，配合 `__lead` / `__tools`）、`vbox-page-header`（`__back` / `__back--titled` / `__back-sep` / `__title` / `__name` / `__sep` / `__meta` / `__spacer` / `__tools`，与 VBox 点播详情页一致的浮动胶囊顶部：无标题为 40px 圆形返回胶囊，有标题时用 `__back--titled` 把返回箭头、`__back-sep` 竖线与标题合并进同一胶囊，右侧为工具胶囊）、`vbox-poster-grid`、`vbox-poster-card` 及其 BEM 元素（`__cover` / `__img` / `__fallback` / `__badge` / `__actions` / `__action` / `__progress` / `__progress-fill` / `__meta` / `__title` / `__line` / `__line--desc`）、`vbox-poster-skeleton`（`__cover` / `__line` / `__line--short`）、`vbox-skeleton`。样式完全由 token 驱动，自动适配亮/暗主题；`.vbox-toolbar` 内的 `.vbox-icon-btn` 自动使用 32px 紧凑样式。
-- `vbox.ui.kitVersion` 返回 UI Kit 版本（当前 `1.2.0`，新增视频插件共享评论抽屉 / 选集面板 `.vbox-video-*` 样式）；`vbox.supports('ui.kit')` 用于检测宿主是否支持。
+- `vbox.ui.kitVersion` 返回 UI Kit 版本（当前 `1.3.0`，`1.2.0` 新增视频插件共享评论抽屉 / 选集面板 `.vbox-video-*` 样式，`1.3.0` 新增评论回复列表样式 `.vbox-video-comment-replies` / `.vbox-video-comment-reply*`）；`vbox.supports('ui.kit')` 用于检测宿主是否支持。使用 `@vbox/ui-kit` 的 `VideoCommentDrawer` 时，传入 `loadReplies(comment, cursor)` 与 `submitReply(comment, text, replyTo)` 即可展开、分页加载和发表评论回复；评论数据可携带 `replyCount` / `parentId`。
 - 视频插件图标统一使用 `@vbox/ui-kit` 的 `AppIcon`：普通态 `weight="linear"`，选中 / 开启态 `weight="line-duotone"`（已点赞、收藏、追更、预约、关注、当前评论/弹幕 Tab、开启弹幕等）；选中色沿用各控件原有主题色，不额外覆盖 `--solar-secondary-opacity`（保持 Solar 默认值）。
 
 ## 4. 开发期预览与 mock
@@ -264,7 +264,7 @@ export function installDevMock() {
       id: 'com.example.douyin',
       name: '抖音',
       version: '1.0.0',
-      sdkVersion: '1.9.0',
+      sdkVersion: '1.12.0',
       hostVersion: '0.0.0-dev',
       isDev: true,
       windowKind: 'main',
@@ -337,7 +337,7 @@ export function installDevMock() {
 
 - 浏览器 mock 的 `fetch` 受 CORS 限制，只适合本机或允许 CORS 的测试接口；真实 VBox 里由宿主代发请求，没有 CORS 问题，但受 `net` 白名单限制。
 - mock 不需要模拟全部 API，只模拟当前页面用到的部分即可；用 `Object.assign` 或 `as any` 写都行。
-- 开发者模式：在「设置 → 插件 → 开发者模式」中添加包含 `plugin.json` 的目录（例如 `VBox-plugins` 仓库的 `plugins/vbox-hello/`）；支持一次选择或粘贴多个目录批量登记，可同时登记多个开发插件。登记信息会持久化到 `<app_data_dir>/extensions.json`，重启 VBox 后自动恢复。推荐同时填写 Vite dev server 地址（如 `http://localhost:5173`，仅支持 `http://localhost` / `http://127.0.0.1`），也可以写在 `plugin.json` 的 `dev.url` 中；填写后 VBox 会从 dev server 加载入口页面并保留 Vite HMR，修改源码无需 build。留空时则加载目录中的 `dist/` 构建产物。一次添加多个目录时需留空 dev server 地址，添加后可在列表中为每个插件分别设置。
+- 开发者模式：点击侧栏「插件」标题右侧的 + 打开插件中心，在左侧「开发者模式」中添加包含 `plugin.json` 的目录（例如 `VBox-plugins` 仓库的 `plugins/vbox-hello/`）；支持一次选择或粘贴多个目录批量登记，可同时登记多个开发插件。登记信息会持久化到 `<app_data_dir>/extensions.json`，重启 VBox 后自动恢复。推荐同时填写 Vite dev server 地址（如 `http://localhost:5173`，仅支持 `http://localhost` / `http://127.0.0.1`），也可以写在 `plugin.json` 的 `dev.url` 中；填写后 VBox 会从 dev server 加载入口页面并保留 Vite HMR，修改源码无需 build。留空时则加载目录中的 `dist/` 构建产物。一次添加多个目录时需留空 dev server 地址，添加后可在列表中为每个插件分别设置。
 - 修改 `plugin.json` 或目录模式下的入口文件后，VBox 会自动刷新清单并重载当前插件页，也可以手动点击「刷新清单」；插件页在开发服务器变化或清单变更后会自动重新载入。开发插件的 `vbox.app.isDev` 为 `true`，权限同样以清单为准；开发插件的 `vbox.storage` 数据隔离在 `<app_data_dir>/extensions-dev-data/<dev key>/`，不会污染同 id 的正式安装插件。
 
 ## 5. 网络：`vbox.net` 与 `vbox.media.image`
@@ -499,7 +499,7 @@ if (vbox.supports('player.embed')) {
 - **元素就是播放画面**：占位元素本身不渲染视频像素，不要在里面放 `<video>`，也不要给元素或页面根节点设置不透明背景。它的背景保持透明，mpv 画面才露得出来。
 - **几何自动跟随，滚动时冻结**：SDK 在句柄存活期间逐帧测量元素的 `getBoundingClientRect()` 并上报宿主；窗口缩放和 CSS 动画时画面会跟着元素走。页面滚动或拖拽开始时，宿主会把当前视频抓成一帧静态画面铺在视频区，并暂时隐藏原生 mpv 窗口；滚动停止后再恢复原生画面并校正矩形，避免拖动时视频层错位或露底。宿主会把矩形限制在 iframe 可见区域内，元素完全移出视口或尺寸为 0 时画面隐藏。
 - **单实例全局播放**：整个 VBox 同一时间只有一路原生 mpv。再次调用 `player.play()` 会接管当前播放；切换卡片时建议先 `await handle.stop()` 再播新卡片，或用旧的 `handle.stop()` 后创建新句柄（当前 `play` 句柄没有 `setSource`）。
-- **控制与事件**：返回的仍是 `VBoxPlaybackHandle`，`play/pause/toggle/seek/setVolume/setMuted/stop` 和 `state/progress/ended/error` 事件都可用；`muted`、`volume` 会在起播后生效。
+- **控制与事件**：返回的仍是 `VBoxPlaybackHandle`，`play/pause/toggle/seek/setVolume/setMuted/setRate/stop` 和 `state/progress/ended/error` 事件都可用；`muted`、`volume`、`rate` 会在起播后生效。
 - **自管理可见性**：内嵌模式不会替你做 `autoPause`。上下滑动时由插件监听 `IntersectionObserver` 或滚动停稳，决定暂停旧卡片、停止旧句柄并播放新卡片。信息流推荐 `muted: true`，用户点击后 `handle.setMuted(false)`。
 - **元素尺寸**：内嵌模式始终按比例完整显示；`fit: 'cover'` 裁剪、`setSource()` 换片源、`setFit()` 与 `autoPause` 请使用下面的 `player.surface` 表面 API。
 - **与覆盖层互斥**：覆盖层和嵌入画面共享同一个全局播放器；打开任一方都会停止另一方。关闭视频流或离开插件页时记得 `stop()`。
@@ -570,6 +570,7 @@ if (vbox.supports('player.controls')) {
 - 先检测 `vbox.supports('player.controls')`；缺失时退回覆盖层播放以保留宿主原版控件。打开自己的抽屉/弹层时调用 `controls.setHidden(true)`，关闭后恢复；`controls.destroy()` 或页面卸载会移除控制条并清理会话滤镜。
 - 启用 `enhance` 按钮需要 `filters` 权限；按钮只能取 `vbox-api.d.ts` 中的 `VBoxPlayerControlButton` 列表（含 `mini-progress`）。
 - 章节进度条与高能进度条（SDK 1.9.0）：`chapters`（最多 200 项，`startSec` 必填，`endSec` / `title` 可选）在进度条上渲染章节起点刻度，悬停提示显示章节名与时间；`highlightPoints`（最多 600 项，`value` 0-1）在进度条上方绘制热度曲线并在悬停时显示高能百分比。通过 `controls.update({ chapters, highlightPoints })` 整体替换，传 `[]` 清除；旧宿主会忽略未知字段，可直接传入但建议用 `vbox.supports('player.controls')` 检测能力并准备降级。
+- 播放倍速（SDK 1.10.0）：`vbox.player.play(source, { rate })` 与 `vbox.player.mount(element, source, { rate })` 支持 `rate`（0.25–4，默认 1），`handle.setRate(rate)` 可随时调整；宿主控制条点击倍速后执行并派发 `rate` action（`value` 为裁剪后的倍速），插件监听后只同步本地偏好即可，不需要再次调用 `setRate`。旧宿主会忽略 `options.rate`，`setRate` 方法可能不存在，调用前检查类型。
 
 ### 6.5 表面 API（`player.surface`，已实现）
 
@@ -653,6 +654,32 @@ if (vbox.supports('system.clock')) {
 
 - `clock()` 返回 `{ epochMs, time, utcOffsetMinutes, timeZone }`：宿主当前 UTC 毫秒时间戳、宿主本地 `HH:mm:ss`、相对 UTC 的分钟偏移（东为正）和 IANA 时区名（未知为空串）。
 - 纯本地读取，无权限要求；调用前用 `vbox.supports('system.clock')` 检测。旧宿主可降级为浏览器本地 `new Date()` 格式化。
+
+### 6.5.4 插件播放缓存（`vbox.player.cache`，SDK 1.12.0，需 `player` 权限）
+
+用于缓存剧集详情、解析结果、短期播放地址等可重新获取的数据，独立落盘、不占 `vbox.storage` 配额：
+
+```ts
+if (vbox.supports('player.cache')) {
+  await vbox.player.cache.set('detail:123', detail, { ttlSec: 7 * 86400 })
+  const hit = await vbox.player.cache.get<typeof detail>('detail:123')
+  if (hit) renderDetail(hit.value) // hit 还带 savedAt / expiresAt（Unix 毫秒）
+
+  await vbox.player.cache.set('play:123|sid-1|HD', playback, {
+    ttlSec: 7 * 86400,
+    expiresAt: playback.expiresAt, // 与 now + ttlSec 取较早值
+  })
+  const keys = await vbox.player.cache.keys()
+  await vbox.player.cache.remove('detail:123')
+  await vbox.player.cache.clear()
+} else {
+  // 旧宿主退化为 vbox.storage，自行控制条目数与 TTL
+}
+```
+
+- 键 1–128 字符（禁止控制字符）；值必须是 JSON 兼容值；单值序列化后 ≤ 1 MB；总容量 ≤ 8 MB / 256 条，超限按 `savedAt` 淘汰最旧条目。`ttlSec` 默认 86400 秒，超出 60–604800 会夹到范围；`expiresAt` 为绝对毫秒时间戳，实际过期时间取二者较早值，已过期不会写入。
+- `get()` 对不存在或已过期条目返回 `null`；`keys()` 只返回未过期键。缓存不加密，不要存 Cookie、账号密码等长期凭据；播放地址过期/失败时仍需失效并重新解析。
+- 旧宿主没有 `vbox.player.cache`，调用前用 `vbox.supports('player.cache')` 判断；宿主会按插件隔离缓存文件，卸载插件时随插件数据清除。
 
 ### 6.6 弹幕叠加层（`vbox.danmaku`，已实现）
 
@@ -841,7 +868,7 @@ sha256sum douyin-1.0.0.vboxpkg
 
 ### 11.2 本地导入
 
-在 VBox 的插件管理中选择 `.vboxpkg`，核对安装确认页上的插件名、版本、作者、权限和白名单主机，然后确认。安装失败会显示具体校验原因。
+在插件中心（侧栏「插件」标题右侧 +）点击「本地安装」选择 `.vboxpkg`，核对安装确认页上的插件名、版本、作者、权限和白名单主机，然后确认。安装失败会显示具体校验原因；首次安装完成后插件会默认加入左侧边栏，卡片按钮变为「打开」。
 
 ### 11.3 发布到插件仓库
 
@@ -855,6 +882,7 @@ sha256sum douyin-1.0.0.vboxpkg
       "id": "com.example.douyin",
       "name": "抖音",
       "summary": "在 VBox 中刷抖音",
+      "categories": ["影音娱乐"],
       "icon": "https://cdn.example.com/douyin.png",
       "homepage": "https://github.com/example/vbox-douyin",
       "versions": [
@@ -874,6 +902,7 @@ sha256sum douyin-1.0.0.vboxpkg
 }
 ```
 
+- `categories` 用于插件中心的分类筛选（最多 6 项，每项 1–24 个字符）；省略时前端按名称/简介回退分类。
 - 索引中的权限与白名单只用于安装前预览，最终以包内 `plugin.json` 为准。
 - `sha256` 在仓库安装中必填；宿主校验失败会拒绝安装。
 - 用户把仓库地址添加到 VBox 后即可浏览和安装；仓库必须是 HTTPS。

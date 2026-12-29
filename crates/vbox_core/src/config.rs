@@ -312,10 +312,52 @@ fn fetch_and_decode(
     })
 }
 
+fn looks_like_html(text: &str) -> bool {
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    let head: String = trimmed.chars().take(256).collect::<String>().to_ascii_lowercase();
+    head.starts_with("<!doctype html")
+        || head.starts_with("<html")
+        || head.starts_with("<head")
+        || head.starts_with("<body")
+        || head.starts_with("<script")
+}
+
 fn fetch_http(url: &str) -> Result<String> {
-    let rules = Rules::default();
-    let client = http::client_for(&rules)?;
-    http::get_text(&client, url, &Default::default(), rules.retry)
+    // 第一优先使用 TVBox 的 OkHttp UA：大量第三方订阅/蜘蛛地址按 UA 分流，
+    // 桌面浏览器 UA 容易被跳到 Link3/落地页；返回 HTML 或失败时再用浏览器 UA 兜底。
+    let browser_ua = Rules::default().ua;
+    let mut uas = vec![crate::http::TVBOX_UA.to_string()];
+    if browser_ua != crate::http::TVBOX_UA {
+        uas.push(browser_ua);
+    }
+    let mut last_err: Option<CoreError> = None;
+    for (index, ua) in uas.into_iter().enumerate() {
+        let mut rules = Rules::default();
+        rules.ua = ua;
+        if index > 0 {
+            rules.retry = rules.retry.min(1);
+        }
+        let client = match http::client_for(&rules) {
+            Ok(client) => client,
+            Err(err) => {
+                last_err = Some(err);
+                continue;
+            }
+        };
+        match http::get_text(&client, url, &Default::default(), rules.retry) {
+            Ok(body) => {
+                if looks_like_html(&body) {
+                    last_err = Some(CoreError::Config(format!(
+                        "订阅地址返回的是 HTML 网页，不是配置 JSON（链接可能已失效或需要 TVBox 请求头）: {url}"
+                    )));
+                    continue;
+                }
+                return Ok(body);
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| CoreError::Config(format!("HTTP 拉取失败: {url}"))))
 }
 
 fn read_text_file(path: &Path) -> Result<String> {
@@ -582,5 +624,13 @@ mod tests {
         let inspection = inspect_config(json, &opts()).unwrap();
         assert_eq!(inspection.kind, ConfigKind::Single);
         assert_eq!(inspection.lines.len(), 1);
+    }
+
+    #[test]
+    fn detects_html_landing_pages() {
+        assert!(looks_like_html("<!DOCTYPE html><html><body>Link3</body></html>"));
+        assert!(looks_like_html("\u{feff}  <html lang=\"\"><head></head></html>"));
+        assert!(!looks_like_html(r#"{"sites":[{"key":"a","type":1,"api":"http://x"}]}"#));
+        assert!(!looks_like_html("W3sibmFtZSI6ICJhIn0="));
     }
 }

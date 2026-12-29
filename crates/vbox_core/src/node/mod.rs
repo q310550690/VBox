@@ -186,7 +186,7 @@ fn detect_node() -> std::result::Result<NodeCmd, String> {
         }
     }
     Err(format!(
-        "未找到可用的 Node.js（drpy 需要 Node 18+；可用设置页或 VBOX_NODE 指定路径）。已尝试: {}",
+        "未找到可用的 Node.js（drpy 需要 Node 18+；请在「设置 → 运行环境」下载运行时，或用 VBOX_NODE / 设置页指定路径）。已尝试: {}",
         tried.join("；")
     ))
 }

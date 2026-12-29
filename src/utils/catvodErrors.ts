@@ -114,7 +114,7 @@ export const CATVOD_ERROR_COPY: Record<string, CatvodErrorCopy> = {
   },
   'catvod.host.unavailable': {
     title: 'JVM 运行时未就绪',
-    action: '运行 npm run build:jvm 与 npm run fetch:jre 后重启应用',
+    action: '前往「设置 → 运行环境」下载 JRE 运行时',
     retryable: false,
   },
   'catvod.net.http': {

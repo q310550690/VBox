@@ -95,12 +95,19 @@ if ((Test-Installed) -and -not $Force) {
 $onCi = ($env:CI -eq 'true') -or ($env:GITHUB_ACTIONS -eq 'true')
 $tuna = "https://mirrors.tuna.tsinghua.edu.cn/Adoptium/17/jre/x64/windows/$Asset"
 $direct = "https://github.com/adoptium/temurin17-binaries/releases/download/jdk-$([uri]::EscapeDataString($Version))/$Asset"
+$directProxy = "https://gh-proxy.com/$direct"
+$directProxy2 = "https://gh-proxy.org/$direct"
+$directProxy3 = "https://ghproxy.net/$direct"
 $api = "https://api.adoptium.net/v3/binary/version/jdk-$([uri]::EscapeDataString($Version))/windows/x64/jre/hotspot/normal/eclipse"
 if (-not [string]::IsNullOrWhiteSpace($Url)) {
     $candidates = @($Url)
 } else {
-    # 国内先走清华 TUNA 镜像（实测 4~10 MB/s）；CI 直连 release 资源，API 兜底
-    if ($onCi) { $candidates = @($direct, $api, $tuna) } else { $candidates = @($tuna, $api, $direct) }
+    # 国内优先 GH 代理候选；CI 直连 release 资源，API 兜底
+    if ($onCi) {
+        $candidates = @($direct, $directProxy, $directProxy2, $directProxy3, $api, $tuna)
+    } else {
+        $candidates = @($directProxy, $directProxy2, $directProxy3, $api, $direct)
+    }
 }
 
 $zip = Join-Path $cache "jre-$($Version.Replace('+', '_'))-win-x64.zip"

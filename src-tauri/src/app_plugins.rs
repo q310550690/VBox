@@ -24,7 +24,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use url::Url;
 
-pub const SDK_VERSION: &str = "1.9.0";
+pub const SDK_VERSION: &str = "1.12.0";
 
 const ROOT_NAME: &str = "extensions";
 const DATA_ROOT_NAME: &str = "extensions-data";
@@ -54,6 +54,8 @@ const MAX_CUSTOM_REPOS: usize = 5;
 const REPO_CONNECT_TIMEOUT_SECS: u64 = 10;
 const REPO_TIMEOUT_SECS: u64 = 20;
 const MAX_REPO_SUMMARY_CHARS: usize = 300;
+const MAX_REPO_CATEGORIES: usize = 6;
+const MAX_REPO_CATEGORY_CHARS: usize = 24;
 const MAX_REPO_URL_CHARS: usize = 2048;
 
 const PERMISSIONS: &[&str] = &["net", "media", "player", "download", "filters", "storage", "auth", "files", "library"];
@@ -310,6 +312,9 @@ pub struct ExtRepoPluginInfo {
     update_available: bool,
     /// 仓库索引声明为隐藏条目：不在插件市场列表展示，但仍参与更新检测与下载安装。
     hidden: bool,
+    /// 插件分类标签（用于插件中心分类筛选，可省略）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    categories: Vec<String>,
     /// 所属仓库索引地址。
     source: String,
     official: bool,
@@ -349,6 +354,8 @@ struct RepoPluginRaw {
     name: String,
     #[serde(default)]
     summary: String,
+    #[serde(default)]
+    categories: Vec<String>,
     #[serde(default)]
     icon: Option<String>,
     #[serde(default)]
@@ -393,6 +400,7 @@ struct RepoPluginCatalog {
     id: String,
     name: String,
     summary: String,
+    categories: Vec<String>,
     icon: Option<String>,
     order: i64,
     homepage: Option<String>,
@@ -1058,6 +1066,15 @@ const DEV_KEY_PREFIX: &str = "dev-";
 const MAX_STORAGE_BYTES: usize = 1024 * 1024;
 const MAX_STORAGE_KEYS: usize = 200;
 const MAX_STORAGE_KEY_CHARS: usize = 128;
+const CACHE_FILE_NAME: &str = "playback-cache.json";
+const CACHE_FILE_VERSION: u32 = 1;
+const MAX_CACHE_ENTRY_BYTES: usize = 1024 * 1024;
+const MAX_CACHE_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CACHE_ENTRIES: usize = 256;
+const MAX_CACHE_KEY_CHARS: usize = 128;
+const DEFAULT_CACHE_TTL_SEC: f64 = 86_400.0;
+const MIN_CACHE_TTL_SEC: f64 = 60.0;
+const MAX_CACHE_TTL_SEC: f64 = 604_800.0;
 const MAX_NET_BODY_BYTES: usize = 10 * 1024 * 1024;
 const MAX_NET_REDIRECTS: usize = 5;
 const SDK_SOURCE: &str = include_str!("plugin_sdk.js");
@@ -1448,6 +1465,7 @@ pub struct ExtRuntime {
     dev: Mutex<HashMap<String, DevPlugin>>,
     dev_host_base: Mutex<Option<String>>,
     storage_lock: Mutex<()>,
+    playback_cache_lock: Mutex<()>,
     /// Cookie 容器根目录（正式 / 开发），由 ExtStore 在创建时注入。
     cookie_root: Mutex<Option<PathBuf>>,
     dev_cookie_root: Mutex<Option<PathBuf>>,
@@ -1465,6 +1483,7 @@ impl ExtRuntime {
             dev: Mutex::new(HashMap::new()),
             dev_host_base: Mutex::new(None),
             storage_lock: Mutex::new(()),
+            playback_cache_lock: Mutex::new(()),
             cookie_root: Mutex::new(None),
             dev_cookie_root: Mutex::new(None),
             media_cache_root: Mutex::new(None),
@@ -2644,6 +2663,169 @@ fn write_storage_file(path: &Path, data: &HashMap<String, Value>) -> Result<(), 
     }
 }
 
+/* ---------------- 插件播放缓存（player.cache） ---------------- */
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExtCacheEntry {
+    value: Value,
+    saved_at: u64,
+    expires_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ExtCacheFile {
+    version: u32,
+    entries: HashMap<String, ExtCacheEntry>,
+}
+
+impl Default for ExtCacheFile {
+    fn default() -> Self {
+        Self {
+            version: CACHE_FILE_VERSION,
+            entries: HashMap::new(),
+        }
+    }
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
+fn validate_cache_key(key: &str) -> Result<(), String> {
+    if key.is_empty() {
+        return Err(coded_error("E_INVALID_ARGUMENT", "缓存键不能为空"));
+    }
+    if key.chars().count() > MAX_CACHE_KEY_CHARS {
+        return Err(coded_error(
+            "E_INVALID_ARGUMENT",
+            format!("缓存键最多 {MAX_CACHE_KEY_CHARS} 个字符"),
+        ));
+    }
+    if key.chars().any(|c| c.is_control()) {
+        return Err(coded_error("E_INVALID_ARGUMENT", "缓存键不能包含控制字符"));
+    }
+    Ok(())
+}
+
+fn read_cache_file(path: &Path) -> ExtCacheFile {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return ExtCacheFile::default(),
+        Err(_) => return ExtCacheFile::default(),
+    };
+    if bytes.len() > MAX_CACHE_TOTAL_BYTES {
+        return ExtCacheFile::default();
+    }
+    match serde_json::from_slice::<ExtCacheFile>(&bytes) {
+        Ok(mut file) if file.version == CACHE_FILE_VERSION => {
+            file.entries.retain(|key, entry| {
+                validate_cache_key(key).is_ok()
+                    && entry.saved_at > 0
+                    && entry.expires_at > entry.saved_at
+            });
+            file
+        }
+        _ => ExtCacheFile::default(),
+    }
+}
+
+fn write_cache_file(path: &Path, file: &ExtCacheFile) -> Result<(), String> {
+    let text = serde_json::to_string(file)
+        .map_err(|err| coded_error("E_INTERNAL", format!("序列化播放缓存失败: {err}")))?;
+    if text.len() > MAX_CACHE_TOTAL_BYTES {
+        return Err(coded_error("E_STORAGE_QUOTA", "播放缓存超过 8 MB 上限"));
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| coded_error("E_INTERNAL", format!("创建插件数据目录失败: {err}")))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, text)
+        .map_err(|err| coded_error("E_INTERNAL", format!("写入播放缓存失败: {err}")))?;
+    match fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            if fs::remove_file(path).is_ok() && fs::rename(&tmp, path).is_ok() {
+                return Ok(());
+            }
+            let _ = fs::remove_file(&tmp);
+            Err(coded_error(
+                "E_INTERNAL",
+                format!("保存播放缓存失败: {first}"),
+            ))
+        }
+    }
+}
+
+fn remove_oldest_cache_entry(file: &mut ExtCacheFile) -> bool {
+    let oldest = file
+        .entries
+        .iter()
+        .min_by(|(left_key, left), (right_key, right)| {
+            left.saved_at
+                .cmp(&right.saved_at)
+                .then_with(|| left_key.cmp(right_key))
+        })
+        .map(|(key, _)| key.clone());
+    match oldest {
+        Some(key) => file.entries.remove(&key).is_some(),
+        None => false,
+    }
+}
+
+fn cache_entry_wire_bytes(key: &str, entry: &ExtCacheEntry) -> usize {
+    let key_len = serde_json::to_vec(key)
+        .map(|bytes| bytes.len())
+        .unwrap_or(usize::MAX / 4);
+    let entry_len = serde_json::to_vec(entry)
+        .map(|bytes| bytes.len())
+        .unwrap_or(usize::MAX / 4);
+    key_len.saturating_add(entry_len).saturating_add(2)
+}
+
+fn cache_file_estimated_bytes(file: &ExtCacheFile) -> usize {
+    let mut total = 32usize;
+    for (key, entry) in &file.entries {
+        total = total.saturating_add(cache_entry_wire_bytes(key, entry));
+    }
+    total
+}
+
+fn trim_cache_to_limits(file: &mut ExtCacheFile) {
+    while file.entries.len() > MAX_CACHE_ENTRIES {
+        if !remove_oldest_cache_entry(file) {
+            break;
+        }
+    }
+    while !file.entries.is_empty() && cache_file_estimated_bytes(file) > MAX_CACHE_TOTAL_BYTES {
+        if !remove_oldest_cache_entry(file) {
+            break;
+        }
+    }
+    // 估算包含少量包装开销误差，落盘前再做一次精确校验。
+    while !file.entries.is_empty() {
+        let bytes = serde_json::to_vec(file)
+            .map(|value| value.len())
+            .unwrap_or(usize::MAX);
+        if bytes <= MAX_CACHE_TOTAL_BYTES {
+            break;
+        }
+        if !remove_oldest_cache_entry(file) {
+            break;
+        }
+    }
+}
+
+fn prune_expired_cache(file: &mut ExtCacheFile, now: u64) -> bool {
+    let before = file.entries.len();
+    file.entries.retain(|_, entry| entry.expires_at > now);
+    before != file.entries.len()
+}
+
 impl ExtStore {
     pub fn dev_overview(&self) -> Vec<ExtDevSessionInfo> {
         self.runtime.dev_overview()
@@ -2939,6 +3121,150 @@ impl ExtStore {
         let _guard = lock(&self.runtime.storage_lock);
         let data = read_storage_file(&self.storage_path(&session))?;
         let mut keys: Vec<String> = data.into_keys().collect();
+        keys.sort();
+        Ok(keys)
+    }
+
+    /* ---------------- 播放缓存（player.cache，独立文件，不占 storage 配额） ---------------- */
+
+    fn cache_path(&self, session: &RuntimeSession) -> PathBuf {
+        if session.is_dev {
+            self.dev_data_root
+                .join(&session.key)
+                .join(CACHE_FILE_NAME)
+        } else {
+            self.data_root
+                .join(&session.manifest.id)
+                .join(CACHE_FILE_NAME)
+        }
+    }
+
+    pub fn cache_get(&self, session_id: &str, key: &str) -> Result<Option<Value>, String> {
+        let session = self.runtime_session_with_permission(session_id, "player")?;
+        validate_cache_key(key)?;
+        let _guard = lock(&self.runtime.playback_cache_lock);
+        let path = self.cache_path(&session);
+        let mut data = read_cache_file(&path);
+        let now = now_millis();
+        let Some(entry) = data.entries.get(key).cloned() else {
+            return Ok(None);
+        };
+        if entry.expires_at <= now {
+            data.entries.remove(key);
+            let _ = write_cache_file(&path, &data);
+            return Ok(None);
+        }
+        let value = serde_json::to_value(entry)
+            .map_err(|err| coded_error("E_INTERNAL", format!("序列化播放缓存失败: {err}")))?;
+        Ok(Some(value))
+    }
+
+    pub fn cache_set(
+        &self,
+        session_id: &str,
+        key: &str,
+        value: Value,
+        ttl_sec: Option<f64>,
+        expires_at: Option<f64>,
+    ) -> Result<(), String> {
+        let session = self.runtime_session_with_permission(session_id, "player")?;
+        validate_cache_key(key)?;
+        let value_bytes = serde_json::to_vec(&value)
+            .map_err(|err| coded_error("E_INTERNAL", format!("序列化缓存值失败: {err}")))?;
+        if value_bytes.len() > MAX_CACHE_ENTRY_BYTES {
+            return Err(coded_error(
+                "E_STORAGE_QUOTA",
+                "播放缓存单条值不能超过 1 MB",
+            ));
+        }
+        let ttl = match ttl_sec {
+            Some(raw) => {
+                if !raw.is_finite() {
+                    return Err(coded_error("E_INVALID_ARGUMENT", "缓存 ttlSec 必须是有限数字"));
+                }
+                raw.clamp(MIN_CACHE_TTL_SEC, MAX_CACHE_TTL_SEC)
+            }
+            None => DEFAULT_CACHE_TTL_SEC,
+        };
+        let explicit_expires = match expires_at {
+            Some(raw) => {
+                if !raw.is_finite() || raw <= 0.0 {
+                    return Err(coded_error(
+                        "E_INVALID_ARGUMENT",
+                        "缓存 expiresAt 必须是正数毫秒时间戳",
+                    ));
+                }
+                Some(raw.round().min(u64::MAX as f64) as u64)
+            }
+            None => None,
+        };
+        let now = now_millis();
+        let ttl_ms = (ttl * 1000.0).round().clamp(0.0, u64::MAX as f64) as u64;
+        let mut effective_expires = now.saturating_add(ttl_ms);
+        if let Some(explicit) = explicit_expires {
+            effective_expires = effective_expires.min(explicit);
+        }
+
+        let _guard = lock(&self.runtime.playback_cache_lock);
+        let path = self.cache_path(&session);
+        let mut data = read_cache_file(&path);
+        prune_expired_cache(&mut data, now);
+        if effective_expires <= now {
+            if data.entries.remove(key).is_some() {
+                write_cache_file(&path, &data)?;
+            }
+            return Ok(());
+        }
+        data.entries.insert(
+            key.to_string(),
+            ExtCacheEntry {
+                value,
+                saved_at: now,
+                expires_at: effective_expires,
+            },
+        );
+        trim_cache_to_limits(&mut data);
+        write_cache_file(&path, &data)
+    }
+
+    pub fn cache_remove(&self, session_id: &str, key: &str) -> Result<(), String> {
+        let session = self.runtime_session_with_permission(session_id, "player")?;
+        validate_cache_key(key)?;
+        let _guard = lock(&self.runtime.playback_cache_lock);
+        let path = self.cache_path(&session);
+        let mut data = read_cache_file(&path);
+        if data.entries.remove(key).is_some() {
+            write_cache_file(&path, &data)?;
+        }
+        Ok(())
+    }
+
+    pub fn cache_clear(&self, session_id: &str) -> Result<(), String> {
+        let session = self.runtime_session_with_permission(session_id, "player")?;
+        let _guard = lock(&self.runtime.playback_cache_lock);
+        let path = self.cache_path(&session);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(coded_error(
+                "E_INTERNAL",
+                format!("清空播放缓存失败: {err}"),
+            )),
+        }
+    }
+
+    pub fn cache_keys(&self, session_id: &str) -> Result<Vec<String>, String> {
+        let session = self.runtime_session_with_permission(session_id, "player")?;
+        let _guard = lock(&self.runtime.playback_cache_lock);
+        let path = self.cache_path(&session);
+        let now = now_millis();
+        let data = read_cache_file(&path);
+        let mut keys: Vec<String> = data
+            .entries
+            .into_iter()
+            .filter(|(_, entry)| entry.expires_at > now)
+            .map(|(key, _)| key)
+            .collect();
         keys.sort();
         Ok(keys)
     }
@@ -3551,6 +3877,42 @@ pub fn ext_storage_clear(store: State<'_, ExtStore>, sid: String) -> Result<(), 
 #[tauri::command]
 pub fn ext_storage_keys(store: State<'_, ExtStore>, sid: String) -> Result<Vec<String>, String> {
     store.storage_keys(&sid)
+}
+
+#[tauri::command]
+pub fn ext_cache_get(
+    store: State<'_, ExtStore>,
+    sid: String,
+    key: String,
+) -> Result<Option<Value>, String> {
+    store.cache_get(&sid, &key)
+}
+
+#[tauri::command]
+pub fn ext_cache_set(
+    store: State<'_, ExtStore>,
+    sid: String,
+    key: String,
+    value: Value,
+    ttl_sec: Option<f64>,
+    expires_at: Option<f64>,
+) -> Result<(), String> {
+    store.cache_set(&sid, &key, value, ttl_sec, expires_at)
+}
+
+#[tauri::command]
+pub fn ext_cache_remove(store: State<'_, ExtStore>, sid: String, key: String) -> Result<(), String> {
+    store.cache_remove(&sid, &key)
+}
+
+#[tauri::command]
+pub fn ext_cache_clear(store: State<'_, ExtStore>, sid: String) -> Result<(), String> {
+    store.cache_clear(&sid)
+}
+
+#[tauri::command]
+pub fn ext_cache_keys(store: State<'_, ExtStore>, sid: String) -> Result<Vec<String>, String> {
+    store.cache_keys(&sid)
 }
 
 /// 为应用插件签发带登录态的流代理地址（复用 HlsProxy 边下边播会话）。
@@ -4653,6 +5015,26 @@ fn parse_repo_index_json(text: &str) -> Result<Vec<RepoPluginCatalog>, String> {
                 "插件仓库索引 {id} 的 summary 不能超过 {MAX_REPO_SUMMARY_CHARS} 个字符或包含控制字符"
             ));
         }
+        let mut categories: Vec<String> = Vec::new();
+        for raw_category in &raw_plugin.categories {
+            let category = raw_category.trim();
+            if category.is_empty()
+                || category.chars().count() > MAX_REPO_CATEGORY_CHARS
+                || category.chars().any(|c| c.is_control())
+            {
+                return Err(format!(
+                    "插件仓库索引 {id} 的 categories 必须为 1–{MAX_REPO_CATEGORY_CHARS} 个字符且不含控制字符"
+                ));
+            }
+            if !categories.iter().any(|known| known == category) {
+                categories.push(category.to_string());
+            }
+        }
+        if categories.len() > MAX_REPO_CATEGORIES {
+            return Err(format!(
+                "插件仓库索引 {id} 的 categories 最多 {MAX_REPO_CATEGORIES} 项"
+            ));
+        }
         let icon = normalize_optional_repo_url(raw_plugin.icon.as_deref(), &format!("{id}.icon"))?;
         let order = raw_plugin.order.unwrap_or(100);
         let homepage = normalize_optional_repo_url(
@@ -4765,6 +5147,7 @@ fn parse_repo_index_json(text: &str) -> Result<Vec<RepoPluginCatalog>, String> {
             id,
             name: name.to_string(),
             summary: summary.to_string(),
+            categories,
             icon,
             order,
             homepage,
@@ -4807,6 +5190,7 @@ fn repo_plugin_info(
         id: plugin.id,
         name: plugin.name,
         summary: plugin.summary,
+        categories: plugin.categories,
         icon: plugin.icon,
         homepage: plugin.homepage,
         versions,
@@ -4917,11 +5301,20 @@ mod tests {
 
     #[test]
     fn sdk_version_is_bumped_with_capabilities() {
-        assert_eq!(SDK_VERSION, "1.9.0");
+        assert_eq!(SDK_VERSION, "1.12.0");
+        assert!(SDK_SOURCE.contains("'player.cache'"));
+        assert!(SDK_SOURCE.contains("playerCache"));
         assert!(PERMISSIONS.contains(&"files"));
         assert!(PERMISSIONS.contains(&"library"));
         assert!(UI_KIT_SOURCE.contains(".vbox-poster-card"));
+        assert!(UI_KIT_SOURCE.contains(".vbox-video-comment-replies"));
+        assert!(UI_KIT_SOURCE.contains(".vbox-video-shelf__track"));
         assert!(SDK_SOURCE.contains("posterCard"));
+        assert!(SDK_SOURCE.contains("setRate"));
+        assert!(SDK_SOURCE.contains("hmacSha256"));
+        assert!(SDK_SOURCE.contains("aesEcbDecryptNoPad"));
+        assert!(SDK_SOURCE.contains("aesEcbEncryptNoPad"));
+        assert!(SDK_SOURCE.contains("kitVersion: '1.3.0'"));
         assert!(SDK_SOURCE.contains("episodesExternal"));
         assert!(SDK_SOURCE.contains("danmakuInput"));
         assert!(SDK_SOURCE.contains("prevDisabled"));
@@ -5407,6 +5800,218 @@ mod tests {
     }
 
     #[test]
+    fn player_cache_roundtrip_ttl_permissions_and_corruption() {
+        let tmp = temp_dir("player-cache");
+        let data = tmp.0.join("data");
+        let project = tmp.0.join("cache-plugin");
+        let manifest = manifest_json("com.example.cache", "1.0.0", &["player", "storage"], &[]);
+        write_dev_project(&project, &manifest, true);
+
+        let store = ExtStore::new(&data);
+        let info = store.dev_add_or_update(&project, None).unwrap();
+        let session = store.open_session(&info.key).unwrap();
+        let sid = session.session_id.clone();
+
+        assert!(store.cache_get(&sid, "detail:1").unwrap().is_none());
+        assert!(store.cache_keys(&sid).unwrap().is_empty());
+
+        let now = now_millis();
+        let value = json!({"url": "https://cdn.example.com/a.mp4", "n": 1});
+        store
+            .cache_set(
+                &sid,
+                "play:1|sid|HD",
+                value.clone(),
+                Some(604_800.0),
+                Some((now + 10_000) as f64),
+            )
+            .unwrap();
+        let entry = store
+            .cache_get(&sid, "play:1|sid|HD")
+            .unwrap()
+            .expect("cache entry");
+        assert_eq!(entry["value"], value);
+        assert!(entry["savedAt"].as_u64().unwrap() > 0);
+        let expires = entry["expiresAt"].as_u64().unwrap();
+        assert!(expires > now && expires <= now + 10_100, "{expires}");
+        assert_eq!(
+            store.cache_keys(&sid).unwrap(),
+            vec!["play:1|sid|HD".to_string()]
+        );
+
+        // 独立缓存文件，不进入 storage.json，也不污染正式插件数据目录。
+        let cache_file = data
+            .join("extensions-dev-data")
+            .join(&info.key)
+            .join("playback-cache.json");
+        assert!(cache_file.is_file());
+        let raw: Value = serde_json::from_str(&fs::read_to_string(&cache_file).unwrap()).unwrap();
+        assert_eq!(raw["version"], 1);
+        assert!(!data
+            .join("extensions-dev-data")
+            .join(&info.key)
+            .join("storage.json")
+            .exists());
+        assert!(!data
+            .join("extensions-data")
+            .join("com.example.cache")
+            .join("playback-cache.json")
+            .exists());
+
+        // expiresAt 已过期：不写入，并移除同键旧值。
+        store
+            .cache_set(&sid, "play:1|sid|HD", json!(1), None, Some(1.0))
+            .unwrap();
+        assert!(store.cache_get(&sid, "play:1|sid|HD").unwrap().is_none());
+
+        // 显式到期时间生效。
+        store
+            .cache_set(
+                &sid,
+                "short",
+                json!(1),
+                None,
+                Some((now_millis() + 20) as f64),
+            )
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(store.cache_get(&sid, "short").unwrap().is_none());
+
+        // 默认 TTL 1 天；过小/过大的 ttlSec 夹到 60 秒 / 7 天。
+        let before = now_millis();
+        store
+            .cache_set(&sid, "default-ttl", json!(1), None, None)
+            .unwrap();
+        let expires = store
+            .cache_get(&sid, "default-ttl")
+            .unwrap()
+            .unwrap()["expiresAt"]
+            .as_u64()
+            .unwrap();
+        assert!(expires >= before + 86_400_000 - 100);
+        assert!(expires <= now_millis() + 86_400_000 + 100);
+        store
+            .cache_set(&sid, "min-ttl", json!(1), Some(1.0), None)
+            .unwrap();
+        let expires = store
+            .cache_get(&sid, "min-ttl")
+            .unwrap()
+            .unwrap()["expiresAt"]
+            .as_u64()
+            .unwrap();
+        assert!(expires >= before + 60_000 - 100);
+        assert!(expires <= now_millis() + 60_000 + 100);
+
+        // 参数与配额校验。
+        for bad_key in [String::new(), "k".repeat(MAX_CACHE_KEY_CHARS + 1), "a\nb".to_string()] {
+            let err = store
+                .cache_set(&sid, &bad_key, json!(1), None, None)
+                .unwrap_err();
+            assert!(err.contains("E_INVALID_ARGUMENT"), "{err}");
+        }
+        assert!(store
+            .cache_set(&sid, "bad-ttl", json!(1), Some(f64::NAN), None)
+            .unwrap_err()
+            .contains("E_INVALID_ARGUMENT"));
+        assert!(store
+            .cache_set(&sid, "bad-exp", json!(1), None, Some(0.0))
+            .unwrap_err()
+            .contains("E_INVALID_ARGUMENT"));
+        let huge = json!("x".repeat(MAX_CACHE_ENTRY_BYTES + 1));
+        assert!(store
+            .cache_set(&sid, "huge", huge, None, None)
+            .unwrap_err()
+            .contains("E_STORAGE_QUOTA"));
+
+        // remove / clear。
+        store.cache_remove(&sid, "min-ttl").unwrap();
+        assert!(store.cache_get(&sid, "min-ttl").unwrap().is_none());
+
+        // 损坏文件按空缓存处理，下次写入覆盖重建。
+        fs::write(&cache_file, b"not json").unwrap();
+        assert!(store.cache_get(&sid, "default-ttl").unwrap().is_none());
+        assert!(store.cache_keys(&sid).unwrap().is_empty());
+        store
+            .cache_set(&sid, "after-corrupt", json!({"ok": true}), None, None)
+            .unwrap();
+        assert!(store.cache_get(&sid, "after-corrupt").unwrap().is_some());
+        store.cache_clear(&sid).unwrap();
+        assert!(store.cache_keys(&sid).unwrap().is_empty());
+        assert!(!cache_file.exists());
+
+        // 缺少 player 权限时全部缓存 API 拒绝。
+        let denied_project = tmp.0.join("denied-plugin");
+        let denied_manifest = manifest_json("com.example.denied", "1.0.0", &["storage"], &[]);
+        write_dev_project(&denied_project, &denied_manifest, true);
+        let denied = store.dev_add_or_update(&denied_project, None).unwrap();
+        let denied_session = store.open_session(&denied.key).unwrap();
+        let denied_sid = denied_session.session_id;
+        assert!(store
+            .cache_get(&denied_sid, "k")
+            .unwrap_err()
+            .contains("E_PERMISSION_DENIED"));
+        assert!(store
+            .cache_set(&denied_sid, "k", json!(1), None, None)
+            .unwrap_err()
+            .contains("E_PERMISSION_DENIED"));
+        assert!(store
+            .cache_remove(&denied_sid, "k")
+            .unwrap_err()
+            .contains("E_PERMISSION_DENIED"));
+        assert!(store
+            .cache_clear(&denied_sid)
+            .unwrap_err()
+            .contains("E_PERMISSION_DENIED"));
+        assert!(store
+            .cache_keys(&denied_sid)
+            .unwrap_err()
+            .contains("E_PERMISSION_DENIED"));
+    }
+
+    #[test]
+    fn player_cache_evicts_oldest_and_enforces_total_size() {
+        // 纯逻辑：总容量超过 8 MB 时按 savedAt 淘汰最旧条目。
+        let value = json!("x".repeat(MAX_CACHE_ENTRY_BYTES - 1024));
+        let mut file = ExtCacheFile::default();
+        for index in 0..10u64 {
+            file.entries.insert(
+                format!("k{index}"),
+                ExtCacheEntry {
+                    value: value.clone(),
+                    saved_at: index + 1,
+                    expires_at: 10_000,
+                },
+            );
+        }
+        assert!(serde_json::to_vec(&file).unwrap().len() > MAX_CACHE_TOTAL_BYTES);
+        trim_cache_to_limits(&mut file);
+        assert!(serde_json::to_vec(&file).unwrap().len() <= MAX_CACHE_TOTAL_BYTES);
+        assert!(file.entries.len() < 10);
+        assert!(!file.entries.contains_key("k0"));
+        assert!(file.entries.contains_key("k9"));
+
+        // 实际落盘：条目数超过 256 时淘汰最旧键。
+        let tmp = temp_dir("player-cache-count");
+        let data = tmp.0.join("data");
+        let project = tmp.0.join("count-plugin");
+        let manifest = manifest_json("com.example.count", "1.0.0", &["player"], &[]);
+        write_dev_project(&project, &manifest, true);
+        let store = ExtStore::new(&data);
+        let info = store.dev_add_or_update(&project, None).unwrap();
+        let session = store.open_session(&info.key).unwrap();
+        let sid = session.session_id;
+        for index in 0..=MAX_CACHE_ENTRIES {
+            store
+                .cache_set(&sid, &format!("k-{index:03}"), json!(index), None, None)
+                .unwrap();
+        }
+        let keys = store.cache_keys(&sid).unwrap();
+        assert_eq!(keys.len(), MAX_CACHE_ENTRIES);
+        assert!(!keys.iter().any(|key| key == "k-000"));
+        assert!(keys.iter().any(|key| key == &format!("k-{MAX_CACHE_ENTRIES:03}")));
+    }
+
+    #[test]
     fn dev_server_url_validates_and_skips_dist_entry_check() {
         let tmp = temp_dir("dev-server");
         let data = tmp.0.join("data");
@@ -5645,6 +6250,28 @@ mod tests {
             serde_json::to_value(&normal).unwrap()["hidden"],
             serde_json::json!(false)
         );
+    }
+
+    #[test]
+    fn repo_index_reads_categories_and_rejects_invalid() {
+        let mut raw = repo_index_json();
+        raw["plugins"][0]["categories"] =
+            serde_json::json!([" 影音娱乐 ", "工具", "影音娱乐", ""]);
+        assert!(parse_repo_index_json(&raw.to_string()).is_err());
+
+        raw["plugins"][0]["categories"] = serde_json::json!([" 影音娱乐 ", "工具", "影音娱乐"]);
+        let catalog = parse_repo_index_json(&raw.to_string()).unwrap();
+        let info = repo_plugin_info(catalog.into_iter().next().unwrap(), None, "custom", false);
+        assert_eq!(info.categories, vec!["影音娱乐", "工具"]);
+        assert_eq!(
+            serde_json::to_value(&info).unwrap()["categories"],
+            serde_json::json!(["影音娱乐", "工具"])
+        );
+
+        let catalog = parse_repo_index_json(&repo_index_json().to_string()).unwrap();
+        let normal = repo_plugin_info(catalog.into_iter().next().unwrap(), None, "custom", false);
+        assert!(normal.categories.is_empty());
+        assert!(serde_json::to_value(&normal).unwrap().get("categories").is_none());
     }
 
     #[test]

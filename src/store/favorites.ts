@@ -1,6 +1,7 @@
 // 收藏状态（Pinia）：桌面端走 Rust SQLite 后端；浏览器预览走 mock + localStorage
 // 后端语义：按「站点 + 影片」唯一（同 key UPSERT），列表按 createdAt 倒序。
 // 来源筛选与时间筛选互相独立：source 选择内置来源或已安装插件。
+import { markRaw } from 'vue'
 import { defineStore } from 'pinia'
 import * as api from '@/api'
 import type { FavoriteFilter, FavoriteItem } from '@/types'
@@ -65,7 +66,7 @@ export const useFavoritesStore = defineStore('favorites', {
       this.loading = true
       this.error = ''
       try {
-        this.items = await api.favoriteList()
+        this.items = (await api.favoriteList()).map((item) => markRaw(item))
       } catch (e) {
         this.error = api.formatError(e)
       } finally {
@@ -76,16 +77,18 @@ export const useFavoritesStore = defineStore('favorites', {
 
     /** 新增 / 更新收藏（后端按 siteKey + vodId UPSERT），失败抛给调用方 */
     async add(item: FavoriteItem) {
-      this.items = await api.favoriteAdd({
-        ...item,
-        createdAt: item.createdAt > 0 ? item.createdAt : Date.now(),
-      })
+      this.items = (
+        await api.favoriteAdd({
+          ...item,
+          createdAt: item.createdAt > 0 ? item.createdAt : Date.now(),
+        })
+      ).map((row) => markRaw(row))
       this.initialized = true
     },
 
     /** 取消收藏，失败抛给调用方 */
     async remove(siteKey: string, vodId: string) {
-      this.items = await api.favoriteRemove(siteKey, vodId)
+      this.items = (await api.favoriteRemove(siteKey, vodId)).map((row) => markRaw(row))
       this.initialized = true
     },
 

@@ -9,6 +9,7 @@ import * as api from '@/api'
 import PlayerPane from '@/components/PlayerPane.vue'
 import { useUiStore } from '@/store/ui'
 import { createPlaybackFlow } from '@/services/playback-flow'
+import { detectMissingRuntime, promptMissingRuntime } from '@/utils/runtimePrompt'
 import type { DownloadFileInfo, Episode, PlayerState, PlayerTrack } from '@/types'
 
 const ui = useUiStore()
@@ -120,7 +121,16 @@ async function onDownloadCurrent() {
     const path = await api.playerSaveCurrent(info)
     ui.notify(`已下载：${path}`, 'success')
   } catch (e) {
-    ui.notify('下载失败：' + api.formatError(e), 'error')
+    const message = api.formatError(e)
+    const missing = detectMissingRuntime(message)
+    if (missing) {
+      void promptMissingRuntime(missing, {
+        reason: message,
+        onInstalled: () => onDownloadCurrent(),
+      })
+    } else {
+      ui.notify('下载失败：' + message, 'error')
+    }
   } finally {
     downloadingCurrent.value = false
   }
@@ -159,13 +169,24 @@ onMounted(async () => {
     console.warn('[VBox] 订阅 player-window-play 失败：', e)
   }
   // 2) 轨道信息随 player-state 同步给 PlayerPane（音轨/字幕下拉列表）
+  //    进度/速度等高频字段变化不触发这里的状态更新：只有轨道签名变化才写入，避免 5Hz 重渲染
   try {
+    let lastTrackKey = ''
     unlisteners.push(
       await listen<PlayerState>('player-state', (event) => {
         const state = event.payload
         if (!state) return
-        subtitleTracks.value = state.subtitleTracks ?? []
-        audioTracks.value = state.audioTracks ?? []
+        const subs = state.subtitleTracks ?? []
+        const auds = state.audioTracks ?? []
+        const trackKey = (tracks: PlayerTrack[]) =>
+          tracks
+            .map((t) => `${t.id}:${t.label}:${t.lang ?? ''}:${t.codec ?? ''}:${t.external ? 1 : 0}`)
+            .join('|')
+        const key = `${state.activeSubtitleId ?? ''}#${state.activeAudioId ?? ''}#${trackKey(subs)}#${trackKey(auds)}`
+        if (key === lastTrackKey) return
+        lastTrackKey = key
+        subtitleTracks.value = subs
+        audioTracks.value = auds
         activeSubtitle.value = state.activeSubtitleId ?? ''
         activeAudio.value = state.activeAudioId ?? ''
       }),

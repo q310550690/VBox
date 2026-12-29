@@ -532,7 +532,7 @@ fn payload_shims(jar: &Path, class: &str) -> Vec<PathBuf> {
 /// 拉起常驻宿主并预热目标类；参数与 vbox_core 的 JVM 车道完全一致。
 fn spawn_host(jar: &Path, class: &str, ext: &str) -> Result<HostProcess, String> {
     let runtime = vbox_jvm::Runtime::locate().ok_or_else(|| {
-        "未找到 JVM 运行时（缺 resources/jvm：请先构建/获取 JRE 与兼容层）".to_string()
+        "未找到 JVM 运行时：请在「设置 → 运行环境」下载 JRE / JVM 运行时".to_string()
     })?;
     let mut opts = HostOptions::new(vec![jar.to_path_buf()]);
     // 诊断/调优逃生门：与 vbox_core 的 JVM 车道共用同一组环境变量。

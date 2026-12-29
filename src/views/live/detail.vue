@@ -260,6 +260,7 @@ watch([groupKey, channelName], () => {
               :src="channel.logo"
               :alt="channel.name"
               loading="lazy"
+              decoding="async"
             />
             <template v-else>{{ initial }}</template>
           </span>

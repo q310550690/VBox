@@ -14,6 +14,10 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE, USER_AGE
 use std::collections::HashMap;
 use std::time::Duration;
 
+/// TVBox / CatVod 系客户端常用的 OkHttp UA。
+/// 部分订阅源站会按 UA 分流：浏览器 UA 返回落地页 HTML，只对 OkHttp UA 返回配置 JSON / jar。
+pub const TVBOX_UA: &str = "okhttp/3.15.0";
+
 /// 按 rules 构建一个阻塞客户端（严格校验 TLS 证书）。
 pub fn client_for(rules: &Rules) -> Result<reqwest::blocking::Client> {
     build_client(rules, false)

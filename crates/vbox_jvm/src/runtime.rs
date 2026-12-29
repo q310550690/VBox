@@ -3,6 +3,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -124,6 +125,25 @@ pub struct JreMarker {
     pub built_at: String,
 }
 
+/// 桌面端在线安装的 JVM 运行时目录（`<app_data_dir>/runtime/jvm`）。
+static MANAGED_ROOT: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+/// 设置在线安装的 JVM 运行时目录（None 清除）。
+pub fn set_managed_root(path: Option<PathBuf>) {
+    let slot = MANAGED_ROOT.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = path;
+    }
+}
+
+fn managed_root() -> Option<PathBuf> {
+    MANAGED_ROOT
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+}
+
 /// 一个已 staged 的 JVM 运行时目录：`<root>/{stubs.jar,spider-host.jar,libs/,jre/,manifest.json,marker.json}`。
 #[derive(Debug, Clone)]
 pub struct Runtime {
@@ -156,16 +176,22 @@ impl Runtime {
                 }
             }
         }
-        candidates.push(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("..")
-                .join("..")
-                .join("src-tauri")
-                .join("resources")
-                .join("jvm"),
-        );
+        if let Some(managed) = managed_root() {
+            candidates.push(managed);
+        }
+        if cfg!(debug_assertions) {
+            candidates.push(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("..")
+                    .join("..")
+                    .join("src-tauri")
+                    .join("resources")
+                    .join("jvm"),
+            );
+        }
         if let Ok(data) = std::env::var("VBOX_DATA_DIR") {
             if !data.trim().is_empty() {
+                candidates.push(PathBuf::from(&data).join("runtime").join("jvm"));
                 candidates.push(PathBuf::from(data).join("jvm"));
             }
         }

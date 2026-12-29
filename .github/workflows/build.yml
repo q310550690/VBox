@@ -11,10 +11,6 @@ on:
           - windows
           - macos
         default: both
-      bundle:
-        description: "Windows 内置哪些原生依赖：all / none / ffmpeg,python,node"
-        required: false
-        default: "all"
       tag:
         description: "发布 Tag（留空则不发 Release，例如 v0.1.0）"
         required: false
@@ -46,8 +42,67 @@ env:
     ~/.cache/tauri
 
 jobs:
+  runtime-pack:
+    name: Build runtime archives
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Cache bundled tools
+        id: tools-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            .tools/cache
+            src-tauri/resources/ffmpeg
+            src-tauri/resources/python
+            src-tauri/resources/node
+            src-tauri/resources/jvm
+            jvm/vendor
+          key: vbox-runtime-tools-${{ runner.os }}-${{ hashFiles('scripts/fetch-*.ps1', 'scripts/build-jvm.mjs', 'jvm/**') }}
+          restore-keys: vbox-runtime-tools-${{ runner.os }}-
+      - name: Prepare runtime resources
+        env:
+          VBOX_BUNDLE: ffmpeg,python,node,jvm
+        run: node scripts/ensure-tools.mjs
+      - name: Build runtime archives and manifest
+        run: >-
+          node scripts/build-runtime-pack.mjs
+          --tag "${{ inputs.tag || github.ref_name }}"
+          --base-url "https://github.com/${{ github.repository }}/releases/download/${{ inputs.tag || github.ref_name }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vbox-runtime-assets
+          path: .tools/runtime-release/*.zip
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vbox-runtime-manifest
+          path: src-tauri/resources/runtime-manifest.json
+          if-no-files-found: error
+          retention-days: 7
+
   windows:
-    name: Windows NSIS
+    name: Windows NSIS (${{ matrix.variant }})
+    needs: runtime-pack
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [full, lite]
     if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'both' || inputs.platforms == 'windows'
     runs-on: windows-latest
     timeout-minutes: 60
@@ -108,6 +163,12 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Download runtime manifest
+        uses: actions/download-artifact@v8
+        with:
+          name: vbox-runtime-manifest
+          path: src-tauri/resources
+
       # ffmpeg / python / node / libmpv：只有脚本或内容变化时才重新下载
       - name: Cache bundled tools
         id: tools-cache
@@ -135,28 +196,35 @@ jobs:
           # 自动更新签名私钥（tauri signer generate 生成；配到仓库 secrets）
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: npm run tauri:build -- --bundle "${{ inputs.bundle || 'all' }}" --bundles nsis
+        run: npm run tauri:build -- --bundle "${{ matrix.variant == 'full' && 'all' || 'none' }}" --variant "${{ matrix.variant }}" --bundles nsis
+
+      - name: Rename NSIS artifacts
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $variant = "${{ matrix.variant }}"
+          $dir = "src-tauri/target/release/bundle/nsis"
+          $exe = Get-ChildItem $dir -Filter "*.exe" | Where-Object { $_.Name -notlike "*.sig" } | Select-Object -First 1
+          if (-not $exe) { throw "没有找到 NSIS 安装包" }
+          $newName = "VBox_${version}_x64-setup-${variant}.exe"
+          Rename-Item -LiteralPath $exe.FullName -NewName $newName
+          if (Test-Path "$($exe.FullName).sig") {
+            Rename-Item -LiteralPath "$($exe.FullName).sig" -NewName "$newName.sig"
+          }
+          Get-ChildItem $dir | Select-Object Name, Length
 
       - uses: actions/upload-artifact@v7
         with:
-          name: vbox-windows-nsis
-          path: src-tauri/target/release/bundle/nsis/*.exe
-          if-no-files-found: error
-          retention-days: 7
-
-      # 自动更新产物：Tauri v2 直接用安装包本体（.exe + .exe.sig）
-      - uses: actions/upload-artifact@v7
-        with:
-          name: vbox-windows-updater
+          name: vbox-windows-${{ matrix.variant }}
           path: |
+            src-tauri/target/release/bundle/nsis/*.exe
             src-tauri/target/release/bundle/nsis/*.exe.sig
-            src-tauri/target/release/bundle/nsis/*.zip
-            src-tauri/target/release/bundle/nsis/*.zip.sig
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 7
 
   macos:
     name: macOS .app/.dmg
+    needs: runtime-pack
     if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'both' || inputs.platforms == 'macos'
     runs-on: macos-latest
     timeout-minutes: 60
@@ -202,6 +270,12 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Download runtime manifest
+        uses: actions/download-artifact@v8
+        with:
+          name: vbox-runtime-manifest
+          path: src-tauri/resources
+
       - name: Install libmpv (Homebrew)
         run: brew install mpv
 
@@ -220,7 +294,7 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: npm run tauri:build -- --bundle none --bundles app
+        run: npm run tauri:build -- --bundle none --variant full --bundles app
 
       - name: Bundle libmpv dylibs into .app
         run: ./scripts/bundle-runtime-macos.sh "src-tauri/target/release/bundle/macos/VBox.app"
@@ -303,8 +377,12 @@ jobs:
             echo ""
             echo "### 下载"
             echo ""
-            if [ -n "$(ls dist/*.exe 2>/dev/null || true)" ]; then
-              echo "- **Windows x64**：\`VBox_*_x64-setup.exe\`（默认内置 FFmpeg / Python / Node）"
+            if [ -n "$(ls dist/*full.exe 2>/dev/null || true)" ]; then
+              echo "- **Windows x64 · 完整版 Full**：\`VBox_*_x64-setup-full.exe\`（内置 FFmpeg / Python / Node / JRE）"
+            fi
+            if [ -n "$(ls dist/*lite.exe 2>/dev/null || true)" ]; then
+              echo "- **Windows x64 · 极简版 Lite**：\`VBox_*_x64-setup-lite.exe\`（仅应用 + libmpv；缺少运行时按需下载）"
+              echo "  - 运行时归档（\`vbox-runtime-*.zip\`）随 Release 一并提供，由应用自动下载并做 SHA-256 校验。"
             fi
             if [ -n "$(ls dist/*.dmg 2>/dev/null || true)" ]; then
               echo "- **macOS（Apple Silicon）**：\`VBox-macos.dmg\` 或 \`VBox-macos-app.zip\`"
@@ -317,8 +395,9 @@ jobs:
             echo "### 安装说明"
             echo ""
             if [ -n "$(ls dist/*.exe 2>/dev/null || true)" ]; then
-              echo "- Windows：运行安装包；若未配置代码签名，SmartScreen 会提示“更多信息 → 仍要运行”。"
-              echo "- Windows 自动更新：已装旧版本的用户启动后会在「设置 → 关于」看到新版本并一键安装（配置签名密钥后生效）。"
+              echo "- Windows：完整版与极简版按需选择；若未配置代码签名，SmartScreen 会提示“更多信息 → 仍要运行”。"
+              echo "- Windows 自动更新：完整版与极简版分通道（\`latest-full.json\` / \`latest-lite.json\`），升级不会串包（配置签名密钥后生效）。"
+              echo "- 极简版首次打开需要 Python / Node / JRE / FFmpeg 的站点或功能时，会在确认后在线下载对应运行时。"
             fi
             if [ -n "$(ls dist/*.dmg 2>/dev/null || true)" ]; then
               echo "- macOS：未配置开发者证书时为 ad-hoc 签名，首次打开如被拦截，请右键 App → 打开，或执行 \`xattr -dr com.apple.quarantine VBox.app\`。"
@@ -328,12 +407,17 @@ jobs:
           echo "--- release-notes.md ---"
           cat release-notes.md
 
-      # 生成自动更新清单：读取 dist 里的 .nsis.zip / .app.tar.gz 及其 .sig，
-      # 输出 latest.json（客户端 updater 的 endpoint 指向上面的下载地址）。
-      - name: Generate updater manifest (latest.json)
+      # 生成自动更新清单：完整版 / 极简版分开，latest.json 指向完整版兼容旧客户端。
+      - name: Generate updater manifests (full / lite)
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
-        run: UPDATE_NOTES="$(cat update-notes.txt)" node scripts/latest-json.mjs --dist dist --out dist/latest.json
+        run: |
+          set -euo pipefail
+          UPDATE_NOTES="$(cat update-notes.txt)" node scripts/latest-json.mjs --dist dist --out dist/latest-full.json --variant full
+          UPDATE_NOTES="$(cat update-notes.txt)" node scripts/latest-json.mjs --dist dist --out dist/latest-lite.json --variant lite
+          if [ -f dist/latest-full.json ]; then
+            cp dist/latest-full.json dist/latest.json
+          fi
 
       - name: Publish to GitHub Release
         uses: softprops/action-gh-release@v2
@@ -348,4 +432,6 @@ jobs:
             dist/*.tar.gz
             dist/*.sig
             dist/latest.json
+            dist/latest-full.json
+            dist/latest-lite.json
           fail_on_unmatched_files: false

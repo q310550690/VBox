@@ -145,9 +145,10 @@ onMounted(() => {
     <HintBar v-if="api.demoMode">浏览器预览模式无真实源请求，源健康记录为空。</HintBar>
     <HintBar v-if="error" variant="error">读取/重置源健康失败：{{ error }}</HintBar>
 
-    <p v-if="!api.demoMode && !items.length && !loading" class="health-empty">
+    <p v-if="!items.length && !loading" class="health-empty">
       暂无失败记录。源请求失败会自动记录，连续失败达到阈值后会在点播页变灰并自动切换。
     </p>
+    <p v-else-if="loading && !items.length" class="health-empty">正在读取源健康记录…</p>
 
     <el-scrollbar v-else-if="items.length" class="health-scroll" max-height="520px">
       <ul class="health-list" aria-label="源健康记录">
@@ -211,65 +212,69 @@ onMounted(() => {
 
     <div class="health-stats-grid">
 
-      <div v-if="dailyStats.length" class="settings-card vbox-panel">
+      <div class="settings-card vbox-panel">
         <header class="health-stat-head"><SolarIcon name="chart-2" :size="15" /><span>近 7 天成败</span></header>
-        <el-scrollbar class="health-stat-scroll" max-height="200px">
-        <ul class="health-daily-list">
-        <li v-for="item in dailyStats" :key="item.day" class="health-daily-row">
-          <span class="health-daily-day">{{ dayLabel(item.day) }}</span>
-          <span class="health-daily-track" :style="{ width: dailyBarWidth(item) }">
-            <span v-if="item.ok" class="health-daily-ok" :style="{ width: dailyOkWidth(item) }" />
-            <span v-if="item.fail" class="health-daily-fail" :style="{ width: `${100 - Number.parseFloat(dailyOkWidth(item))}%` }" />
-          </span>
-          <span class="health-daily-meta">成功 {{ item.ok }} · 失败 {{ item.fail }}</span>
-        </li>
-      </ul>
-      </el-scrollbar>
-    </div>
+        <el-scrollbar v-if="dailyStats.length" class="health-stat-scroll" max-height="200px">
+          <ul class="health-daily-list">
+            <li v-for="item in dailyStats" :key="item.day" class="health-daily-row">
+              <span class="health-daily-day">{{ dayLabel(item.day) }}</span>
+              <span class="health-daily-track" :style="{ width: dailyBarWidth(item) }">
+                <span v-if="item.ok" class="health-daily-ok" :style="{ width: dailyOkWidth(item) }" />
+                <span v-if="item.fail" class="health-daily-fail" :style="{ width: `${100 - Number.parseFloat(dailyOkWidth(item))}%` }" />
+              </span>
+              <span class="health-daily-meta">成功 {{ item.ok }} · 失败 {{ item.fail }}</span>
+            </li>
+          </ul>
+        </el-scrollbar>
+        <p v-else class="health-stat-empty">暂无成败记录</p>
+      </div>
 
-      <div v-if="recentEvents.length" class="settings-card vbox-panel">
+      <div class="settings-card vbox-panel">
         <header class="health-stat-head"><SolarIcon name="danger-triangle" :size="15" /><span>最近失败事件</span></header>
-        <el-scrollbar class="health-stat-scroll" max-height="200px">
-        <ul class="health-event-list">
-        <li v-for="(event, index) in recentEvents.slice(0, 6)" :key="`${event.createdAt}-${index}`" class="health-event-row">
-          <span class="health-event-time">{{ formatRelativeTime(event.createdAt) }}</span>
-          <span class="health-event-name ellipsis-1" :title="event.key">{{ event.label || event.key }}</span>
-          <span class="health-event-code" :title="event.message ? errorText(event.message) : (event.code ?? '')">{{ event.code ? codeLabel(event.code) : '未识别' }}</span>
-        </li>
-      </ul>
-      </el-scrollbar>
-    </div>
+        <el-scrollbar v-if="recentEvents.length" class="health-stat-scroll" max-height="200px">
+          <ul class="health-event-list">
+            <li v-for="(event, index) in recentEvents.slice(0, 6)" :key="`${event.createdAt}-${index}`" class="health-event-row">
+              <span class="health-event-time">{{ formatRelativeTime(event.createdAt) }}</span>
+              <span class="health-event-name ellipsis-1" :title="event.key">{{ event.label || event.key }}</span>
+              <span class="health-event-code" :title="event.message ? errorText(event.message) : (event.code ?? '')">{{ event.code ? codeLabel(event.code) : '未识别' }}</span>
+            </li>
+          </ul>
+        </el-scrollbar>
+        <p v-else class="health-stat-empty">暂无失败事件</p>
+      </div>
 
-      <div v-if="codeStats.length" class="settings-card vbox-panel health-codes-card">
+      <div class="settings-card vbox-panel health-codes-card">
         <header class="health-stat-head"><SolarIcon name="code-square" :size="15" /><span>错误码分布</span><span class="health-stat-hint">最近一次失败</span></header>
-        <el-scrollbar class="health-stat-scroll" max-height="152px">
-        <ul class="health-code-list">
-        <li v-for="stat in codeStats" :key="stat.code" class="health-code-row">
-          <span class="health-code-name" :title="codeAction(stat.code)">{{ codeLabel(stat.code) }}</span>
-          <span class="health-code-meta">{{ stat.sources }} 个源 · 累计 {{ stat.failures }} 次</span>
-        </li>
-      </ul>
-      </el-scrollbar>
-    </div>
+        <el-scrollbar v-if="codeStats.length" class="health-stat-scroll" max-height="152px">
+          <ul class="health-code-list">
+            <li v-for="stat in codeStats" :key="stat.code" class="health-code-row">
+              <span class="health-code-name" :title="codeAction(stat.code)">{{ codeLabel(stat.code) }}</span>
+              <span class="health-code-meta">{{ stat.sources }} 个源 · 累计 {{ stat.failures }} 次</span>
+            </li>
+          </ul>
+        </el-scrollbar>
+        <p v-else class="health-stat-empty">暂无错误码统计</p>
+      </div>
 
-      <div v-if="apiFailures.length" class="settings-card vbox-panel health-api-card">
+      <div class="settings-card vbox-panel health-api-card">
         <header class="health-stat-head"><SolarIcon name="ranking" :size="15" /><span>Top 失败来源</span><span class="health-stat-hint">按 api</span></header>
-        <el-scrollbar class="health-stat-scroll" max-height="224px">
-        <ul class="health-api-list">
-        <li v-for="stat in apiFailures" :key="stat.api" class="health-api-row">
-          <span class="health-api-name ellipsis-1" :title="stat.api">{{ stat.api }}</span>
-          <span class="health-api-meta">
-            {{ stat.sites }} 站 · 累计 {{ stat.failures }} 次<template v-if="stat.disabled"> · 禁用 {{ stat.disabled }}</template>
-          </span>
-          <span
-            v-if="stat.lastCode"
-            class="health-api-code"
-            :title="codeLabel(stat.lastCode) + (codeAction(stat.lastCode) ? '：' + codeAction(stat.lastCode) : '')"
-          >{{ codeLabel(stat.lastCode) }}</span>
-        </li>
-      </ul>
-      </el-scrollbar>
-    </div>
+        <el-scrollbar v-if="apiFailures.length" class="health-stat-scroll" max-height="224px">
+          <ul class="health-api-list">
+            <li v-for="stat in apiFailures" :key="stat.api" class="health-api-row">
+              <span class="health-api-name ellipsis-1" :title="stat.api">{{ stat.api }}</span>
+              <span class="health-api-meta">
+                {{ stat.sites }} 站 · 累计 {{ stat.failures }} 次<template v-if="stat.disabled"> · 禁用 {{ stat.disabled }}</template>
+              </span>
+              <span
+                v-if="stat.lastCode"
+                class="health-api-code"
+                :title="codeLabel(stat.lastCode) + (codeAction(stat.lastCode) ? '：' + codeAction(stat.lastCode) : '')"
+              >{{ codeLabel(stat.lastCode) }}</span>
+            </li>
+          </ul>
+        </el-scrollbar>
+        <p v-else class="health-stat-empty">暂无失败来源</p>
+      </div>
     </div>
   </section>
 </template>
@@ -281,6 +286,16 @@ onMounted(() => {
   margin: 0;
   font-size: 12px;
   color: var(--text-muted);
+}
+
+.health-stat-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 84px;
+  margin: 0;
+  color: var(--text-faint);
+  font-size: 12px;
 }
 
 .health-stats-grid {

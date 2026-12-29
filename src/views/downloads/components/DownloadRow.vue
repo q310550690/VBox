@@ -131,7 +131,7 @@ const metaText = computed(() => {
     @click="onRowClick"
   >
     <div v-if="!compact" class="cover">
-      <img v-if="task.cover" class="cover-img" :src="task.cover" :alt="task.name" loading="lazy" />
+      <img v-if="task.cover" class="cover-img" :src="task.cover" :alt="task.name" loading="lazy" decoding="async" />
       <span v-else class="cover-fallback">{{ initial }}</span>
     </div>
 

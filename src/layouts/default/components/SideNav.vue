@@ -27,6 +27,10 @@ interface NavItem {
   /** 应用插件入口：值为会话 key，用于在 /plugin/:key/:page 下高亮 */
   pluginKey?: string
   page?: string
+  /** 侧栏偏好中的唯一键（仅插件入口） */
+  entryId?: string
+  /** 固定在侧栏顶部 */
+  pinned?: boolean
   /** 插件仓库检测到已安装版本可更新 */
   hasUpdate?: boolean
 }
@@ -58,27 +62,98 @@ onMounted(async () => {
   }
 })
 
-/** 插件入口：由插件目录 store 根据清单里的 contributes.nav 生成 */
+/** 插件入口：由插件目录 store 根据清单里的 contributes.nav 生成（已应用隐藏/固定/排序偏好） */
 const updateIds = computed(() => new Set(plugins.availableUpdates.map((item) => item.id)))
 const pluginUpdateCount = computed(() => plugins.updateCount)
 const pluginItems = computed<NavItem[]>(() =>
-  plugins.navItems.map((entry) => ({
-    nav: `plugin:${entry.key}:${entry.page}`,
-    to: `/plugin/${encodeURIComponent(entry.key)}/${encodeURIComponent(entry.page)}`,
-    label: entry.title,
-    icon:
-      entry.icon && entry.icon in solarIcons
-        ? (entry.icon as SolarIconName)
-        : 'box',
-    iconImage: entry.pluginIcon,
-    pluginKey: entry.key,
-    page: entry.page,
-    hasUpdate: updateIds.value.has(entry.pluginId),
-  })),
+  plugins.managedNavEntries
+    .filter((row) => !row.hidden)
+    .map(({ entry, navKey, pinned }) => ({
+      nav: `plugin:${entry.key}:${entry.page}`,
+      to: `/plugin/${encodeURIComponent(entry.key)}/${encodeURIComponent(entry.page)}`,
+      label: entry.title,
+      icon:
+        entry.icon && entry.icon in solarIcons
+          ? (entry.icon as SolarIconName)
+          : 'box',
+      iconImage: entry.pluginIcon,
+      pluginKey: entry.key,
+      page: entry.page,
+      entryId: navKey,
+      pinned,
+      hasUpdate: updateIds.value.has(entry.pluginId),
+    })),
 )
+
+/** 侧栏插件直接拖动排序 */
+const draggingPluginKey = ref('')
+const pluginDropTarget = ref<{ key: string; after: boolean } | null>(null)
+
+function resetPluginDrag() {
+  draggingPluginKey.value = ''
+  pluginDropTarget.value = null
+}
+
+function onPluginDragStart(event: DragEvent, item: NavItem) {
+  if (!item.entryId || !item.pluginKey) return
+  draggingPluginKey.value = item.entryId
+  pluginDropTarget.value = null
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData('text/plain', item.entryId)
+  }
+}
+
+function onPluginDragOver(event: DragEvent, item: NavItem) {
+  if (!draggingPluginKey.value || !item.entryId || item.entryId === draggingPluginKey.value) return
+  event.preventDefault()
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+  const el = event.currentTarget as HTMLElement | null
+  if (!el) return
+  const rect = el.getBoundingClientRect()
+  const after = event.clientY > rect.top + rect.height / 2
+  if (
+    !pluginDropTarget.value ||
+    pluginDropTarget.value.key !== item.entryId ||
+    pluginDropTarget.value.after !== after
+  ) {
+    pluginDropTarget.value = { key: item.entryId, after }
+  }
+}
+
+function onPluginDragLeave(event: DragEvent, item: NavItem) {
+  if (!pluginDropTarget.value || pluginDropTarget.value.key !== item.entryId) return
+  const el = event.currentTarget as HTMLElement | null
+  const related = event.relatedTarget as Node | null
+  if (el && related && el.contains(related)) return
+  pluginDropTarget.value = null
+}
+
+function onPluginDrop(event: DragEvent, item: NavItem) {
+  event.preventDefault()
+  const source = draggingPluginKey.value
+  const target = item.entryId ?? ''
+  const after = pluginDropTarget.value?.key === target ? pluginDropTarget.value.after : false
+  resetPluginDrag()
+  if (!source || !target || source === target) return
+  plugins.moveNavEntry(source, target, after)
+}
+
+function onPluginDragEnd() {
+  resetPluginDrag()
+}
 
 const updates = useUpdateStore()
 const checkingUpdate = computed(() => updates.phase === 'checking')
+const pluginCenterActive = computed(() => route.name === 'plugin-center')
+
+function openPluginCenter() {
+  if (pluginCenterActive.value) {
+    void router.replace({ name: 'plugin-center' })
+    return
+  }
+  void router.push({ name: 'plugin-center' })
+}
 
 /** 检查更新（桌面端真检查；浏览器预览直接告知不支持） */
 async function onCheckUpdate() {
@@ -127,9 +202,9 @@ const navGroups = computed<NavGroup[]>(() => [
   { key: 'plugin', title: '插件', items: pluginItems.value },
 ])
 
-/** 空分组（例如还没装插件时的「插件」）不渲染，也不留标题 */
+/** 插件分组始终保留标题与「+」入口（空态也能打开插件中心）；其它空分组不渲染 */
 const visibleGroups = computed<NavGroup[]>(() =>
-  navGroups.value.filter((g) => g.items.length > 0),
+  navGroups.value.filter((group) => group.key === 'plugin' || group.items.length > 0),
 )
 
 /** 当前路由所属一级菜单（点播/直播的子页面同样归到对应菜单） */
@@ -168,6 +243,19 @@ async function openPluginWindow(item: NavItem): Promise<void> {
     ui.notify(`打开独立窗口失败：${formatError(error)}`, 'error')
   }
 }
+
+function onPluginMenuCommand(item: NavItem, command: string): void {
+  if (!item.entryId) return
+  if (command === 'pin') {
+    plugins.toggleNavPinned(item.entryId)
+    return
+  }
+  if (command === 'hide') {
+    plugins.toggleNavHidden(item.entryId)
+    return
+  }
+  if (command === 'popout') void openPluginWindow(item)
+}
 </script>
 
 <template>
@@ -183,12 +271,57 @@ async function openPluginWindow(item: NavItem): Promise<void> {
           :key="group.key"
           class="nav-group"
         >
-          <p class="nav-group-title">{{ group.title }}</p>
+          <button
+            v-if="group.key === 'plugin'"
+            type="button"
+            class="nav-group-head nav-group-head--action"
+            :class="{ 'is-active': pluginCenterActive }"
+            :aria-label="
+              pluginUpdateCount > 0
+                ? `打开插件中心（${pluginUpdateCount} 个插件可更新）`
+                : '打开插件中心'
+            "
+            :title="
+              pluginUpdateCount > 0
+                ? `插件中心 · ${pluginUpdateCount} 个插件可更新`
+                : '插件中心'
+            "
+            @click="openPluginCenter"
+          >
+            <span class="nav-group-title">{{ group.title }}</span>
+            <span class="nav-group-add" :class="{ 'has-update': pluginUpdateCount > 0 }">
+              <SolarIcon name="add" :size="15" />
+              <span v-if="pluginUpdateCount > 0" class="nav-add-badge" aria-hidden="true">
+                {{ pluginUpdateCount > 9 ? '9+' : pluginUpdateCount }}
+              </span>
+            </span>
+          </button>
+          <div v-else class="nav-group-head">
+            <p class="nav-group-title">{{ group.title }}</p>
+          </div>
           <div
             v-for="item in group.items"
             :key="item.nav"
             class="nav-item-wrap"
-            :class="{ 'has-popout': !!item.pluginKey }"
+            :class="{
+              'has-popout': !!item.pluginKey,
+              'is-pinned': item.pinned,
+              'is-dragging': !!item.entryId && draggingPluginKey === item.entryId,
+              'is-drop-before':
+                !!item.entryId &&
+                pluginDropTarget?.key === item.entryId &&
+                !pluginDropTarget.after,
+              'is-drop-after':
+                !!item.entryId &&
+                pluginDropTarget?.key === item.entryId &&
+                pluginDropTarget.after,
+            }"
+            :draggable="item.entryId ? 'true' : undefined"
+            @dragstart="onPluginDragStart($event, item)"
+            @dragover="onPluginDragOver($event, item)"
+            @dragleave="onPluginDragLeave($event, item)"
+            @drop="onPluginDrop($event, item)"
+            @dragend="onPluginDragEnd"
           >
             <RouterLink
               class="nav-item"
@@ -196,7 +329,8 @@ async function openPluginWindow(item: NavItem): Promise<void> {
               :to="item.pluginKey ? item.to : targetFor(item.nav, item.to)"
               :aria-label="item.label"
               :aria-current="isActive(item.nav, item) ? 'page' : undefined"
-              :title="item.label"
+              :title="item.pluginKey ? `${item.label}（拖动排序，点右侧菜单可固定或隐藏）` : item.label"
+              :draggable="item.entryId ? 'false' : undefined"
             >
               <img
                 v-if="item.iconImage"
@@ -214,6 +348,13 @@ async function openPluginWindow(item: NavItem): Promise<void> {
                 :weight="isActive(item.nav, item) ? 'line-duotone' : 'linear'"
               />
               <span class="nav-label">{{ item.label }}</span>
+              <SolarIcon
+                v-if="item.pinned"
+                class="nav-pin-mark"
+                name="pin"
+                :size="11"
+                aria-hidden="true"
+              />
               <span
                 v-if="item.hasUpdate"
                 class="nav-update-dot"
@@ -221,16 +362,46 @@ async function openPluginWindow(item: NavItem): Promise<void> {
                 aria-label="有新版本可更新"
               />
             </RouterLink>
-            <button
+            <el-dropdown
               v-if="item.pluginKey"
-              type="button"
-              class="nav-popout"
-              :aria-label="`在独立窗口打开 ${item.label}`"
-              :title="`在独立窗口打开 ${item.label}`"
-              @click.prevent.stop="openPluginWindow(item)"
+              class="nav-menu"
+              trigger="click"
+              placement="right-start"
+              @command="(command) => onPluginMenuCommand(item, command)"
             >
-              <SolarIcon name="pip" :size="15" />
-            </button>
+              <button
+                type="button"
+                class="nav-menu-btn"
+                :aria-label="`${item.label} 插件菜单`"
+                :title="`${item.label} 插件菜单`"
+                draggable="false"
+                @dragstart.stop.prevent
+              >
+                <SolarIcon name="menu-dots" :size="15" />
+              </button>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item command="pin">
+                    <span class="nav-menu-item">
+                      <SolarIcon :name="item.pinned ? 'pin-off' : 'pin'" :size="14" />
+                      {{ item.pinned ? '取消固定' : '固定到顶部' }}
+                    </span>
+                  </el-dropdown-item>
+                  <el-dropdown-item command="hide">
+                    <span class="nav-menu-item">
+                      <SolarIcon name="eye-closed" :size="14" />
+                      不显示在侧边栏
+                    </span>
+                  </el-dropdown-item>
+                  <el-dropdown-item command="popout" divided>
+                    <span class="nav-menu-item">
+                      <SolarIcon name="pip" :size="14" />
+                      在独立窗口打开
+                    </span>
+                  </el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
           </div>
         </section>
       </nav>
@@ -277,23 +448,16 @@ async function openPluginWindow(item: NavItem): Promise<void> {
           />
           <RouterLink
             class="rail-item"
-            :class="{ 'is-active': isActive('settings'), 'has-update': pluginUpdateCount > 0 }"
+            :class="{ 'is-active': isActive('settings') }"
             :to="targetFor('settings', '/settings')"
-            :aria-label="
-              pluginUpdateCount > 0 ? `设置（${pluginUpdateCount} 个插件可更新）` : '设置'
-            "
-            :title="
-              pluginUpdateCount > 0 ? `设置 · ${pluginUpdateCount} 个插件可更新` : '设置'
-            "
+            aria-label="设置"
+            title="设置"
           >
             <SolarIcon
               :size="18"
               name="settings"
               :weight="isActive('settings') ? 'line-duotone' : 'linear'"
             />
-            <span v-if="pluginUpdateCount > 0" class="rail-badge" aria-hidden="true">
-              {{ pluginUpdateCount > 9 ? '9+' : pluginUpdateCount }}
-            </span>
           </RouterLink>
         </div>
 
@@ -390,13 +554,113 @@ async function openPluginWindow(item: NavItem): Promise<void> {
   margin-top: 6px;
 }
 
+.nav-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  min-height: 24px;
+  margin: 5px 0 2px;
+  padding: 0 3px 0 10px;
+}
+
 .nav-group-title {
-  margin: 6px 0 3px;
-  padding: 0 10px;
+  margin: 0;
+  padding: 0;
   font-size: 11px;
   font-weight: 500;
   letter-spacing: 0.04em;
   color: var(--text-muted);
+}
+
+.nav-group-head--action {
+  width: calc(100% + 0px);
+  border: 0;
+  background: transparent;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  border-radius: var(--radius-md);
+  transition:
+    background-color 0.16s var(--ease),
+    color 0.16s var(--ease);
+}
+
+.nav-group-head--action:hover {
+  background: var(--surface-2);
+}
+
+.nav-group-head--action:hover .nav-group-title {
+  color: var(--text-strong);
+}
+
+.nav-group-head--action.is-active {
+  background: var(--accent-weak);
+}
+
+.nav-group-head--action.is-active .nav-group-title {
+  color: var(--accent);
+}
+
+.nav-group-head--action:focus-visible {
+  outline: none;
+  box-shadow: var(--ring);
+}
+
+.nav-group-add {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  opacity: 0.78;
+  pointer-events: none;
+  transition:
+    color 0.16s var(--ease),
+    opacity 0.16s var(--ease);
+}
+
+.nav-group-head--action:hover .nav-group-add,
+.nav-group-head--action.is-active .nav-group-add {
+  color: var(--accent);
+  opacity: 1;
+}
+
+.nav-group-add.has-update {
+  color: var(--accent);
+  opacity: 1;
+}
+
+.nav-add-badge {
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 13px;
+  height: 13px;
+  padding: 0 3px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  color: var(--text-on-accent);
+  font-size: 8px;
+  font-weight: 700;
+  line-height: 1;
+  box-shadow: 0 0 0 1.5px var(--shell-bg);
+}
+
+.nav-group-add:focus-visible {
+  outline: none;
+  box-shadow: var(--ring);
+  opacity: 1;
 }
 
 .nav-item-wrap {
@@ -420,10 +684,59 @@ async function openPluginWindow(item: NavItem): Promise<void> {
   color: var(--text-strong);
 }
 
-.nav-popout {
+/* 插件入口：直接拖动排序 + 固定 / 拖放指示 */
+.nav-item-wrap[draggable='true'] .nav-item {
+  cursor: grab;
+}
+
+.nav-item-wrap.is-dragging .nav-item {
+  cursor: grabbing;
+}
+
+.nav-item-wrap.is-dragging {
+  opacity: 0.45;
+}
+
+.nav-item-wrap.is-drop-before::before,
+.nav-item-wrap.is-drop-after::after {
+  content: '';
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  z-index: 2;
+  height: 2px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  pointer-events: none;
+}
+
+.nav-item-wrap.is-drop-before::before {
+  top: -2px;
+}
+
+.nav-item-wrap.is-drop-after::after {
+  bottom: -2px;
+}
+
+.nav-menu {
   position: absolute;
   top: 50%;
   right: 4px;
+  z-index: 2;
+  display: inline-flex;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-50%);
+  transition: opacity 0.15s var(--ease);
+}
+
+.nav-item-wrap:hover .nav-menu,
+.nav-item-wrap:focus-within .nav-menu {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.nav-menu-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -435,31 +748,20 @@ async function openPluginWindow(item: NavItem): Promise<void> {
   background: transparent;
   color: var(--text-muted);
   cursor: pointer;
-  opacity: 0;
-  pointer-events: none;
-  transform: translateY(-50%);
   transition:
-    opacity 0.15s var(--ease),
     background-color 0.15s var(--ease),
     color 0.15s var(--ease);
 }
 
-.nav-item-wrap:hover .nav-popout,
-.nav-item-wrap:focus-within .nav-popout {
-  opacity: 1;
-  pointer-events: auto;
-}
-
-.nav-popout:hover {
+.nav-menu-btn:hover {
   background: var(--surface-3);
   color: var(--accent);
 }
 
-.nav-popout.is-active {
-  opacity: 1;
-  pointer-events: auto;
-  background: var(--surface-2);
-  color: var(--accent);
+.nav-menu-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .nav-item {
@@ -507,16 +809,23 @@ async function openPluginWindow(item: NavItem): Promise<void> {
 }
 
 .nav-label {
+  flex: 1;
+  min-width: 0;
   overflow: hidden;
   font-size: 13px;
   text-overflow: ellipsis;
+}
+
+.nav-pin-mark {
+  flex: none;
+  color: var(--accent);
+  opacity: 0.72;
 }
 
 .nav-update-dot {
   flex: none;
   width: 6px;
   height: 6px;
-  margin-left: auto;
   border-radius: 50%;
   background: var(--accent);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent);
@@ -581,25 +890,6 @@ async function openPluginWindow(item: NavItem): Promise<void> {
   transition: background-color 0.16s var(--ease), color 0.16s var(--ease);
 }
 
-.rail-badge {
-  position: absolute;
-  top: 2px;
-  right: 1px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 14px;
-  height: 14px;
-  padding: 0 3px;
-  border-radius: var(--radius-pill);
-  background: var(--accent);
-  color: var(--text-on-accent);
-  font-size: 9px;
-  font-weight: 700;
-  line-height: 1;
-  box-shadow: 0 0 0 2px var(--shell-bg);
-}
-
 .rail-item:disabled {
   opacity: 0.5;
   cursor: default;
@@ -628,8 +918,30 @@ async function openPluginWindow(item: NavItem): Promise<void> {
 
 .is-collapsed .brand-sub,
 .is-collapsed .nav-group-title,
-.is-collapsed .nav-label {
+.is-collapsed .nav-label,
+.is-collapsed .nav-pin-mark {
   display: none;
+}
+
+.is-collapsed .nav-group-head {
+  justify-content: center;
+  min-height: 0;
+  margin: 0 0 2px;
+  padding: 0;
+}
+
+.is-collapsed .nav-group-head--action {
+  width: 40px;
+  height: 36px;
+  padding: 0;
+  border-radius: 10px;
+}
+
+.is-collapsed .nav-group-add {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  opacity: 1;
 }
 
 .is-collapsed .sidebar :deep(.el-scrollbar__view) {
@@ -664,17 +976,12 @@ async function openPluginWindow(item: NavItem): Promise<void> {
   width: 40px;
 }
 
-.is-collapsed .nav-popout {
+.is-collapsed .nav-menu {
   display: none;
 }
 
 .is-collapsed .nav-update-dot {
   display: none;
-}
-
-.is-collapsed .rail-badge {
-  top: 4px;
-  right: 3px;
 }
 
 .is-collapsed .bottom {

@@ -84,6 +84,7 @@ onMounted(() => {
           :src="selectedOption.iconImage"
           alt=""
           aria-hidden="true"
+          decoding="async"
           draggable="false"
         />
         <SolarIcon v-else class="library-source-icon" :name="selectedOption.icon" :size="15" />
@@ -103,6 +104,8 @@ onMounted(() => {
           :src="option.iconImage"
           alt=""
           aria-hidden="true"
+          loading="lazy"
+          decoding="async"
           draggable="false"
         />
         <SolarIcon v-else class="library-source-icon" :name="option.icon" :size="15" />

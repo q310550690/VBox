@@ -1,4 +1,5 @@
 // 订阅源状态（Pinia）：订阅组、线路展开、当前启用线路、站点缓存、仓库下拉、源 tab 记忆
+import { markRaw } from 'vue'
 import { defineStore } from 'pinia'
 import * as api from '@/api'
 import { useUiStore } from '@/store/ui'
@@ -284,13 +285,15 @@ export const useConfigStore = defineStore('config', {
 
     /** 应用后端 LoadedConfig：config/sites/enabled/sourceUrl/kind/lines/format/cacheHit 一起更新 */
     applyLoaded(loaded: LoadedConfig | null) {
-      this.loaded = loaded
-      this.config = loaded?.config ?? null
-      this.sites = loaded?.config.sites ?? []
+      // 大配置只读：整棵对象 markRaw，避免 Vue 为每个站点/解析器创建响应式代理；
+      // 赋值本身仍触发依赖（loaded/config/sites 等属性变化），组件按需读取即可。
+      this.loaded = loaded ? markRaw(loaded) : null
+      this.config = loaded?.config ? markRaw(loaded.config) : null
+      this.sites = loaded?.config?.sites ? markRaw(loaded.config.sites) : []
       this.enabled = loaded?.activeLine ?? ''
       this.sourceUrl = loaded?.sourceUrl ?? ''
       this.kind = loaded?.kind ?? 'single'
-      this.lines = loaded?.lines ?? []
+      this.lines = loaded?.lines ? markRaw(loaded.lines) : []
       this.format = loaded?.format ?? ''
       this.cacheHit = loaded?.cacheHit ?? false
       // 按线路缓存源能力统计（设置页线路列表展示；不额外请求后端）
@@ -307,7 +310,7 @@ export const useConfigStore = defineStore('config', {
     async ensureAddressGroups() {
       for (const sub of this.subscriptions) {
         try {
-          this.addressGroups[sub.url] = await api.getAddresses(sub.name, sub.url)
+          this.addressGroups[sub.url] = markRaw(await api.getAddresses(sub.name, sub.url))
         } catch {
           /* 单个订阅地址读取失败不影响其它订阅 */
         }
@@ -362,7 +365,14 @@ export const useConfigStore = defineStore('config', {
           this.applyLoaded(null)
         }
         void this.ensureAddressGroups()
-        ui.notify('已添加订阅', 'success')
+        if (res.error) {
+          ui.notify(
+            `已添加订阅，但自动启用失败：${res.error}。可在订阅列表中点击「启用线路」重试`,
+            'warning',
+          )
+        } else {
+          ui.notify('已添加订阅', 'success')
+        }
       } catch (e) {
         ui.notify('添加失败：' + api.formatError(e), 'error')
       }
@@ -411,7 +421,7 @@ export const useConfigStore = defineStore('config', {
       }
       const ui = useUiStore()
       try {
-        this.addressGroups[url] = await api.getAddresses(name, url)
+        this.addressGroups[url] = markRaw(await api.getAddresses(name, url))
         this.expanded[url] = true
       } catch (e) {
         ui.notify('读取地址失败：' + api.formatError(e), 'error')
@@ -535,7 +545,7 @@ export const useConfigStore = defineStore('config', {
     /** 读取源健康度记录（失败累计/禁用状态，用于变灰与自动切源） */
     async loadHealth() {
       try {
-        this.health = await api.sourceHealthList()
+        this.health = markRaw(await api.sourceHealthList())
         this.healthLoaded = true
       } catch {
         // 源健康度读取失败不影响主流程

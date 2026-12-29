@@ -19,9 +19,16 @@ import { fileURLToPath } from 'node:url'
 const argv = process.argv.slice(2)
 let distDir = 'dist'
 let outPath = null
+let variant = 'full'
 for (let i = 0; i < argv.length; i += 1) {
   if (argv[i] === '--dist') distDir = argv[++i]
   else if (argv[i] === '--out') outPath = argv[++i]
+  else if (argv[i] === '--variant') variant = argv[++i]
+  else if (argv[i].startsWith('--variant=')) variant = argv[i].slice('--variant='.length)
+}
+if (variant !== 'full' && variant !== 'lite') {
+  console.error(`[latest-json] 未知 variant：${variant}（可选 full / lite）`)
+  process.exit(1)
 }
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -44,19 +51,26 @@ function readSig(file) {
 }
 
 // Tauri v2 的 Windows 更新包就是 NSIS 安装包本体：url 指向 .exe，signature 取 .exe.sig。
-// （v1Compatible 的 .nsis.zip 仍识别，兼容旧产物。）
+// Full / Lite 使用独立文件名，分别生成 latest-full.json / latest-lite.json，避免串包更新。
 const PLATFORMS = [
-  { key: 'windows-x86_64', suffix: '_x64-setup.exe' },
-  { key: 'darwin-aarch64', suffix: '.app.tar.gz' },
+  {
+    key: 'windows-x86_64',
+    suffix: `-${variant}.exe`,
+    legacySuffix: variant === 'full' ? '_x64-setup.exe' : null,
+  },
+  // 极简通道只发布 Windows NSIS；macOS 仅走完整通道，避免 lite 清单混入 mac 更新包
+  ...(variant === 'full' ? [{ key: 'darwin-aarch64', suffix: '.app.tar.gz' }] : []),
 ]
 
 const platforms = {}
-for (const { key, suffix } of PLATFORMS) {
-  const file =
-    files.find((name) => name.endsWith(suffix)) ??
-    (key === 'windows-x86_64' ? files.find((name) => name.endsWith('.nsis.zip')) : undefined)
+for (const { key, suffix, legacySuffix } of PLATFORMS) {
+  let file = files.find((name) => name.endsWith(suffix))
+  if (!file && legacySuffix) file = files.find((name) => name.endsWith(legacySuffix))
+  if (!file && key === 'windows-x86_64' && variant === 'full') {
+    file = files.find((name) => name.endsWith('.nsis.zip'))
+  }
   if (!file) {
-    console.warn(`[latest-json] 跳过 ${key}：dist 里没有 *${suffix}`)
+    console.warn(`[latest-json] 跳过 ${key}（${variant}）：dist 里没有 *${suffix}`)
     continue
   }
   const signature = readSig(file)
@@ -77,9 +91,12 @@ if (!Object.keys(platforms).length) {
 
 const payload = {
   version,
+  variant,
   notes: process.env.UPDATE_NOTES || '',
   pub_date: new Date().toISOString(),
   platforms,
 }
 writeFileSync(out, `${JSON.stringify(payload, null, 2)}\n`, 'utf8')
-console.log(`[latest-json] 已生成 ${out}（version=${version}，平台：${Object.keys(platforms).join(', ')}）`)
+console.log(
+  `[latest-json] 已生成 ${out}（variant=${variant}，version=${version}，平台：${Object.keys(platforms).join(', ')}）`,
+)

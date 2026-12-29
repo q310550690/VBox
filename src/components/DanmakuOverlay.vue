@@ -1,7 +1,7 @@
 <!-- 弹幕叠加层：轻量 DOM 轨道渲染，暂停时保留画面并冻结位移（不重新入场、不回退）。 -->
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import type { DanmakuFontFamily, DanmakuOverlayItem } from '@/types'
+import type { DanmakuFontFamily, DanmakuOverlayItem, PlayerState } from '@/types'
 import {
   DEFAULT_DANMAKU_FONT_FAMILY,
   DEFAULT_DANMAKU_FONT_WEIGHT,
@@ -13,7 +13,10 @@ import {
 const props = withDefaults(
   defineProps<{
     items: DanmakuOverlayItem[]
-    currentTime: number
+    /** 静态/外部驱动的当前时间（秒）；提供 playerState 时改用其 positionSec */
+    currentTime?: number
+    /** 宿主播放状态：由本组件直接读取 positionSec，避免父组件因 5Hz 进度而重渲染 */
+    playerState?: PlayerState
     /** 是否在播放；暂停时只冻结位置，不隐藏也不清空当前弹幕 */
     playing: boolean
     enabled: boolean
@@ -35,6 +38,7 @@ const props = withDefaults(
     color?: string
   }>(),
   {
+    currentTime: 0,
     epoch: 0,
     speed: 150,
     fontSize: 16,
@@ -60,6 +64,10 @@ interface ActiveComment {
 }
 
 const host = ref<HTMLElement | null>(null)
+/** 供本组件内部（watch / rAF）读取的当前时间；依赖在本组件内收集，不牵连父组件 */
+const resolvedTime = computed(() =>
+  props.playerState ? props.playerState.positionSec : props.currentTime,
+)
 const sorted = computed(() =>
   props.items
     .slice()
@@ -260,12 +268,12 @@ function tick(timestamp: number): void {
 
 watch(
   () => props.epoch,
-  () => resetAt(props.currentTime),
+  () => resetAt(resolvedTime.value),
 )
 
 watch(
   () => props.area,
-  () => resetAt(props.currentTime),
+  () => resetAt(resolvedTime.value),
 )
 
 // 字体 / 粗细 / 颜色设置即时应用到屏幕上的弹幕与新弹幕
@@ -284,7 +292,7 @@ watch(
 )
 
 watch(
-  () => props.currentTime,
+  resolvedTime,
   (time) => {
     const next = Math.max(0, Number(time) || 0)
     const predicted = clock
@@ -306,8 +314,8 @@ watch(
   () => props.playing,
   (playing) => {
     lastTs = 0
-    if (playing && Math.abs(Math.max(0, props.currentTime) - clock) > 1.2) {
-      resetAt(props.currentTime)
+    if (playing && Math.abs(Math.max(0, resolvedTime.value) - clock) > 1.2) {
+      resetAt(resolvedTime.value)
     }
   },
 )
@@ -324,7 +332,7 @@ function onResize(): void {
 
 onMounted(() => {
   measureStage()
-  resetAt(props.currentTime)
+  resetAt(resolvedTime.value)
   rafId = requestAnimationFrame(tick)
   if (typeof ResizeObserver !== 'undefined' && host.value) {
     resizeObserver = new ResizeObserver(onResize)

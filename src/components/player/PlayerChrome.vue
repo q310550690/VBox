@@ -290,7 +290,7 @@ const emit = defineEmits<{
       <DanmakuOverlay
         v-if="hasMedia"
         :items="danmakuItems"
-        :current-time="state.positionSec"
+        :player-state="state"
         :playing="state.status === 'playing' && !state.paused"
         :enabled="danmaku && danmakuItems.length > 0"
         :epoch="danmakuEpoch"
@@ -310,13 +310,7 @@ const emit = defineEmits<{
         :title="seriesName"
         :episode-label="episodeLabel"
         :episode-title="title"
-        :width="state.width"
-        :height="state.height"
-        :speed-bps="state.bufferSpeedBps"
-        :hwdec="state.hwdecCurrent"
-        :video-ready="state.videoReady"
-        :container-fps="state.containerFps"
-        :estimated-fps="state.estimatedFps"
+        :player-state="state"
         :audio-label="audioLabel"
         :visible="controlsVisible"
       />

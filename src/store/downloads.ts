@@ -3,6 +3,7 @@
 // 状态机：queued → downloading → (paused) → completed | failed；cancel 直接移除。
 import { defineStore } from 'pinia'
 import * as api from '@/api'
+import { detectMissingRuntime, promptMissingRuntime } from '@/utils/runtimePrompt'
 import type {
   DownloadAction,
   DownloadSettings,
@@ -25,6 +26,30 @@ const DEFAULT_SETTINGS: DownloadSettings = {
 
 /** 事件只订阅一次：store 常驻，页面卸载不取消（避免多次进入下载页重复监听） */
 let unlistenProgress: (() => void) | null = null
+
+/** 下载进度合帧窗口：后端单任务最少间隔 400ms，多条任务并发时按此窗口批量 upsert */
+const PROGRESS_BATCH_MS = 100
+let pendingProgress: Map<string, DownloadTask> | null = null
+let progressTimer: number | null = null
+
+function clearPendingProgress(): void {
+  pendingProgress = null
+  if (progressTimer !== null) {
+    window.clearTimeout(progressTimer)
+    progressTimer = null
+  }
+}
+
+/** 把新快照中真正变化的字段就地写入任务对象（避免整条替换触发整列表重渲染） */
+function patchTask(target: DownloadTask, next: DownloadTask): void {
+  const dst = target as unknown as Record<string, unknown>
+  const src = next as unknown as Record<string, unknown>
+  for (const key of Object.keys(src)) {
+    const value = src[key]
+    if (value === undefined) continue
+    if (!Object.is(dst[key], value)) dst[key] = value
+  }
+}
 
 export const useDownloadsStore = defineStore('downloads', {
   state: () => ({
@@ -77,12 +102,18 @@ export const useDownloadsStore = defineStore('downloads', {
   },
 
   actions: {
+    /** 整体替换任务列表（丢弃尚未应用的旧进度事件，避免覆盖最新控制结果） */
+    setTasks(list: DownloadTask[]) {
+      clearPendingProgress()
+      this.tasks = list
+    },
+
     async load() {
       if (this.loading) return
       this.loading = true
       this.error = ''
       try {
-        this.tasks = await api.downloadList()
+        this.setTasks(await api.downloadList())
       } catch (e) {
         this.error = api.formatError(e)
       } finally {
@@ -98,7 +129,7 @@ export const useDownloadsStore = defineStore('downloads', {
     /** 重新拉取任务列表（新建 / 控制后由后端返回列表覆盖的补充入口） */
     async refresh() {
       try {
-        this.tasks = await api.downloadList()
+        this.setTasks(await api.downloadList())
         this.error = ''
       } catch (e) {
         this.error = api.formatError(e)
@@ -143,16 +174,43 @@ export const useDownloadsStore = defineStore('downloads', {
       this.listening = true
       try {
         const { listen } = await import('@tauri-apps/api/event')
-        unlistenProgress = await listen<DownloadTask>('download-progress', (event) => {
-          const task = event.payload
-          if (!task || !task.id) return
+        const applyTask = (task: DownloadTask) => {
           const index = this.tasks.findIndex((t) => t.id === task.id)
           if (index >= 0) {
-            // 直接替换整条任务：后端下发的是完整快照（进度/速度/状态/错误）
-            this.tasks[index] = task
+            // 同一任务多次事件在合帧窗口内只保留最新快照，字段级写入
+            patchTask(this.tasks[index], task)
           } else {
             this.tasks.push(task)
             this.tasks.sort((a, b) => b.createdAt - a.createdAt)
+          }
+        }
+        const flushProgress = () => {
+          progressTimer = null
+          const batch = pendingProgress
+          pendingProgress = null
+          if (!batch) return
+          for (const task of batch.values()) {
+            applyTask(task)
+            if (task.status === 'failed' && task.error) {
+              const missing = detectMissingRuntime(task.error)
+              if (missing) {
+                void promptMissingRuntime(missing, {
+                  reason: task.error,
+                  onInstalled: async () => {
+                    await this.control(task.id, 'retry')
+                  },
+                })
+              }
+            }
+          }
+        }
+        unlistenProgress = await listen<DownloadTask>('download-progress', (event) => {
+          const task = event.payload
+          if (!task || !task.id) return
+          if (!pendingProgress) pendingProgress = new Map()
+          pendingProgress.set(task.id, task)
+          if (progressTimer === null) {
+            progressTimer = window.setTimeout(flushProgress, PROGRESS_BATCH_MS)
           }
         })
       } catch (e) {
@@ -171,7 +229,7 @@ export const useDownloadsStore = defineStore('downloads', {
     /** 任务控制：暂停 / 继续 / 取消 / 重试；返回是否成功（失败文案见 store.error） */
     async control(id: string, action: DownloadAction): Promise<boolean> {
       try {
-        this.tasks = await api.downloadControl(id, action)
+        this.setTasks(await api.downloadControl(id, action))
         this.error = ''
         return true
       } catch (e) {
@@ -183,7 +241,7 @@ export const useDownloadsStore = defineStore('downloads', {
     /** 删除任务记录；removeFile=false 时保留已下载文件 */
     async remove(id: string, removeFile = false): Promise<boolean> {
       try {
-        this.tasks = await api.downloadRemove(id, removeFile)
+        this.setTasks(await api.downloadRemove(id, removeFile))
         this.error = ''
         return true
       } catch (e) {
@@ -197,7 +255,7 @@ export const useDownloadsStore = defineStore('downloads', {
       if (!ids.length) return true
       try {
         for (const id of ids) {
-          this.tasks = await api.downloadControl(id, action)
+          this.setTasks(await api.downloadControl(id, action))
         }
         this.error = ''
         return true
@@ -215,9 +273,9 @@ export const useDownloadsStore = defineStore('downloads', {
           const task = this.tasks.find((t) => t.id === id)
           if (!task) continue
           if (task.status === 'paused') {
-            this.tasks = await api.downloadControl(id, 'resume')
+            this.setTasks(await api.downloadControl(id, 'resume'))
           } else if (task.status === 'failed') {
-            this.tasks = await api.downloadControl(id, 'retry')
+            this.setTasks(await api.downloadControl(id, 'retry'))
           }
         }
         this.error = ''

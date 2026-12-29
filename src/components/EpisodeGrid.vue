@@ -89,7 +89,8 @@ onMounted(() => {
   gap: var(--space-2);
 }
 
-/* 集数按钮：填充式（凹槽底、零描边），与输入框/次级按钮同一套语言 */
+/* 集数按钮：与默认 el-button（L3 轻底）保持同一套背景/文字色：
+   静止 --el-fill-color / --el-text-color-regular，悬停 --fill-1 / --el-text-color-primary */
 .ep-chip {
   min-width: 0;
   height: 32px;
@@ -97,8 +98,8 @@ onMounted(() => {
   overflow: hidden;
   border: 0;
   border-radius: var(--radius-sm);
-  background: var(--surface-inset);
-  color: var(--text-regular);
+  background: var(--el-fill-color);
+  color: var(--el-text-color-regular);
   font: inherit;
   font-size: 13px;
   line-height: 1;
@@ -111,8 +112,8 @@ onMounted(() => {
 }
 
 .ep-chip:hover {
-  background: color-mix(in srgb, var(--el-color-primary) 10%, var(--surface-inset));
-  color: var(--text);
+  background: var(--fill-1);
+  color: var(--el-text-color-primary);
 }
 
 /* 当前集：--accent 底 + --text-on-accent 文字 */

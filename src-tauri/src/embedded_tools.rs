@@ -64,17 +64,53 @@ fn plain_path(path: PathBuf) -> PathBuf {
     }
 }
 
-/// 启动时探测随包 Python/Node 并注册（找不到就保持「没有内置」）。
-pub fn init(app: &AppHandle) {
+/// 在线安装的运行时根目录（`<app_data_dir>/runtime`）。
+pub(crate) fn managed_root(data_dir: &Path) -> PathBuf {
+    data_dir.join("runtime")
+}
+
+pub(crate) fn managed_python(data_dir: &Path) -> PathBuf {
+    managed_root(data_dir).join("python").join(PYTHON_EXE)
+}
+
+pub(crate) fn managed_node(data_dir: &Path) -> PathBuf {
+    managed_root(data_dir).join("node").join(NODE_EXE)
+}
+
+fn existing_file(path: PathBuf) -> Option<PathBuf> {
+    path.is_file().then(|| plain_path(path))
+}
+
+/// 重新应用 Python / Node 运行时路径：优先随包内置，其次在线安装目录。
+/// 安装/卸载运行时后调用，无需重启应用。
+pub fn apply(app: &AppHandle) {
     let resource_dir = app.path().resource_dir().ok().map(plain_path);
-    if let Some(path) = find_bundled(resource_dir.as_deref(), PYTHON_SUBDIR, PYTHON_EXE) {
-        let text = path_text(&path);
-        vbox_core::python::set_bundled(Some(&text));
+    let data_dir = app.path().app_data_dir().ok().map(plain_path);
+    let python = find_bundled(resource_dir.as_deref(), PYTHON_SUBDIR, PYTHON_EXE)
+        .or_else(|| data_dir.as_deref().and_then(|dir| existing_file(managed_python(dir))));
+    match python {
+        Some(path) => vbox_core::python::set_bundled(Some(&path_text(&path))),
+        None => vbox_core::python::set_bundled(None),
     }
-    if let Some(path) = find_bundled(resource_dir.as_deref(), NODE_SUBDIR, NODE_EXE) {
-        let text = path_text(&path);
-        vbox_core::node::set_bundled(Some(&text));
+    let node = find_bundled(resource_dir.as_deref(), NODE_SUBDIR, NODE_EXE)
+        .or_else(|| data_dir.as_deref().and_then(|dir| existing_file(managed_node(dir))));
+    match node {
+        Some(path) => vbox_core::node::set_bundled(Some(&path_text(&path))),
+        None => vbox_core::node::set_bundled(None),
     }
+}
+
+pub(crate) fn bundled_python(resource_dir: Option<&Path>) -> Option<PathBuf> {
+    find_bundled(resource_dir, PYTHON_SUBDIR, PYTHON_EXE)
+}
+
+pub(crate) fn bundled_node(resource_dir: Option<&Path>) -> Option<PathBuf> {
+    find_bundled(resource_dir, NODE_SUBDIR, NODE_EXE)
+}
+
+/// 启动时探测随包/在线安装的 Python/Node 并注册（找不到就保持「没有内置」）。
+pub fn init(app: &AppHandle) {
+    apply(app);
 }
 
 /// 内置运行时候选路径（按优先级）：
@@ -101,11 +137,15 @@ fn find_bundled(resource_dir: Option<&Path>, subdir: &str, exe: &str) -> Option<
         candidates.push(dir.join(subdir).join(exe));
         candidates.push(dir.join("resources").join(name).join(exe));
         candidates.push(dir.join(name).join(exe));
-        if let Some(root) = dir.parent().and_then(Path::parent) {
-            candidates.push(root.join(subdir).join(exe));
+        if cfg!(debug_assertions) {
+            if let Some(root) = dir.parent().and_then(Path::parent) {
+                candidates.push(root.join(subdir).join(exe));
+            }
         }
     }
-    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join(subdir).join(exe));
+    if cfg!(debug_assertions) {
+        candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join(subdir).join(exe));
+    }
     candidates
         .into_iter()
         .find(|path| path.is_file())

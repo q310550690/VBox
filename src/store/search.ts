@@ -6,8 +6,10 @@
 // - 分页没有按钮：页面滚动到底部时 `loadMore` 追加一页（结果已在内存，纯前端分页）；
 // - 单站刷新只重新请求该站点（后端 scope='current'），不打断其它站点结果；
 // - 关键词历史与热搜都持久化在 localStorage。
+import { markRaw } from 'vue'
 import { defineStore } from 'pinia'
 import * as api from '@/api'
+import { detectMissingRuntime, promptMissingRuntime } from '@/utils/runtimePrompt'
 import type { DoubanHome, SearchHit } from '@/types'
 
 const HISTORY_KEY = 'vbox.search.history'
@@ -47,6 +49,11 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
 
 function hitKey(hit: SearchHit): string {
   return `${hit.siteKey}:${hit.id}`
+}
+
+/** 搜索结果项只读且可能成百上千：跳过深层响应式代理，只保留列表本身的响应式 */
+function rawHits(items: SearchHit[]): SearchHit[] {
+  return (items ?? []).map((item) => markRaw(item))
 }
 
 /** 参与搜索的站点（页面从 config store 传入，避免 store 依赖配置 store） */
@@ -307,7 +314,7 @@ export const useSearchStore = defineStore('search', {
               })
               if (seq !== this.searchSeq) return
               const known = new Set(group.hits.map(hitKey))
-              for (const hit of res.items) {
+              for (const hit of rawHits(res.items)) {
                 const id = hitKey(hit)
                 if (!known.has(id)) {
                   known.add(id)
@@ -382,6 +389,7 @@ export const useSearchStore = defineStore('search', {
       if (seq !== this.searchSeq) return
       const concurrency = Math.min(Math.max(1, threads), sites.length)
       let cursor = 0
+      let promptRequested = false
 
       const worker = async () => {
         while (true) {
@@ -405,7 +413,7 @@ export const useSearchStore = defineStore('search', {
               `「${site.name}」搜索`,
             )
             if (seq !== this.searchSeq) return
-            group.hits = res.items
+            group.hits = rawHits(res.items)
             group.total = res.total
             group.nextPage = res.hasMore ? res.page + 1 : 0
             if (res.items.length && !this.arrived.includes(site.key)) this.arrived.push(site.key)
@@ -415,9 +423,20 @@ export const useSearchStore = defineStore('search', {
             group.hits = []
             group.total = 0
             group.nextPage = 0
-            group.error = api.formatError(e)
+            const message = api.formatError(e)
+            group.error = message
             // 前端 25s 兜底超时和「站点报错」分开统计（对应 TVBox 顶部的「超时 N」）
             group.status = String((e as Error)?.message || e).includes('超时') ? 'timeout' : 'error'
+            if (!promptRequested) {
+              const missing = detectMissingRuntime(message)
+              if (missing) {
+                promptRequested = true
+                void promptMissingRuntime(missing, {
+                  reason: message,
+                  onInstalled: () => this.searchAll(sites),
+                })
+              }
+            }
           } finally {
             if (seq === this.searchSeq) group.loading = false
           }
@@ -453,7 +472,7 @@ export const useSearchStore = defineStore('search', {
           page: 1,
           pageSize: SEARCH_FETCH_SIZE,
         })
-        group.hits = res.items
+        group.hits = rawHits(res.items)
         group.total = res.total
         group.nextPage = res.hasMore ? res.page + 1 : 0
         this.visible[key] = SEARCH_PAGE_SIZE
@@ -462,8 +481,16 @@ export const useSearchStore = defineStore('search', {
         group.hits = []
         group.total = 0
         group.nextPage = 0
-        group.error = api.formatError(e)
+        const message = api.formatError(e)
+        group.error = message
         group.status = String((e as Error)?.message || e).includes('超时') ? 'timeout' : 'error'
+        const missing = detectMissingRuntime(message)
+        if (missing) {
+          void promptMissingRuntime(missing, {
+            reason: message,
+            onInstalled: () => this.refreshCurrent(sites),
+          })
+        }
       } finally {
         group.loading = false
       }

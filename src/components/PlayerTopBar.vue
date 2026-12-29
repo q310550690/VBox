@@ -5,9 +5,12 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { formatSpeed } from '@/utils/format'
+import type { PlayerState } from '@/types'
 
 const props = withDefaults(
   defineProps<{
+    /** 宿主播放状态：直接读取本组件需要的高频字段，避免父组件重渲染 */
+    playerState?: PlayerState
     /** 剧集名称（详情页的片名，不是单集标题） */
     title?: string
     /** 当前集文案，如「第 3 集」 */
@@ -33,6 +36,7 @@ const props = withDefaults(
     visible?: boolean
   }>(),
   {
+    playerState: undefined,
     title: '',
     episodeLabel: '',
     episodeTitle: '',
@@ -48,20 +52,28 @@ const props = withDefaults(
   },
 )
 
+const effectiveWidth = computed(() => props.playerState?.width ?? props.width)
+const effectiveHeight = computed(() => props.playerState?.height ?? props.height)
+const effectiveSpeed = computed(() => props.playerState?.bufferSpeedBps ?? props.speedBps)
+const effectiveHwdec = computed(() => props.playerState?.hwdecCurrent ?? props.hwdec)
+const effectiveVideoReady = computed(() => props.playerState?.videoReady ?? props.videoReady)
+const effectiveContainerFps = computed(() => props.playerState?.containerFps ?? props.containerFps)
+const effectiveEstimatedFps = computed(() => props.playerState?.estimatedFps ?? props.estimatedFps)
+
 /** 分辨率文案：宽高清一不可时显示 -- */
 const resolution = computed(() => {
-  if (!props.width || !props.height) return '--'
-  return `${props.width}×${props.height}`
+  if (!effectiveWidth.value || !effectiveHeight.value) return '--'
+  return `${effectiveWidth.value}×${effectiveHeight.value}`
 })
 
 /** 下载/缓冲速度 */
 const speedText = computed(() =>
-  props.speedBps > 0 ? formatSpeed(props.speedBps) : '0 KB/s',
+  effectiveSpeed.value > 0 ? formatSpeed(effectiveSpeed.value) : '0 KB/s',
 )
 
 /** 帧率：容器优先，否则用估算值 */
 const fpsText = computed(() => {
-  const fps = props.containerFps || props.estimatedFps
+  const fps = effectiveContainerFps.value || effectiveEstimatedFps.value
   if (!(fps > 0)) return ''
   return `${fps >= 100 ? fps.toFixed(0) : fps.toFixed(1)} fps`
 })
@@ -70,8 +82,8 @@ const fpsText = computed(() => {
     不等于软解（#9 的误报来源）。只有已有真实视频帧（videoReady）时为空才显示软解；
     否则显示「等待硬解」。显式 `no` 才是用户主动关闭硬解。 */
 const decodeText = computed(() => {
-  const hw = (props.hwdec || '').trim().toLowerCase()
-  if (!hw) return props.videoReady ? '软解' : '等待硬解'
+  const hw = (effectiveHwdec.value || '').trim().toLowerCase()
+  if (!hw) return effectiveVideoReady.value ? '软解' : '等待硬解'
   if (hw === 'no') return '软解'
   return `硬解 ${hw}`
 })

@@ -44,8 +44,10 @@ const FavoritesView = () => import('@/views/favorites/index.vue')
 const HistoryView = () => import('@/views/history/index.vue')
 const DownloadsView = () => import('@/views/downloads/index.vue')
 const LogWindowView = () => import('@/views/log-window/index.vue')
+const PluginDocsWindowView = () => import('@/views/plugin-docs-window/index.vue')
 const PlayerWindowView = () => import('@/views/player-window/index.vue')
 const SettingsView = () => import('@/views/settings/index.vue')
+const PluginCenterView = () => import('@/views/plugins/PluginCenter.vue')
 // /plugin/... 只匹配路由；真正的插件页面由 DefaultLayout 中常驻的 PluginHost 渲染，
 // 这样切到收藏/历史/下载再回来不会卸载 iframe 与会话。
 const PluginRoutePlaceholder = () => import('@/views/plugin/placeholder.vue')
@@ -186,6 +188,12 @@ const routes: RouteRecordRaw[] = [
     meta: { title: '播放器' },
   },
   {
+    path: '/plugins',
+    name: 'plugin-center',
+    component: PluginCenterView,
+    meta: { title: '插件中心', nav: 'plugin' },
+  },
+  {
     path: '/plugin/:key/:page?',
     name: 'plugin',
     component: PluginRoutePlaceholder,
@@ -210,6 +218,13 @@ const routes: RouteRecordRaw[] = [
     name: 'log-window',
     component: LogWindowView,
     meta: { title: '运行日志', nav: 'settings' },
+  },
+  // 独立插件开发文档窗口（由 Rust 打开，不经过主布局）
+  {
+    path: '/plugin-docs-window',
+    name: 'plugin-docs-window',
+    component: PluginDocsWindowView,
+    meta: { title: '插件开发文档' },
   },
   { path: '/:pathMatch(.*)*', redirect: '/vod' },
 ]
