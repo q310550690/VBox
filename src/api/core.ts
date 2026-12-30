@@ -516,6 +516,36 @@ export function extSetEnabled(id: string, enabled: boolean) {
   return invoke<AppPluginOverview>('ext_set_enabled', { id, enabled })
 }
 
+/** 保存单个应用插件的独立设置（代理覆盖 + 权限启用状态） */
+export function extSetPluginSettings(
+  id: string,
+  proxyMode: string,
+  customProxy: string,
+  disabledPermissions: string[],
+) {
+  return invoke<AppPluginOverview>('ext_set_plugin_settings', {
+    id,
+    proxyMode,
+    customProxy,
+    disabledPermissions,
+  })
+}
+
+/** 保存单个开发插件的独立设置 */
+export function extDevSetPluginSettings(
+  key: string,
+  proxyMode: string,
+  customProxy: string,
+  disabledPermissions: string[],
+) {
+  return invoke<ExtDevSessionInfo>('ext_dev_set_plugin_settings', {
+    key,
+    proxyMode,
+    customProxy,
+    disabledPermissions,
+  })
+}
+
 /** 卸载应用插件（删除插件程序与数据） */
 export function extUninstall(id: string) {
   return invoke<AppPluginOverview>('ext_uninstall', { id })

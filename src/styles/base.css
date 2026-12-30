@@ -234,6 +234,13 @@ img {
   --el-tag-border-radius: var(--radius-pill);
 }
 
+/* 指针拖拽排序期间：全局显示抓取光标并禁止选中文本 */
+body.is-pointer-reordering,
+body.is-pointer-reordering * {
+  cursor: grabbing !important;
+  user-select: none !important;
+}
+
 /* 弹窗类：对话框 / 消息框 / 抽屉 / 通知 */
 .el-dialog {
   --el-dialog-border-radius: var(--radius-lg);

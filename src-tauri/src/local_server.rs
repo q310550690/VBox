@@ -684,9 +684,11 @@ fn respond_file_range(
 /// 默认**不发 Referer**：不同图床的防盗链策略互相冲突——豆瓣必须带豆瓣 Referer，
 /// 而美图等 CDN 带豆瓣 Referer 会直接 403。需要 Referer 的源会在 URL 里带
 /// `@Referer=` 标记（`split_image_markers` 负责拆出来）。
-fn image_client() -> Result<reqwest::blocking::Client, String> {
+fn image_client(
+    proxy_override: &vbox_core::net::ProxyOverride,
+) -> Result<reqwest::blocking::Client, String> {
     static CLIENT: OnceLock<Mutex<Option<(String, reqwest::blocking::Client)>>> = OnceLock::new();
-    let key = vbox_core::net::config_key();
+    let key = proxy_override.cache_key();
     let mut guard = CLIENT
         .get_or_init(|| Mutex::new(None))
         .lock()
@@ -704,7 +706,7 @@ fn image_client() -> Result<reqwest::blocking::Client, String> {
     let builder = reqwest::blocking::Client::builder()
         .timeout(IMG_TIMEOUT)
         .default_headers(headers);
-    let client = vbox_core::net::apply_network(builder)
+    let client = vbox_core::net::apply_network_override(builder, proxy_override)
         .build()
         .map_err(|e| format!("create image client failed: {e}"))?;
     *guard = Some((key, client.clone()));
@@ -750,10 +752,12 @@ fn handle_img(request: Request, query: &str, ext: &Arc<ExtRuntime>) -> Result<()
     // 并注入该插件隔离 Cookie 容器里的登录态（收藏封面等需要）。
     // 会话 Cookie 覆盖 URL 自带的 cookie 标记，防止插件绕过白名单伪造 Cookie；
     // 无 sid 的老请求（影视源封面）保持原有行为不变。
+    let mut proxy_override = vbox_core::net::ProxyOverride::default();
     if let Some(sid) = params.get("sid").filter(|v| !v.trim().is_empty()) {
-        match ext.image_cookie_header(sid, &fetch_url) {
-            Ok(session_cookie) => {
+        match ext.image_request_context(sid, &fetch_url) {
+            Ok((session_cookie, plugin_proxy)) => {
                 cookie_header = session_cookie;
+                proxy_override = plugin_proxy;
             }
             Err(err) => {
                 return respond_text(
@@ -789,7 +793,7 @@ fn handle_img(request: Request, query: &str, ext: &Arc<ExtRuntime>) -> Result<()
     }
 
     let client = if ref_header.is_none() && ua_header.is_none() && cookie_header.is_none() {
-        match image_client() {
+        match image_client(&proxy_override) {
             Ok(client) => client,
             Err(e) => {
                 return respond_text(
@@ -805,6 +809,7 @@ fn handle_img(request: Request, query: &str, ext: &Arc<ExtRuntime>) -> Result<()
             ref_header.as_deref(),
             ua_header.as_deref(),
             cookie_header.as_deref(),
+            &proxy_override,
         ) {
             Ok(client) => client,
             Err(e) => {
@@ -1031,6 +1036,7 @@ fn build_image_client(
     referer: Option<&str>,
     user_agent: Option<&str>,
     cookie: Option<&str>,
+    proxy_override: &vbox_core::net::ProxyOverride,
 ) -> Result<reqwest::blocking::Client, String> {
     let mut headers = reqwest::header::HeaderMap::new();
     let ua = user_agent.unwrap_or(IMG_UA);
@@ -1050,7 +1056,7 @@ fn build_image_client(
     let builder = reqwest::blocking::Client::builder()
         .timeout(IMG_TIMEOUT)
         .default_headers(headers);
-    vbox_core::net::apply_network(builder)
+    vbox_core::net::apply_network_override(builder, proxy_override)
         .build()
         .map_err(|e| format!("create image client failed: {e}"))
 }
@@ -1362,8 +1368,12 @@ fn handle_stream(request: Request, ext: &Arc<ExtRuntime>, token: &str) -> Result
     let Some(source) = ext.direct_stream_info(token) else {
         return respond_text(request, 403, "forbidden: invalid or expired stream token", "text/plain; charset=utf-8");
     };
-    let (url, headers) = match source {
-        crate::app_plugins::DirectStreamSource::Remote { url, headers } => (url, headers),
+    let (url, headers, proxy_override) = match source {
+        crate::app_plugins::DirectStreamSource::Remote {
+            url,
+            headers,
+            proxy,
+        } => (url, headers, proxy),
         crate::app_plugins::DirectStreamSource::LocalFile { path } => {
             return serve_local_stream(request, &path);
         }
@@ -1389,7 +1399,7 @@ fn handle_stream(request: Request, ext: &Arc<ExtRuntime>, token: &str) -> Result
         .danger_accept_invalid_certs(true)
         .user_agent(IMG_UA)
         .default_headers(default_headers);
-    let client = vbox_core::net::apply_network(builder)
+    let client = vbox_core::net::apply_network_override(builder, &proxy_override)
         .build()
         .map_err(|e| format!("create stream client failed: {e}"))?;
     let mut req = client.get(&url);

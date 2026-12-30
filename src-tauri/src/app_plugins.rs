@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use url::Url;
+use vbox_core::net::{ProxyOverride, ProxyOverrideMode};
 
 pub const SDK_VERSION: &str = "1.14.0";
 
@@ -222,6 +223,13 @@ pub struct ExtPluginInfo {
     installed_at: u64,
     /// "local" 或安装来源 URL。
     source: String,
+    /// 插件级代理模式：global / direct / system / custom。
+    proxy_mode: ProxyOverrideMode,
+    custom_proxy: String,
+    /// 用户手动禁用的权限（清单声明但当前不生效）。
+    disabled_permissions: Vec<String>,
+    /// 当前实际生效的权限（= permissions - disabledPermissions）。
+    effective_permissions: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -425,6 +433,41 @@ struct ExtState {
     repos: Vec<String>,
 }
 
+/// 单个插件的独立设置（持久化在 `extensions.json` 的插件条目里）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct ExtPluginSettings {
+    #[serde(default)]
+    proxy_mode: ProxyOverrideMode,
+    #[serde(default)]
+    custom_proxy: String,
+    #[serde(default)]
+    disabled_permissions: Vec<String>,
+}
+
+impl ExtPluginSettings {
+    fn proxy_override(&self) -> ProxyOverride {
+        ProxyOverride {
+            mode: self.proxy_mode,
+            custom_proxy: self.custom_proxy.clone(),
+        }
+    }
+
+    fn effective_permissions(&self, declared: &[String]) -> Vec<String> {
+        declared
+            .iter()
+            .filter(|permission| !self.disabled_permissions.iter().any(|item| item == *permission))
+            .cloned()
+            .collect()
+    }
+
+    fn is_permission_disabled(&self, permission: &str) -> bool {
+        self.disabled_permissions
+            .iter()
+            .any(|item| item == permission)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ExtStateEntry {
@@ -434,6 +477,8 @@ struct ExtStateEntry {
     installed_at: u64,
     #[serde(default)]
     source: String,
+    #[serde(flatten)]
+    settings: ExtPluginSettings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -446,6 +491,8 @@ struct ExtDevStateEntry {
     /// 用户在 VBox 中显式填写的 dev server 地址；为空时回退清单里的 `dev.url`。
     #[serde(default)]
     dev_server: Option<String>,
+    #[serde(flatten)]
+    settings: ExtPluginSettings,
 }
 
 fn state_version() -> u32 {
@@ -534,6 +581,7 @@ impl ExtStore {
                 PathBuf::from(&entry.path),
                 entry.dev_server.clone(),
                 entry.enabled,
+                entry.settings.clone(),
             );
             runtime.upsert_dev(plugin);
         }
@@ -638,6 +686,8 @@ impl ExtStore {
                     }
                     let saved = state.plugins.get(&manifest.id);
                     let enabled = saved.map(|entry| entry.enabled).unwrap_or(true) && !safe_mode;
+                    let settings = saved.map(|entry| entry.settings.clone()).unwrap_or_default();
+                    let effective_permissions = settings.effective_permissions(&details.permissions);
                     plugins.push(ExtPluginInfo {
                         details,
                         enabled,
@@ -646,6 +696,10 @@ impl ExtStore {
                             .map(|entry| entry.source.clone())
                             .filter(|source| !source.is_empty())
                             .unwrap_or_else(|| "local".to_string()),
+                        proxy_mode: settings.proxy_mode,
+                        custom_proxy: settings.custom_proxy.clone(),
+                        disabled_permissions: settings.disabled_permissions.clone(),
+                        effective_permissions,
                     });
                 }
                 Err(err) => errors.push(format!("{dir_name}: {err}")),
@@ -839,6 +893,7 @@ impl ExtStore {
                     enabled: true,
                     installed_at,
                     source,
+                    settings: ExtPluginSettings::default(),
                 },
             );
             match state.save(&self.state_path) {
@@ -891,6 +946,7 @@ impl ExtStore {
                     enabled: true,
                     installed_at: 0,
                     source: "local".to_string(),
+                    settings: ExtPluginSettings::default(),
                 });
             entry.enabled = enabled;
             if let Err(err) = state.save(&self.state_path) {
@@ -902,6 +958,103 @@ impl ExtStore {
             self.runtime.revoke_installed(id);
         }
         Ok(self.overview())
+    }
+
+    /// 保存单个已安装插件的独立设置（代理覆盖 + 逐权限启用/禁用）。
+    pub fn set_plugin_settings(
+        &self,
+        id: &str,
+        proxy_mode: String,
+        custom_proxy: Option<String>,
+        disabled_permissions: Vec<String>,
+    ) -> Result<ExtOverview, String> {
+        validate_id(id)?;
+        let dir = self.root.join(id);
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() => {}
+            _ => return Err(format!("应用插件不存在: {id}")),
+        }
+        let manifest = read_manifest_from_dir(&dir)
+            .and_then(|manifest| validate_and_normalize(manifest, Some(&dir)))?;
+        if manifest.id != id {
+            return Err("插件目录与清单 id 不一致".to_string());
+        }
+        let existing = lock(&self.state)
+            .plugins
+            .get(id)
+            .map(|entry| entry.settings.clone())
+            .unwrap_or_default();
+        let next = normalize_plugin_settings(
+            &manifest.permissions,
+            &proxy_mode,
+            custom_proxy.as_deref(),
+            &disabled_permissions,
+            &existing,
+        )?;
+        {
+            let mut state = lock(&self.state);
+            let old_state = state.clone();
+            let entry = state.plugins.entry(id.to_string()).or_insert_with(|| ExtStateEntry {
+                enabled: true,
+                installed_at: 0,
+                source: "local".to_string(),
+                settings: ExtPluginSettings::default(),
+            });
+            entry.settings = next.clone();
+            if let Err(err) = state.save(&self.state_path) {
+                *state = old_state;
+                return Err(err);
+            }
+        }
+        self.runtime.update_plugin_settings(id, next);
+        Ok(self.overview())
+    }
+
+    /// 保存单个开发插件的独立设置。
+    pub fn dev_set_plugin_settings(
+        &self,
+        key: &str,
+        proxy_mode: String,
+        custom_proxy: Option<String>,
+        disabled_permissions: Vec<String>,
+    ) -> Result<ExtDevSessionInfo, String> {
+        let (declared, existing) = {
+            let devs = lock(&self.runtime.dev);
+            let dev = devs
+                .get(key)
+                .ok_or_else(|| "开发插件不存在".to_string())?;
+            (
+                dev.manifest.as_ref().map(|m| m.permissions.clone()).unwrap_or_default(),
+                dev.settings.clone(),
+            )
+        };
+        let next = normalize_plugin_settings(
+            &declared,
+            &proxy_mode,
+            custom_proxy.as_deref(),
+            &disabled_permissions,
+            &existing,
+        )?;
+        {
+            let mut state = lock(&self.state);
+            let old_state = state.clone();
+            let entry = state
+                .dev
+                .iter_mut()
+                .find(|entry| dev_key_for_path(&entry.path) == key)
+                .ok_or_else(|| "开发插件不存在".to_string())?;
+            entry.settings = next.clone();
+            if let Err(err) = state.save(&self.state_path) {
+                *state = old_state;
+                return Err(err);
+            }
+        }
+        self.runtime.update_plugin_settings(key, next);
+        let info = lock(&self.runtime.dev)
+            .get(key)
+            .map(DevPlugin::info)
+            .ok_or_else(|| "开发插件不存在".to_string())?;
+        Ok(info)
     }
 
     fn uninstall(&self, id: &str) -> Result<ExtOverview, String> {
@@ -1122,6 +1275,10 @@ pub struct ExtDevSessionInfo {
     permissions: Vec<String>,
     net: Vec<String>,
     contributes: ExtContributes,
+    proxy_mode: ProxyOverrideMode,
+    custom_proxy: String,
+    disabled_permissions: Vec<String>,
+    effective_permissions: Vec<String>,
 }
 
 /* ---------------- 插件 Cookie 容器 ---------------- */
@@ -1537,6 +1694,8 @@ struct RuntimeSession {
     cookie_jar: Arc<PluginCookieJar>,
     /// token 体系登录（`auth.openLogin` 的 `readyTokenKey`）捕获并持久化的令牌。
     auth_token: Arc<PluginTokenStore>,
+    /// 插件独立设置快照；设置变更时由 ExtRuntime 同步更新到所有已有会话。
+    settings: ExtPluginSettings,
 }
 
 impl RuntimeSession {
@@ -1550,10 +1709,14 @@ impl RuntimeSession {
             entry: self.manifest.entry.clone(),
             is_dev: self.is_dev,
             dev_base: self.dev_base.clone(),
-            permissions: self.manifest.permissions.clone(),
+            permissions: self.effective_permissions(),
             net: self.manifest.net.clone(),
             contributes: self.manifest.contributes.clone(),
         }
+    }
+
+    fn effective_permissions(&self) -> Vec<String> {
+        self.settings.effective_permissions(&self.manifest.permissions)
     }
 
     fn has_permission(&self, permission: &str) -> bool {
@@ -1561,6 +1724,11 @@ impl RuntimeSession {
             .permissions
             .iter()
             .any(|item| item == permission)
+            && !self.settings.is_permission_disabled(permission)
+    }
+
+    fn proxy_override(&self) -> ProxyOverride {
+        self.settings.proxy_override()
     }
 }
 
@@ -1576,11 +1744,13 @@ struct DevPlugin {
     enabled: bool,
     manifest: Option<ExtManifest>,
     error: Option<String>,
+    settings: ExtPluginSettings,
 }
 
 impl DevPlugin {
     fn info(&self) -> ExtDevSessionInfo {
         let manifest = self.manifest.as_ref();
+        let declared = manifest.map(|m| m.permissions.clone()).unwrap_or_default();
         ExtDevSessionInfo {
             key: self.key.clone(),
             root: self.root.to_string_lossy().into_owned(),
@@ -1593,11 +1763,15 @@ impl DevPlugin {
             enabled: self.enabled,
             available: manifest.is_some(),
             error: self.error.clone(),
-            permissions: manifest.map(|m| m.permissions.clone()).unwrap_or_default(),
+            effective_permissions: self.settings.effective_permissions(&declared),
+            permissions: declared,
             net: manifest.map(|m| m.net.clone()).unwrap_or_default(),
             contributes: manifest
                 .map(|m| m.contributes.clone())
                 .unwrap_or_default(),
+            proxy_mode: self.settings.proxy_mode,
+            custom_proxy: self.settings.custom_proxy.clone(),
+            disabled_permissions: self.settings.disabled_permissions.clone(),
         }
     }
 }
@@ -1628,6 +1802,8 @@ struct StreamToken {
     local_hls: bool,
     /// CENC 解密后的本地缓存文件；为 Some 时 `/stream` 直接从磁盘按 Range 返回。
     local_file: Option<PathBuf>,
+    /// 签发该流令牌的插件当前生效的代理覆盖。
+    proxy: ProxyOverride,
 }
 
 /// `/stream/<token>` 的上游来源。
@@ -1635,6 +1811,7 @@ pub enum DirectStreamSource {
     Remote {
         url: String,
         headers: Vec<(String, String)>,
+        proxy: ProxyOverride,
     },
     LocalFile {
         path: PathBuf,
@@ -1716,6 +1893,7 @@ impl ExtRuntime {
         manifest: ExtManifest,
         is_dev: bool,
         dev_server: Option<String>,
+        settings: ExtPluginSettings,
     ) -> Result<ExtSessionInfo, String> {
         let root = root
             .canonicalize()
@@ -1745,6 +1923,7 @@ impl ExtRuntime {
             dev_base,
             cookie_jar: Arc::new(PluginCookieJar::load(cookie_path)),
             auth_token: Arc::new(PluginTokenStore::load(auth_token_path)),
+            settings,
         };
         let info = session.info();
         {
@@ -1775,7 +1954,21 @@ impl ExtRuntime {
         session_id: &str,
         url: &str,
     ) -> Result<Option<String>, String> {
+        self.image_request_context(session_id, url)
+            .map(|(cookie, _)| cookie)
+    }
+
+    /// 与 [`Self::image_cookie_header`] 相同，但额外返回该插件当前生效的代理覆盖，
+    /// 供 local_server 下载图片时使用（插件关闭 media 权限后同样拒绝）。
+    pub fn image_request_context(
+        &self,
+        session_id: &str,
+        url: &str,
+    ) -> Result<(Option<String>, ProxyOverride), String> {
         let session = self.session(session_id)?;
+        if !session.has_permission("media") {
+            return Err(coded_error("E_PERMISSION_DENIED", "插件未启用 media 权限"));
+        }
         let parsed = Url::parse(url)
             .map_err(|err| coded_error("E_INVALID_ARGUMENT", format!("图片 URL 无效: {err}")))?;
         if parsed.scheme() != "http" && parsed.scheme() != "https" {
@@ -1790,9 +1983,10 @@ impl ExtRuntime {
                 "图片域名不在插件 net 白名单内",
             ));
         }
-        Ok(session
+        let cookie = session
             .cookie_jar
-            .request_header(&parsed, session.manifest.cookie_bridge()))
+            .request_header(&parsed, session.manifest.cookie_bridge());
+        Ok((cookie, session.proxy_override()))
     }
 
     pub fn set_session_owner(&self, session_id: &str, owner: &str) {
@@ -1835,6 +2029,29 @@ impl ExtRuntime {
         local_hls: bool,
         local_file: Option<PathBuf>,
     ) {
+        self.put_stream_token_with_proxy(
+            id,
+            sid,
+            expires_at_ms,
+            url,
+            headers,
+            local_hls,
+            local_file,
+            ProxyOverride::default(),
+        );
+    }
+
+    pub fn put_stream_token_with_proxy(
+        &self,
+        id: String,
+        sid: String,
+        expires_at_ms: u128,
+        url: String,
+        headers: Vec<(String, String)>,
+        local_hls: bool,
+        local_file: Option<PathBuf>,
+        proxy: ProxyOverride,
+    ) {
         lock(&self.stream_tokens).insert(
             id,
             StreamToken {
@@ -1844,6 +2061,7 @@ impl ExtRuntime {
                 headers,
                 local_hls,
                 local_file,
+                proxy,
             },
         );
     }
@@ -1894,7 +2112,23 @@ impl ExtRuntime {
         Some(DirectStreamSource::Remote {
             url: token.url.clone(),
             headers: token.headers.clone(),
+            proxy: token.proxy.clone(),
         })
+    }
+
+    /// 设置变更后同步到该插件的所有活动会话（已打开页面无需重开即可生效）以及开发插件快照。
+    pub fn update_plugin_settings(&self, key: &str, settings: ExtPluginSettings) {
+        {
+            let mut sessions = lock(&self.sessions);
+            for session in sessions.values_mut() {
+                if session.key == key {
+                    session.settings = settings.clone();
+                }
+            }
+        }
+        if let Some(dev) = lock(&self.dev).get_mut(key) {
+            dev.settings = settings;
+        }
     }
 
     fn remove_key(&self, key: &str) {
@@ -1932,6 +2166,7 @@ impl ExtRuntime {
             manifest,
             true,
             dev.dev_server.clone(),
+            dev.settings.clone(),
         )
     }
 
@@ -1992,14 +2227,19 @@ impl ExtRuntime {
 
     /// 重新读取清单并更新运行时登记（不修改持久化状态）。失败时保留条目并记录错误。
     pub fn reload_dev(&self, key: &str) -> Result<ExtDevSessionInfo, String> {
-        let (root, override_server, enabled) = {
+        let (root, override_server, enabled, settings) = {
             let devs = lock(&self.dev);
             let dev = devs
                 .get(key)
                 .ok_or_else(|| "开发插件不存在".to_string())?;
-            (dev.root.clone(), dev.override_server.clone(), dev.enabled)
+            (
+                dev.root.clone(),
+                dev.override_server.clone(),
+                dev.enabled,
+                dev.settings.clone(),
+            )
         };
-        let rebuilt = load_dev_plugin(key.to_string(), root, override_server, enabled);
+        let rebuilt = load_dev_plugin(key.to_string(), root, override_server, enabled, settings);
         let info = rebuilt.info();
         let error = rebuilt.error.clone();
         self.remove_key(key);
@@ -2206,7 +2446,7 @@ impl ExtRuntime {
             .timeout(Duration::from_millis(timeout_ms))
             // 挂上该插件会话隔离的 Cookie 容器：请求自动带 Cookie，响应 Set-Cookie 自动入库并落盘。
             .cookie_provider(session.cookie_jar.clone());
-        let client = vbox_core::net::apply_network(builder)
+        let client = vbox_core::net::apply_network_override(builder, &session.proxy_override())
             .build()
             .map_err(|err| coded_error("E_INTERNAL", format!("创建 HTTP 客户端失败: {err}")))?;
         let mut current_url = url;
@@ -2468,6 +2708,7 @@ fn load_dev_plugin(
     root: PathBuf,
     override_server: Option<String>,
     enabled: bool,
+    settings: ExtPluginSettings,
 ) -> DevPlugin {
     let raw_override = override_server.and_then(|text| {
         let trimmed = text.trim();
@@ -2488,6 +2729,7 @@ fn load_dev_plugin(
                 enabled,
                 manifest: None,
                 error: Some(err),
+                settings,
             };
         }
     };
@@ -2502,6 +2744,7 @@ fn load_dev_plugin(
                 enabled,
                 manifest: None,
                 error: Some("开发插件路径不是目录".to_string()),
+                settings,
             };
         }
         Err(err) => {
@@ -2513,6 +2756,7 @@ fn load_dev_plugin(
                 enabled,
                 manifest: None,
                 error: Some(format!("开发目录不存在或无法读取: {err}")),
+                settings,
             };
         }
     };
@@ -2539,6 +2783,7 @@ fn load_dev_plugin(
             enabled,
             manifest: Some(manifest),
             error: None,
+            settings,
         },
         Err(err) => DevPlugin {
             key,
@@ -2548,6 +2793,7 @@ fn load_dev_plugin(
             enabled,
             manifest: None,
             error: Some(err),
+            settings,
         },
     }
 }
@@ -2608,7 +2854,7 @@ fn plugin_boot_injection(session: &RuntimeSession) -> String {
         "sdkVersion": SDK_VERSION,
         "hostVersion": env!("CARGO_PKG_VERSION"),
         "isDev": session.is_dev,
-        "permissions": session.manifest.permissions.clone(),
+        "permissions": session.effective_permissions(),
     });
     let boot_text = boot
         .to_string()
@@ -2789,6 +3035,58 @@ pub fn start_dev_watcher(app: AppHandle) {
             last.retain(|key, _| current_keys.contains(key));
         }
     });
+}
+
+/// 校验并规范化插件独立设置输入；禁用列表只保留清单声明的权限。
+fn normalize_plugin_settings(
+    declared: &[String],
+    proxy_mode: &str,
+    custom_proxy: Option<&str>,
+    disabled_permissions: &[String],
+    existing: &ExtPluginSettings,
+) -> Result<ExtPluginSettings, String> {
+    let mode = match proxy_mode.trim() {
+        "global" => ProxyOverrideMode::Global,
+        "direct" => ProxyOverrideMode::Direct,
+        "system" => ProxyOverrideMode::System,
+        "custom" => ProxyOverrideMode::Custom,
+        other => {
+            return Err(coded_error(
+                "E_INVALID_ARGUMENT",
+                format!("未知的代理模式: {other}"),
+            ))
+        }
+    };
+    let custom = match mode {
+        ProxyOverrideMode::Custom => {
+            let raw = custom_proxy.unwrap_or("").trim();
+            if raw.is_empty() {
+                return Err(coded_error("E_INVALID_ARGUMENT", "请填写自定义代理地址"));
+            }
+            vbox_core::net::normalize_proxy_url(raw).ok_or_else(|| {
+                coded_error(
+                    "E_INVALID_ARGUMENT",
+                    "自定义代理地址无效（仅支持 http/https，可省略 http://）",
+                )
+            })?
+        }
+        _ => custom_proxy
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| existing.custom_proxy.clone()),
+    };
+    let mut disabled = Vec::new();
+    for permission in disabled_permissions {
+        if declared.iter().any(|item| item == permission) && !disabled.contains(permission) {
+            disabled.push(permission.clone());
+        }
+    }
+    Ok(ExtPluginSettings {
+        proxy_mode: mode,
+        custom_proxy: custom,
+        disabled_permissions: disabled,
+    })
 }
 
 fn validate_storage_key(key: &str) -> Result<(), String> {
@@ -3030,7 +3328,13 @@ impl ExtStore {
         }
         let path = root.to_string_lossy().into_owned();
         let key = dev_key_for_path(&path);
-        let mut plugin = load_dev_plugin(key.clone(), root, override_server.clone(), true);
+        let mut plugin = load_dev_plugin(
+            key.clone(),
+            root,
+            override_server.clone(),
+            true,
+            ExtPluginSettings::default(),
+        );
         let Some(manifest) = plugin.manifest.as_ref() else {
             return Err(plugin
                 .error
@@ -3049,6 +3353,7 @@ impl ExtStore {
                 .find(|entry| dev_key_for_path(&entry.path) == key)
             {
                 plugin.enabled = entry.enabled;
+                plugin.settings = entry.settings.clone();
                 entry.path = path;
                 entry.dev_server = override_server;
             } else {
@@ -3056,6 +3361,7 @@ impl ExtStore {
                     path,
                     enabled: true,
                     dev_server: override_server,
+                    settings: ExtPluginSettings::default(),
                 });
             }
             if let Err(err) = state.save(&self.state_path) {
@@ -3074,20 +3380,21 @@ impl ExtStore {
         dev_server: Option<&str>,
     ) -> Result<ExtDevSessionInfo, String> {
         let override_server = normalize_dev_server_input(dev_server)?;
-        let (path, enabled) = {
+        let (path, enabled, settings) = {
             let state = lock(&self.state);
             let entry = state
                 .dev
                 .iter()
                 .find(|entry| dev_key_for_path(&entry.path) == key)
                 .ok_or_else(|| "开发插件不存在".to_string())?;
-            (entry.path.clone(), entry.enabled)
+            (entry.path.clone(), entry.enabled, entry.settings.clone())
         };
         let plugin = load_dev_plugin(
             key.to_string(),
             PathBuf::from(&path),
             override_server.clone(),
             enabled,
+            settings,
         );
         if plugin.manifest.is_none() {
             return Err(plugin
@@ -3208,16 +3515,16 @@ impl ExtStore {
         if manifest.id != key {
             return Err("插件目录与清单 id 不一致".to_string());
         }
-        let enabled = lock(&self.state)
+        let (enabled, settings) = lock(&self.state)
             .plugins
             .get(key)
-            .map(|entry| entry.enabled)
-            .unwrap_or(true);
+            .map(|entry| (entry.enabled, entry.settings.clone()))
+            .unwrap_or((true, ExtPluginSettings::default()));
         if !enabled {
             return Err("插件已停用，请先在设置中启用".to_string());
         }
         self.runtime
-            .create_session(key.to_string(), dir, manifest, false, None)
+            .create_session(key.to_string(), dir, manifest, false, None, settings)
     }
 
     fn runtime_session_with_permission(
@@ -3229,7 +3536,7 @@ impl ExtStore {
         if !session.has_permission(permission) {
             return Err(coded_error(
                 "E_PERMISSION_DENIED",
-                format!("插件未声明 {permission} 权限"),
+                format!("插件未启用 {permission} 权限（未声明或已被用户禁用）"),
             ));
         }
         Ok(session)
@@ -3512,13 +3819,16 @@ impl ExtStore {
         raw_url: &str,
         headers: &[(String, String)],
         raw_key: &str,
+        proxy: &ProxyOverride,
     ) -> Result<PathBuf, String> {
         crate::media_crypto::parse_decrypt_key(raw_key)
             .map_err(|err| coded_error("E_INVALID_ARGUMENT", err))?;
         let cache_dir = lock(&self.runtime.media_cache_root)
             .clone()
             .ok_or_else(|| coded_error("E_INTERNAL", "媒体缓存目录尚未初始化"))?;
-        crate::media_crypto::fetch_and_decrypt_to_cache(&cache_dir, raw_url, headers, raw_key)
+        crate::media_crypto::fetch_and_decrypt_to_cache_with_proxy(
+            &cache_dir, raw_url, headers, raw_key, proxy,
+        )
             .map_err(|err| {
                 if err.contains("下载") || err.contains("HTTP") || err.contains("读取") || err.contains("过大") || err.contains("为空") {
                     coded_error("E_NETWORK", err)
@@ -3626,13 +3936,14 @@ impl ExtStore {
             .map(str::trim)
             .filter(|value| !value.is_empty());
         let is_hls = crate::hls_proxy::is_hls_url(raw_url);
+        let proxy_override = session.proxy_override();
         if let (Some(raw_key), false) = (decrypt_key, is_hls) {
-            let local_path = self.open_cenc_cache_file(raw_url, &headers, raw_key)?;
+            let local_path = self.open_cenc_cache_file(raw_url, &headers, raw_key, &proxy_override)?;
             let id = next_token();
             let base = vbox_core::proxy::local_base()
                 .ok_or_else(|| coded_error("E_INTERNAL", "本地服务尚未就绪"))?;
             let proxy_url = format!("{}/stream/{id}", base.trim_end_matches('/'));
-            self.runtime.put_stream_token(
+            self.runtime.put_stream_token_with_proxy(
                 id.clone(),
                 session_id.to_string(),
                 expires_at,
@@ -3640,6 +3951,7 @@ impl ExtStore {
                 Vec::new(),
                 false,
                 Some(local_path),
+                proxy_override.clone(),
             );
             return Ok(json!({
                 "url": proxy_url,
@@ -3651,7 +3963,7 @@ impl ExtStore {
         // HLS 源交给 HlsProxy（清单/分片重写 + 缓存 + Range）；普通直链走 /stream 流式转发。
         let (token_id, proxy_url, local_file) = if is_hls {
             let created = hls
-                .create_session_with_meta(raw_url, &headers, None)
+                .create_session_with_meta_proxy(raw_url, &headers, None, &proxy_override)
                 .map_err(|err| coded_error("E_INTERNAL", format!("创建流代理失败: {err}")))?;
             (created.id.clone(), created.url, None)
         } else {
@@ -3661,7 +3973,7 @@ impl ExtStore {
             let url = format!("{}/stream/{id}", base.trim_end_matches('/'));
             (id, url, None)
         };
-        self.runtime.put_stream_token(
+        self.runtime.put_stream_token_with_proxy(
             token_id.clone(),
             session_id.to_string(),
             expires_at,
@@ -3669,6 +3981,7 @@ impl ExtStore {
             if is_hls { Vec::new() } else { headers },
             is_hls,
             local_file,
+            proxy_override,
         );
 
         Ok(json!({
@@ -3789,6 +4102,30 @@ pub fn ext_set_enabled(
     enabled: bool,
 ) -> Result<ExtOverview, String> {
     store.set_enabled(&id, enabled)
+}
+
+/// 保存单个应用插件的独立设置：代理覆盖（global / direct / system / custom）与权限启用状态。
+#[tauri::command]
+pub fn ext_set_plugin_settings(
+    store: State<'_, ExtStore>,
+    id: String,
+    proxy_mode: String,
+    custom_proxy: Option<String>,
+    disabled_permissions: Vec<String>,
+) -> Result<ExtOverview, String> {
+    store.set_plugin_settings(&id, proxy_mode, custom_proxy, disabled_permissions)
+}
+
+/// 保存单个开发插件的独立设置。
+#[tauri::command]
+pub fn ext_dev_set_plugin_settings(
+    store: State<'_, ExtStore>,
+    key: String,
+    proxy_mode: String,
+    custom_proxy: Option<String>,
+    disabled_permissions: Vec<String>,
+) -> Result<ExtDevSessionInfo, String> {
+    store.dev_set_plugin_settings(&key, proxy_mode, custom_proxy, disabled_permissions)
 }
 
 #[tauri::command]
@@ -5861,6 +6198,7 @@ mod tests {
                 manifest,
                 false,
                 None,
+                ExtPluginSettings::default(),
             )
             .unwrap();
         let sid = info.session_id;

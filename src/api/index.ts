@@ -1171,11 +1171,32 @@ const DEMO_APP_PLUGIN: AppPluginInfo = {
   enabled: true,
   installedAt: 0,
   source: 'local',
+  proxyMode: 'global',
+  customProxy: '',
+  disabledPermissions: [],
+  effectivePermissions: ['net', 'storage'],
 }
 
 let demoAppPluginInstalled = true
 let demoAppPluginEnabled = true
+let demoAppPluginProxyMode: AppPluginInfo['proxyMode'] = 'global'
+let demoAppPluginCustomProxy = ''
+let demoAppPluginDisabledPermissions: string[] = []
 let demoPreviewSeq = 0
+
+function demoAppPluginEntry(): AppPluginInfo {
+  const disabled = demoAppPluginDisabledPermissions.filter((item) =>
+    DEMO_APP_PLUGIN.permissions.includes(item),
+  )
+  return {
+    ...DEMO_APP_PLUGIN,
+    enabled: demoAppPluginEnabled,
+    proxyMode: demoAppPluginProxyMode,
+    customProxy: demoAppPluginCustomProxy,
+    disabledPermissions: disabled,
+    effectivePermissions: DEMO_APP_PLUGIN.permissions.filter((item) => !disabled.includes(item)),
+  }
+}
 
 function demoAppPluginPreview(url: string): AppPluginPreview {
   demoPreviewSeq += 1
@@ -1193,9 +1214,7 @@ function demoAppPluginPreview(url: string): AppPluginPreview {
 }
 
 function demoAppPluginOverview(): AppPluginOverview {
-  const plugins = demoAppPluginInstalled
-    ? [{ ...DEMO_APP_PLUGIN, enabled: demoAppPluginEnabled }]
-    : []
+  const plugins = demoAppPluginInstalled ? [demoAppPluginEntry()] : []
   return {
     root: '',
     dataRoot: '',
@@ -1249,6 +1268,34 @@ export function appPluginSetEnabled(id: string, enabled: boolean): Promise<AppPl
   if (!demoMode) return core.extSetEnabled(id, enabled)
   if (id === DEMO_APP_PLUGIN.id) demoAppPluginEnabled = enabled
   return Promise.resolve(demoAppPluginOverview())
+}
+
+/** 保存单个插件的独立设置（代理 + 权限开关） */
+export function appPluginSetSettings(
+  id: string,
+  proxyMode: string,
+  customProxy: string,
+  disabledPermissions: string[],
+): Promise<AppPluginOverview> {
+  if (!demoMode) return core.extSetPluginSettings(id, proxyMode, customProxy, disabledPermissions)
+  if (id === DEMO_APP_PLUGIN.id) {
+    if (proxyMode === 'global' || proxyMode === 'direct' || proxyMode === 'system' || proxyMode === 'custom') {
+      demoAppPluginProxyMode = proxyMode
+    }
+    demoAppPluginCustomProxy = customProxy.trim()
+    demoAppPluginDisabledPermissions = [...disabledPermissions]
+  }
+  return Promise.resolve(demoAppPluginOverview())
+}
+
+export function appPluginDevSetSettings(
+  key: string,
+  proxyMode: string,
+  customProxy: string,
+  disabledPermissions: string[],
+): Promise<ExtDevSessionInfo> {
+  if (demoMode) return pluginRuntimeUnavailable()
+  return core.extDevSetPluginSettings(key, proxyMode, customProxy, disabledPermissions)
 }
 
 export function appPluginUninstall(id: string): Promise<AppPluginOverview> {

@@ -796,6 +796,22 @@ impl HlsProxy {
         headers: &[(String, String)],
         meta: Option<crate::download::SavedFileInfo>,
     ) -> Result<CreatedSession, String> {
+        self.create_session_with_meta_proxy(
+            source,
+            headers,
+            meta,
+            &vbox_core::net::ProxyOverride::default(),
+        )
+    }
+
+    /// 与 [`HlsProxy::create_session_with_meta`] 相同，但按插件级代理覆盖出网。
+    pub fn create_session_with_meta_proxy(
+        &self,
+        source: &str,
+        headers: &[(String, String)],
+        meta: Option<crate::download::SavedFileInfo>,
+        proxy: &vbox_core::net::ProxyOverride,
+    ) -> Result<CreatedSession, String> {
         let base = self.base_url();
         if base.is_empty() {
             return Err("本地服务尚未就绪".to_string());
@@ -826,7 +842,7 @@ impl HlsProxy {
             .cookie_store(true)
             .danger_accept_invalid_certs(true)
             .redirect(reqwest::redirect::Policy::none());
-        let client = vbox_core::net::apply_network(builder)
+        let client = vbox_core::net::apply_network_override(builder, proxy)
             .build()
             .map_err(|e| format!("创建 HLS 客户端失败: {e}"))?;
 

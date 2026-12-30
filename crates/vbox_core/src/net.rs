@@ -413,6 +413,87 @@ pub fn apply_network(
     }
 }
 
+/* ---------------- 插件级代理覆盖 ---------------- */
+
+/// 插件级代理覆盖模式：跟随全局 / 直连 / 系统代理 / 自定义代理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyOverrideMode {
+    #[default]
+    Global,
+    Direct,
+    System,
+    Custom,
+}
+
+impl ProxyOverrideMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::Direct => "direct",
+            Self::System => "system",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+/// 单个插件的代理配置；`Global` 时完全复用全局出网配置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyOverride {
+    #[serde(default)]
+    pub mode: ProxyOverrideMode,
+    #[serde(default)]
+    pub custom_proxy: String,
+}
+
+impl ProxyOverride {
+    /// 生成用于客户端连接池缓存的配置指纹（包含全局配置与覆盖设置）。
+    pub fn cache_key(&self) -> String {
+        match self.mode {
+            ProxyOverrideMode::Global => format!("global:{}", config_key()),
+            ProxyOverrideMode::Direct => "direct".to_string(),
+            ProxyOverrideMode::System => format!(
+                "system:{}",
+                system_proxy_url().unwrap_or_else(|| "direct".to_string())
+            ),
+            ProxyOverrideMode::Custom => format!(
+                "custom:{}",
+                normalize_proxy_url(&self.custom_proxy).unwrap_or_else(|| "invalid".to_string())
+            ),
+        }
+    }
+
+    /// 当前覆盖实际生效的代理地址（直连或未配置时返回 `None`）。
+    pub fn active_proxy_url(&self) -> Option<String> {
+        match self.mode {
+            ProxyOverrideMode::Global => active_proxy_url(),
+            ProxyOverrideMode::Direct => None,
+            ProxyOverrideMode::System => system_proxy_url(),
+            ProxyOverrideMode::Custom => normalize_proxy_url(&self.custom_proxy),
+        }
+    }
+}
+
+/// 按插件级代理覆盖套用客户端构建器；`Global` 等价于 [`apply_network`]。
+pub fn apply_network_override(
+    builder: reqwest::blocking::ClientBuilder,
+    proxy: &ProxyOverride,
+) -> reqwest::blocking::ClientBuilder {
+    match proxy.mode {
+        ProxyOverrideMode::Global => apply_network(builder),
+        ProxyOverrideMode::Direct => builder.no_proxy(),
+        ProxyOverrideMode::System => match system_proxy_url() {
+            Some(url) => apply_proxy_url(builder, &url, true),
+            None => builder.no_proxy(),
+        },
+        ProxyOverrideMode::Custom => match normalize_proxy_url(&proxy.custom_proxy) {
+            Some(url) => apply_proxy_url(builder, &url, false),
+            None => builder.no_proxy(),
+        },
+    }
+}
+
 fn apply_proxy_url(
     builder: reqwest::blocking::ClientBuilder,
     url: &str,

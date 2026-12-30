@@ -12,6 +12,7 @@ import SolarIcon from '@/components/SolarIcon.vue'
 import StatusTabs from '@/components/StatusTabs.vue'
 import { solarIcons, type SolarIconName } from '@/icons/solar'
 import { proxyImage } from '@/utils/image'
+import { usePointerReorder } from '@/utils/pointerReorder'
 import { useUiStore } from '@/store/ui'
 import { usePluginsStore, type PluginCenterView, type PluginNavEntry } from '@/store/plugins'
 import type { PluginNavManagedEntry } from '@/store/pluginNav'
@@ -25,6 +26,7 @@ import type {
   AppPluginRepoVersion,
   ExtDevSessionInfo,
   AppPluginNav,
+  PluginProxyMode,
 } from '@/types'
 const PERMISSION_LABELS: Record<string, string> = {
   net: '网络访问',
@@ -36,6 +38,17 @@ const PERMISSION_LABELS: Record<string, string> = {
   auth: '账号登录',
   files: '本地文件',
   library: '收藏与历史',
+}
+
+const PLUGIN_PROXY_MODES: Array<{ value: PluginProxyMode; label: string; desc: string }> = [
+  { value: 'global', label: '跟随全局', desc: '使用设置页「网络代理」中的全局出网模式' },
+  { value: 'direct', label: '直连', desc: '该插件的所有请求直接连接，不使用代理' },
+  { value: 'system', label: '系统代理', desc: '该插件跟随系统 / 环境变量代理，未检测到时直连' },
+  { value: 'custom', label: '自定义代理', desc: '该插件单独使用指定的 HTTP(S) 代理服务器' },
+]
+
+function proxyModeDesc(mode: PluginProxyMode): string {
+  return PLUGIN_PROXY_MODES.find((item) => item.value === mode)?.desc ?? ''
 }
 
 const CATEGORY_ORDER = ['影音娱乐', '工具效率', '开发工具', '其他']
@@ -112,6 +125,119 @@ const selectedCategory = ref('all')
 const searchQuery = ref('')
 const expandedId = ref('')
 
+interface PluginSettingsTarget {
+  kind: 'installed' | 'dev'
+  key: string
+  name: string
+  version: string
+  permissions: string[]
+}
+
+const settingsOpen = ref(false)
+const settingsBusy = ref(false)
+const settingsTarget = ref<PluginSettingsTarget | null>(null)
+const settingsProxyMode = ref<PluginProxyMode>('global')
+const settingsCustomProxy = ref('')
+const settingsDisabledPermissions = ref<string[]>([])
+
+const settingsTargetTitle = computed(() => {
+  const target = settingsTarget.value
+  if (!target) return ''
+  return target.version ? `${target.name} · v${target.version}` : target.name
+})
+
+const settingsPermissionEnabledCount = computed(() => {
+  const target = settingsTarget.value
+  if (!target) return 0
+  return Math.max(0, target.permissions.length - settingsDisabledPermissions.value.length)
+})
+
+function proxyModeLabel(mode: PluginProxyMode | undefined): string {
+  return PLUGIN_PROXY_MODES.find((item) => item.value === mode)?.label ?? '跟随全局'
+}
+
+function openInstalledSettings(plugin: AppPluginInfo) {
+  settingsTarget.value = {
+    kind: 'installed',
+    key: plugin.id,
+    name: plugin.name,
+    version: plugin.version,
+    permissions: plugin.permissions,
+  }
+  settingsProxyMode.value = plugin.proxyMode ?? 'global'
+  settingsCustomProxy.value = plugin.customProxy ?? ''
+  const disabled = new Set(
+    (plugin.disabledPermissions ?? []).filter((item) => plugin.permissions.includes(item)),
+  )
+  settingsDisabledPermissions.value = Array.from(disabled)
+  settingsOpen.value = true
+}
+
+function openDevSettings(dev: ExtDevSessionInfo) {
+  settingsTarget.value = {
+    kind: 'dev',
+    key: dev.key,
+    name: dev.name || dev.pluginId || '开发插件',
+    version: dev.version,
+    permissions: dev.permissions,
+  }
+  settingsProxyMode.value = dev.proxyMode ?? 'global'
+  settingsCustomProxy.value = dev.customProxy ?? ''
+  const disabled = new Set(
+    (dev.disabledPermissions ?? []).filter((item) => dev.permissions.includes(item)),
+  )
+  settingsDisabledPermissions.value = Array.from(disabled)
+  settingsOpen.value = true
+}
+
+function toggleSettingsPermission(permission: string, enabled: boolean) {
+  const disabled = new Set(settingsDisabledPermissions.value)
+  if (enabled) disabled.delete(permission)
+  else disabled.add(permission)
+  settingsDisabledPermissions.value = Array.from(disabled)
+}
+
+async function confirmPluginSettings() {
+  if (settingsBusy.value) return
+  const target = settingsTarget.value
+  if (!target) return
+  const mode = settingsProxyMode.value
+  const custom = settingsCustomProxy.value.trim()
+  if (mode === 'custom' && !custom) {
+    ui.notify('请填写自定义代理地址，例如 http://127.0.0.1:7890', 'warning')
+    return
+  }
+  settingsBusy.value = true
+  try {
+    if (target.kind === 'installed') {
+      const next = await api.appPluginSetSettings(
+        target.key,
+        mode,
+        custom,
+        settingsDisabledPermissions.value,
+      )
+      overview.value = next
+      plugins.setInstalled(next.plugins)
+    } else {
+      const updated = await api.appPluginDevSetSettings(
+        target.key,
+        mode,
+        custom,
+        settingsDisabledPermissions.value,
+      )
+      const next = devSessions.value.map((item) => (item.key === updated.key ? updated : item))
+      devSessions.value = next
+      plugins.setDev(next)
+    }
+    settingsOpen.value = false
+    ui.notify(`已保存「${target.name}」的插件设置`, 'success')
+  } catch (error) {
+    ui.notify('保存插件设置失败：' + api.formatError(error), 'error')
+  } finally {
+    settingsBusy.value = false
+  }
+}
+
 const preview = ref<AppPluginPreview | null>(null)
 const previewOpen = ref(false)
 const remoteOpen = ref(false)
@@ -128,8 +254,18 @@ const devDialogPath = ref('')
 const devDialogServer = ref('')
 const devDialogBusy = ref(false)
 
-const navDraggingKey = ref('')
-const navDropTarget = ref<{ key: string; after: boolean } | null>(null)
+const sidebarListRef = ref<HTMLElement | null>(null)
+const {
+  draggingKey: navDraggingKey,
+  dropTarget: navDropTarget,
+  onPointerDown: onNavPointerDown,
+} = usePointerReorder({
+  getContainer: () => sidebarListRef.value,
+  rowSelector: '[data-nav-sort-key]',
+  rowKeyAttribute: 'data-nav-sort-key',
+  ignoreSelector: 'button, a, input, .el-switch',
+  onReorder: (source, target, after) => plugins.moveNavEntry(source, target, after),
+})
 
 function iconSrc(icon: string | null | undefined): string {
   return proxyImage(icon, imageProxyBase.value)
@@ -320,13 +456,6 @@ const categoryOptions = computed<Array<{ name: string; count: number }>>(() => {
       return left.name.localeCompare(right.name)
     })
 })
-
-const isListTab = computed(
-  () =>
-    activeView.value === 'all' ||
-    activeView.value === 'installed' ||
-    activeView.value === 'updates',
-)
 
 const selectedCategoryLabel = computed(() => {
   if (selectedCategory.value === 'all') {
@@ -932,65 +1061,6 @@ function resetNavLayout() {
   ui.notify('侧边栏插件布局已重置', 'info')
 }
 
-function onNavDragStart(event: DragEvent, row: PluginNavManagedEntry<PluginNavEntry>) {
-  navDraggingKey.value = row.navKey
-  navDropTarget.value = null
-  if (event.dataTransfer) {
-    event.dataTransfer.effectAllowed = 'move'
-    event.dataTransfer.setData('text/plain', row.navKey)
-  }
-}
-
-function onNavDragOver(
-  event: DragEvent,
-  row: PluginNavManagedEntry<PluginNavEntry>,
-) {
-  if (!navDraggingKey.value || navDraggingKey.value === row.navKey) return
-  event.preventDefault()
-  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
-  const el = event.currentTarget as HTMLElement | null
-  if (!el) return
-  const rect = el.getBoundingClientRect()
-  const after = event.clientY > rect.top + rect.height / 2
-  if (
-    !navDropTarget.value ||
-    navDropTarget.value.key !== row.navKey ||
-    navDropTarget.value.after !== after
-  ) {
-    navDropTarget.value = { key: row.navKey, after }
-  }
-}
-
-function onNavDragLeave(
-  event: DragEvent,
-  row: PluginNavManagedEntry<PluginNavEntry>,
-) {
-  if (!navDropTarget.value || navDropTarget.value.key !== row.navKey) return
-  const el = event.currentTarget as HTMLElement | null
-  const related = event.relatedTarget as Node | null
-  if (el && related && el.contains(related)) return
-  navDropTarget.value = null
-}
-
-function onNavDrop(
-  event: DragEvent,
-  row: PluginNavManagedEntry<PluginNavEntry>,
-) {
-  event.preventDefault()
-  const source = navDraggingKey.value
-  const target = row.navKey
-  const after = navDropTarget.value?.key === target ? navDropTarget.value.after : false
-  navDraggingKey.value = ''
-  navDropTarget.value = null
-  if (!source || source === target) return
-  plugins.moveNavEntry(source, target, after)
-}
-
-function onNavDragEnd() {
-  navDraggingKey.value = ''
-  navDropTarget.value = null
-}
-
 let devChangedUnlisten: (() => void) | null = null
 
 onMounted(() => {
@@ -1037,38 +1107,25 @@ onBeforeUnmount(() => {
   <PageScroll fill>
     <div class="vbox-page-content plugin-center-page">
       <PageHead class="list-toolbar" wrap>
-        <template v-if="isListTab">
-          <el-input
-            v-model="searchQuery"
-            class="pc-search-pill"
-            placeholder="搜索插件名称、分类"
-            clearable
-            aria-label="搜索插件"
-          >
-            <template #prefix>
-              <SolarIcon name="magnifier" :size="15" />
-            </template>
-          </el-input>
-          <el-select
-            v-model="selectedCategory"
-            class="pc-category-select"
-            aria-label="插件分类"
-          >
-            <template #label>
-              <span class="pc-select-label">
-                <SolarIcon name="layers" :size="15" />
-                <span>{{ selectedCategoryLabel }}</span>
-              </span>
-            </template>
-            <el-option label="全部分类" value="all" />
-            <el-option
-              v-for="category in categoryOptions"
-              :key="category.name"
-              :label="`${category.name}（${category.count}）`"
-              :value="category.name"
-            />
-          </el-select>
-        </template>
+        <el-select
+          v-model="selectedCategory"
+          class="pc-category-select"
+          aria-label="插件分类"
+        >
+          <template #label>
+            <span class="pc-select-label">
+              <SolarIcon name="layers" :size="15" />
+              <span>{{ selectedCategoryLabel }}</span>
+            </span>
+          </template>
+          <el-option label="全部分类" value="all" />
+          <el-option
+            v-for="category in categoryOptions"
+            :key="category.name"
+            :label="`${category.name}（${category.count}）`"
+            :value="category.name"
+          />
+        </el-select>
 
         <StatusTabs
           :model-value="activeView"
@@ -1076,6 +1133,18 @@ onBeforeUnmount(() => {
           aria-label="插件视图"
           @update:model-value="setView"
         />
+
+        <el-input
+          v-model="searchQuery"
+          class="pc-search-pill"
+          placeholder="搜索插件名称、分类"
+          clearable
+          aria-label="搜索插件"
+        >
+          <template #prefix>
+            <SolarIcon name="magnifier" :size="15" />
+          </template>
+        </el-input>
 
         <template #tools>
           <div class="page-toolbar page-toolbar--meta">
@@ -1172,7 +1241,7 @@ onBeforeUnmount(() => {
             <header class="pc-section-head">
               <div>
                 <h2>主侧边栏插件</h2>
-                <p>管理主界面左侧插件区：拖动排序、固定置顶或隐藏显示；也可在侧边栏插件项右侧菜单操作。</p>
+                <p>管理主界面左侧插件区：在此拖动排序，或固定置顶、隐藏显示；也可在侧边栏插件项右侧菜单操作。</p>
               </div>
               <button
                 v-if="hasNavCustom"
@@ -1183,7 +1252,7 @@ onBeforeUnmount(() => {
                 重置布局
               </button>
             </header>
-            <ul v-if="managedNavEntries.length" class="pc-sidebar-list">
+            <ul v-if="managedNavEntries.length" ref="sidebarListRef" class="pc-sidebar-list">
               <li
                 v-for="row in managedNavEntries"
                 :key="row.navKey"
@@ -1197,12 +1266,9 @@ onBeforeUnmount(() => {
                   'is-drop-after':
                     navDropTarget?.key === row.navKey && navDropTarget.after,
                 }"
-                draggable="true"
-                @dragstart="onNavDragStart($event, row)"
-                @dragover="onNavDragOver($event, row)"
-                @dragleave="onNavDragLeave($event, row)"
-                @drop="onNavDrop($event, row)"
-                @dragend="onNavDragEnd"
+                :data-nav-sort-key="row.navKey"
+                @pointerdown="onNavPointerDown($event, row.navKey)"
+                @dragstart.prevent
               >
                 <span class="pc-nav-grip" aria-hidden="true">
                   <SolarIcon name="grip-vertical" :size="14" />
@@ -1527,6 +1593,15 @@ onBeforeUnmount(() => {
                         </button>
                         <button
                           type="button"
+                          class="vbox-btn"
+                          :disabled="!!busy"
+                          @click="openDevSettings(dev)"
+                        >
+                          <SolarIcon name="settings" :size="14" />
+                          设置
+                        </button>
+                        <button
+                          type="button"
                           class="pc-link is-danger"
                           :disabled="!!busy || !!devBusy"
                           @click="closeDev(dev)"
@@ -1743,6 +1818,20 @@ onBeforeUnmount(() => {
                         <dt v-if="item.installed?.entry">入口页面</dt>
                         <dd v-if="item.installed?.entry" class="is-break">{{ item.installed.entry }}</dd>
                       </dl>
+
+                      <div v-if="item.installed" class="pc-detail-settings-entry">
+                        <div class="pc-detail-settings-text">
+                          <strong>插件设置</strong>
+                          <span>
+                            网络代理：{{ proxyModeLabel(item.installed.proxyMode) }} · 已启用权限
+                            {{ item.installed.effectivePermissions.length }}/{{ item.installed.permissions.length }}
+                          </span>
+                        </div>
+                        <el-button size="small" @click="openInstalledSettings(item.installed)">
+                          <SolarIcon name="settings" :size="14" />
+                          打开设置
+                        </el-button>
+                      </div>
                     </div>
                   </article>
                 </div>
@@ -1752,9 +1841,118 @@ onBeforeUnmount(() => {
   </PageScroll>
 
       <el-dialog
+        v-model="settingsOpen"
+        class="pc-settings-dialog pc-dialog dlg-md"
+        align-center
+        append-to-body
+        :close-on-click-modal="!settingsBusy"
+        :close-on-press-escape="!settingsBusy"
+        :show-close="!settingsBusy"
+        @closed="settingsTarget = null"
+      >
+        <template #header>
+          <div class="pc-settings-dialog__head">
+            <div class="pc-settings-dialog__icon">
+              <SolarIcon name="settings" :size="20" />
+            </div>
+            <div class="pc-settings-dialog__title">
+              <h3>插件设置</h3>
+              <p>{{ settingsTargetTitle }}</p>
+            </div>
+          </div>
+        </template>
+
+        <div v-if="settingsTarget" class="pc-settings-dialog__body">
+          <p class="pc-settings-dialog__intro">
+            以下设置只对该插件生效，不影响全局代理和其他插件；保存后立即生效，已打开的插件页面刷新后同步权限显示。
+          </p>
+
+          <section class="pc-dialog-section">
+            <div class="pc-dialog-section__head">
+              <span class="pc-dialog-section__title">网络代理</span>
+              <span class="pc-dialog-section__desc">{{ proxyModeDesc(settingsProxyMode) }}</span>
+            </div>
+            <div class="pc-mode-grid" role="radiogroup" aria-label="网络代理模式">
+              <button
+                v-for="mode in PLUGIN_PROXY_MODES"
+                :key="mode.value"
+                type="button"
+                class="pc-mode-card"
+                :class="{ 'is-active': settingsProxyMode === mode.value }"
+                role="radio"
+                :aria-checked="settingsProxyMode === mode.value"
+                :disabled="settingsBusy"
+                @click="settingsProxyMode = mode.value"
+              >
+                <span class="pc-mode-card__dot" aria-hidden="true"><span /></span>
+                <span class="pc-mode-card__text">
+                  <span class="pc-mode-card__label">{{ mode.label }}</span>
+                  <span class="pc-mode-card__desc">{{ mode.desc }}</span>
+                </span>
+              </button>
+            </div>
+            <div v-if="settingsProxyMode === 'custom'" class="pc-dialog-proxy-input">
+              <el-input
+                v-model="settingsCustomProxy"
+                placeholder="http://127.0.0.1:7890（可省略 http://，支持 user:pass@）"
+                clearable
+                :disabled="settingsBusy"
+                @keyup.enter="confirmPluginSettings"
+              />
+              <p class="pc-setting-hint">
+                仅支持 HTTP(S) 代理，可省略 http://；需要认证时可写 http://user:pass@host:port。
+              </p>
+            </div>
+          </section>
+
+          <section class="pc-dialog-section">
+            <div class="pc-dialog-section__head">
+              <span class="pc-dialog-section__title">权限</span>
+              <span class="pc-dialog-section__count">
+                已启用 {{ settingsPermissionEnabledCount }}/{{ settingsTarget?.permissions.length ?? 0 }}
+              </span>
+            </div>
+            <p class="pc-setting-hint">
+              关闭某项权限后，宿主会以 E_PERMISSION_DENIED 拒绝该能力，效果等同清单未声明。
+            </p>
+            <div v-if="settingsTarget?.permissions.length" class="pc-perm-list">
+              <div
+                v-for="permission in settingsTarget?.permissions ?? []"
+                :key="permission"
+                class="pc-perm-row"
+              >
+                <div class="pc-perm-text">
+                  <span class="pc-perm-name">{{ permissionLabel(permission) }}</span>
+                  <code class="pc-perm-code">{{ permission }}</code>
+                </div>
+                <el-switch
+                  :model-value="!settingsDisabledPermissions.includes(permission)"
+                  :disabled="settingsBusy"
+                  size="small"
+                  :aria-label="`启用或禁用 ${settingsTarget?.name ?? ''} 的${permissionLabel(permission)}权限`"
+                  @change="(value) => toggleSettingsPermission(permission, Boolean(value))"
+                />
+              </div>
+            </div>
+            <p v-else class="pc-setting-hint">该插件未声明任何权限。</p>
+          </section>
+        </div>
+
+        <template #footer>
+          <div class="pc-settings-dialog__footer">
+            <el-button :disabled="settingsBusy" @click="settingsOpen = false">取消</el-button>
+            <el-button type="primary" :loading="settingsBusy" @click="confirmPluginSettings">
+              保存设置
+            </el-button>
+          </div>
+        </template>
+      </el-dialog>
+
+      <el-dialog
         v-model="previewOpen"
         title="安装插件"
-        width="580px"
+        class="pc-dialog dlg-md"
+        align-center
         append-to-body
         :close-on-click-modal="false"
         @closed="onPreviewClosed"
@@ -1881,7 +2079,8 @@ onBeforeUnmount(() => {
       <el-dialog
         v-model="remoteOpen"
         title="网络安装"
-        width="520px"
+        class="pc-dialog dlg-md"
+        align-center
         append-to-body
         :close-on-click-modal="!remoteBusy"
         :close-on-press-escape="!remoteBusy"
@@ -1925,7 +2124,8 @@ onBeforeUnmount(() => {
       <el-dialog
         v-model="repoDialogOpen"
         title="添加插件仓库"
-        width="560px"
+        class="pc-dialog dlg-md"
+        align-center
         append-to-body
         :close-on-click-modal="!repoAddBusy"
         :close-on-press-escape="!repoAddBusy"
@@ -1962,7 +2162,8 @@ onBeforeUnmount(() => {
       <el-dialog
         v-model="devDialogOpen"
         :title="devDialogTitle"
-        width="580px"
+        class="pc-dialog dlg-md"
+        align-center
         append-to-body
         :close-on-click-modal="!devDialogBusy"
         :close-on-press-escape="!devDialogBusy"
@@ -2685,10 +2886,16 @@ onBeforeUnmount(() => {
   border-radius: var(--radius-lg);
   background: var(--surface-card);
   box-shadow: var(--shadow-1);
+  cursor: grab;
+  user-select: none;
   transition:
     border-color 0.15s var(--ease),
     box-shadow 0.15s var(--ease),
     opacity 0.15s var(--ease);
+}
+
+.pc-sidebar-row.is-dragging {
+  cursor: grabbing;
 }
 
 .pc-sidebar-row:hover {
@@ -3076,6 +3283,231 @@ onBeforeUnmount(() => {
   word-break: break-word;
 }
 
+.pc-detail-settings-entry {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-lighter);
+}
+
+.pc-detail-settings-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.pc-detail-settings-text strong {
+  color: var(--text-strong);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.pc-detail-settings-text span,
+.pc-setting-hint {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+/* —— 插件设置弹窗 —— */
+.pc-settings-dialog__head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.pc-settings-dialog__icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  color: var(--accent);
+}
+
+.pc-settings-dialog__title {
+  min-width: 0;
+}
+
+.pc-settings-dialog__title h3 {
+  margin: 0;
+  color: var(--text-strong);
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.pc-settings-dialog__title p {
+  margin: 3px 0 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.pc-settings-dialog__body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.pc-settings-dialog__intro {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.pc-dialog-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border-lighter);
+}
+
+.pc-dialog-section__head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.pc-dialog-section__title {
+  color: var(--text-strong);
+  font-size: 12.5px;
+  font-weight: 650;
+}
+
+.pc-dialog-section__desc,
+.pc-dialog-section__count {
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+.pc-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.pc-mode-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  padding: 9px 10px;
+  border: 1px solid var(--border-lighter);
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s ease;
+}
+
+.pc-mode-card:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+.pc-mode-card.is-active {
+  border-color: var(--accent);
+}
+
+.pc-mode-card:disabled {
+  cursor: not-allowed;
+  opacity: 0.65;
+}
+
+.pc-mode-card__dot {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin-top: 2px;
+  border: 1.5px solid var(--border-light);
+  border-radius: 50%;
+  background: var(--surface);
+}
+
+.pc-mode-card.is-active .pc-mode-card__dot {
+  border-color: var(--accent);
+}
+
+.pc-mode-card__dot span {
+  display: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.pc-mode-card.is-active .pc-mode-card__dot span {
+  display: block;
+}
+
+.pc-mode-card__text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.pc-mode-card__label {
+  color: var(--text-strong);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.pc-mode-card__desc {
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.pc-dialog-proxy-input {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pc-perm-list {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border-lighter);
+}
+
+.pc-perm-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 2px;
+  border-bottom: 1px solid var(--border-lighter);
+}
+
+.pc-perm-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.pc-perm-name {
+  color: var(--text-regular);
+  font-size: 12px;
+}
+
+.pc-perm-code {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
 /* —— 仓库 / 开发者 / 文档面板 —— */
 .pc-panel {
   display: flex;
@@ -3253,6 +3685,12 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pc-settings-dialog__footer {
+  display: flex;
+  justify-content: flex-end;
   gap: 8px;
 }
 
@@ -3525,5 +3963,29 @@ onBeforeUnmount(() => {
   .is-spinning {
     animation: none;
   }
+}
+</style>
+
+<style>
+/* el-dialog append-to-body 会 teleport 到 body，scoped 选择器无法命中弹窗外壳。
+   统一弹窗规则：使用 base.css 的 dlg-* 宽度档位 + align-center，并限制最大高度 80vh：
+   header / footer 固定，内容区在弹窗内滚动。 */
+.pc-dialog {
+  display: flex;
+  flex-direction: column;
+  max-height: 80vh;
+  overflow: hidden;
+}
+
+.pc-dialog .el-dialog__header,
+.pc-dialog .el-dialog__footer {
+  flex: 0 0 auto;
+}
+
+.pc-dialog .el-dialog__body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 </style>

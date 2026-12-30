@@ -1695,6 +1695,23 @@ pub fn fetch_and_decrypt_to_cache(
     headers: &[(String, String)],
     raw_key: &str,
 ) -> Result<PathBuf, String> {
+    fetch_and_decrypt_to_cache_with_proxy(
+        cache_dir,
+        url,
+        headers,
+        raw_key,
+        &vbox_core::net::ProxyOverride::default(),
+    )
+}
+
+/// 与 [`fetch_and_decrypt_to_cache`] 相同，但按插件级代理覆盖出网。
+pub fn fetch_and_decrypt_to_cache_with_proxy(
+    cache_dir: &Path,
+    url: &str,
+    headers: &[(String, String)],
+    raw_key: &str,
+    proxy: &vbox_core::net::ProxyOverride,
+) -> Result<PathBuf, String> {
     let key = parse_decrypt_key(raw_key)?;
     fs::create_dir_all(cache_dir).map_err(|e| format!("创建媒体缓存目录失败: {e}"))?;
     let identity = cache_identity(url, &key);
@@ -1720,7 +1737,7 @@ pub fn fetch_and_decrypt_to_cache(
         let builder = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(300))
             .default_headers(default_headers);
-        let client = vbox_core::net::apply_network(builder)
+        let client = vbox_core::net::apply_network_override(builder, proxy)
             .build()
             .map_err(|e| format!("创建媒体下载客户端失败: {e}"))?;
         let mut response = client

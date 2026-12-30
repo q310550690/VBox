@@ -87,76 +87,6 @@ const pluginItems = computed<NavItem[]>(() =>
     })),
 )
 
-/** 侧栏插件直接拖动排序 */
-const draggingPluginKey = ref('')
-const pluginDropTarget = ref<{ key: string; after: boolean } | null>(null)
-let suppressPluginNavClick = false
-
-function resetPluginDrag() {
-  draggingPluginKey.value = ''
-  pluginDropTarget.value = null
-}
-
-function onPluginNavClick(event: MouseEvent, item: NavItem) {
-  if (item.entryId && suppressPluginNavClick) {
-    event.preventDefault()
-    event.stopPropagation()
-  }
-}
-
-function onPluginDragStart(event: DragEvent, item: NavItem) {
-  if (!item.entryId || !item.pluginKey) return
-  draggingPluginKey.value = item.entryId
-  pluginDropTarget.value = null
-  suppressPluginNavClick = true
-  window.setTimeout(() => {
-    suppressPluginNavClick = false
-  }, 300)
-  if (event.dataTransfer) {
-    event.dataTransfer.effectAllowed = 'move'
-    event.dataTransfer.setData('text/plain', item.entryId)
-  }
-}
-
-function onPluginDragOver(event: DragEvent, item: NavItem) {
-  if (!draggingPluginKey.value || !item.entryId || item.entryId === draggingPluginKey.value) return
-  event.preventDefault()
-  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
-  const el = event.currentTarget as HTMLElement | null
-  if (!el) return
-  const rect = el.getBoundingClientRect()
-  const after = event.clientY > rect.top + rect.height / 2
-  if (
-    !pluginDropTarget.value ||
-    pluginDropTarget.value.key !== item.entryId ||
-    pluginDropTarget.value.after !== after
-  ) {
-    pluginDropTarget.value = { key: item.entryId, after }
-  }
-}
-
-function onPluginDragLeave(event: DragEvent, item: NavItem) {
-  if (!pluginDropTarget.value || pluginDropTarget.value.key !== item.entryId) return
-  const el = event.currentTarget as HTMLElement | null
-  const related = event.relatedTarget as Node | null
-  if (el && related && el.contains(related)) return
-  pluginDropTarget.value = null
-}
-
-function onPluginDrop(event: DragEvent, item: NavItem) {
-  event.preventDefault()
-  const source = draggingPluginKey.value
-  const target = item.entryId ?? ''
-  const after = pluginDropTarget.value?.key === target ? pluginDropTarget.value.after : false
-  resetPluginDrag()
-  if (!source || !target || source === target) return
-  plugins.moveNavEntry(source, target, after)
-}
-
-function onPluginDragEnd() {
-  resetPluginDrag()
-}
-
 const updates = useUpdateStore()
 const checkingUpdate = computed(() => updates.phase === 'checking')
 const pluginCenterActive = computed(() => route.name === 'plugin-center')
@@ -342,22 +272,7 @@ function onPluginMenuCommand(item: NavItem, command: string): void {
             :class="{
               'has-popout': !!item.pluginKey,
               'is-pinned': item.pinned,
-              'is-dragging': !!item.entryId && draggingPluginKey === item.entryId,
-              'is-drop-before':
-                !!item.entryId &&
-                pluginDropTarget?.key === item.entryId &&
-                !pluginDropTarget.after,
-              'is-drop-after':
-                !!item.entryId &&
-                pluginDropTarget?.key === item.entryId &&
-                pluginDropTarget.after,
             }"
-            :draggable="item.entryId ? 'true' : undefined"
-            @dragstart="onPluginDragStart($event, item)"
-            @dragover="onPluginDragOver($event, item)"
-            @dragleave="onPluginDragLeave($event, item)"
-            @drop="onPluginDrop($event, item)"
-            @dragend="onPluginDragEnd"
           >
             <RouterLink
               class="nav-item"
@@ -365,9 +280,8 @@ function onPluginMenuCommand(item: NavItem, command: string): void {
               :to="item.pluginKey ? item.to : targetFor(item.nav, item.to)"
               :aria-label="item.label"
               :aria-current="isActive(item.nav, item) ? 'page' : undefined"
-              :title="item.pluginKey ? `${item.label}（拖动排序，点右侧菜单可固定或隐藏）` : item.label"
-              :draggable="item.entryId ? 'true' : 'false'"
-              @click="onPluginNavClick($event, item)"
+              :title="item.pluginKey ? `${item.label}（点右侧菜单可固定或隐藏）` : item.label"
+              draggable="false"
             >
               <img
                 v-if="item.iconImage"
@@ -727,41 +641,7 @@ function onPluginMenuCommand(item: NavItem, command: string): void {
   color: var(--text-strong);
 }
 
-/* 插件入口：直接拖动排序 + 固定 / 拖放指示 */
-.nav-item-wrap[draggable='true'] .nav-item {
-  cursor: grab;
-  user-select: none;
-}
-
-.nav-item-wrap.is-dragging .nav-item {
-  cursor: grabbing;
-}
-
-.nav-item-wrap.is-dragging {
-  opacity: 0.45;
-}
-
-.nav-item-wrap.is-drop-before::before,
-.nav-item-wrap.is-drop-after::after {
-  content: '';
-  position: absolute;
-  left: 6px;
-  right: 6px;
-  z-index: 2;
-  height: 2px;
-  border-radius: var(--radius-pill);
-  background: var(--accent);
-  pointer-events: none;
-}
-
-.nav-item-wrap.is-drop-before::before {
-  top: -2px;
-}
-
-.nav-item-wrap.is-drop-after::after {
-  bottom: -2px;
-}
-
+/* 插件入口：固定 / 右侧菜单 */
 .nav-menu {
   position: absolute;
   top: 50%;

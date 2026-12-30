@@ -1477,7 +1477,21 @@ export interface AppPluginDetails {
 }
 
 /** 已安装的应用型插件 */
-export interface AppPluginInfo extends AppPluginDetails {
+/** 单个插件的代理模式：跟随全局 / 直连 / 系统代理 / 自定义代理 */
+export type PluginProxyMode = 'global' | 'direct' | 'system' | 'custom'
+
+export interface AppPluginSettings {
+  /** 代理模式 */
+  proxyMode: PluginProxyMode
+  /** 自定义代理地址（仅 proxyMode=custom 时生效） */
+  customProxy: string
+  /** 用户手动禁用、当前不生效的权限（清单声明的子集） */
+  disabledPermissions: string[]
+  /** 当前实际生效的权限（= permissions - disabledPermissions） */
+  effectivePermissions: string[]
+}
+
+export interface AppPluginInfo extends AppPluginDetails, AppPluginSettings {
   enabled: boolean
   installedAt: number
   /** `local` 或安装来源 URL */
@@ -1624,6 +1638,10 @@ export interface ExtDevSessionInfo {
   contributes: {
     nav: AppPluginNav[]
   }
+  proxyMode: PluginProxyMode
+  customProxy: string
+  disabledPermissions: string[]
+  effectivePermissions: string[]
 }
 
 /** 经宿主代理完成的 HTTP 响应（body 为 base64） */
