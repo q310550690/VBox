@@ -370,33 +370,61 @@ pub fn playback_cache_prefs(
 pub fn playback_cache_set_prefs(
     prefs: PlaybackCachePrefs,
     hls: tauri::State<'_, std::sync::Arc<crate::hls_proxy::HlsProxy>>,
+    mp4: tauri::State<'_, std::sync::Arc<crate::mp4_cache::Mp4Cache>>,
     store: tauri::State<'_, std::sync::Arc<PlaybackCacheStore>>,
 ) -> Result<PlaybackCachePrefs, String> {
     let saved = store.save(&prefs)?;
-    // 走代理的清理入口：正在播放的会话目录会被保护，不会因为改设置而把当前分片删掉。
+    // 走代理的清理入口：正在播放的会话/直连缓存条目会被保护，不会因为改设置而删掉正在用的缓存。
     // prune_now 内部会记录清理日志，这里不重复打。
     let _ = hls.prune_now();
+    let _ = mp4.prune_now();
     Ok(saved)
+}
+
+/// 合并统计 HLS 分片缓存与直连 MP4 缓存的占用与生效策略。
+fn combined_cache_status(
+    hls: &crate::hls_proxy::HlsProxy,
+    mp4: &crate::mp4_cache::Mp4Cache,
+    prefs: &PlaybackCachePrefs,
+) -> PlaybackCacheStatus {
+    let hls_root = hls.cache_root();
+    let mp4_root = mp4.cache_root();
+    let hls_status = cache_status(&hls_root, prefs);
+    let mp4_status = cache_status(&mp4_root, prefs);
+    let dir = hls_root
+        .parent()
+        .map(|parent| parent.to_string_lossy().to_string())
+        .unwrap_or(hls_status.dir);
+    PlaybackCacheStatus {
+        dir,
+        bytes: hls_status.bytes.saturating_add(mp4_status.bytes),
+        files: hls_status.files.saturating_add(mp4_status.files),
+        max_bytes: prefs.max_bytes,
+        retention_days: prefs.retention_days,
+    }
 }
 
 /// 当前缓存占用 + 生效策略。
 #[tauri::command]
 pub fn playback_cache_status(
     hls: tauri::State<'_, std::sync::Arc<crate::hls_proxy::HlsProxy>>,
+    mp4: tauri::State<'_, std::sync::Arc<crate::mp4_cache::Mp4Cache>>,
     store: tauri::State<'_, std::sync::Arc<PlaybackCacheStore>>,
 ) -> PlaybackCacheStatus {
-    cache_status(&hls.cache_root(), &store.load())
+    let prefs = store.load();
+    combined_cache_status(&hls, &mp4, &prefs)
 }
 
 /// 清空播放缓存（保留目录与正在播放的会话），返回清理后的状态。
 #[tauri::command]
 pub fn playback_cache_clear(
     hls: tauri::State<'_, std::sync::Arc<crate::hls_proxy::HlsProxy>>,
+    mp4: tauri::State<'_, std::sync::Arc<crate::mp4_cache::Mp4Cache>>,
     store: tauri::State<'_, std::sync::Arc<PlaybackCacheStore>>,
 ) -> Result<PlaybackCacheStatus, String> {
     hls.clear_cache_preserving_active()?;
-    let root = hls.cache_root();
-    let status = cache_status(&root, &store.load());
+    mp4.clear_cache_preserving_active()?;
+    let status = combined_cache_status(&hls, &mp4, &store.load());
     crate::logs::push(
         "info",
         format!(

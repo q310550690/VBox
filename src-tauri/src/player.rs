@@ -1021,6 +1021,17 @@ async fn build_media(
                 hls_id: None,
             });
         }
+        // 普通直连 MP4 等渐进式媒体走本地磁盘缓存代理（前缀命中直接本地返回）。
+        if let Some(cache) = app.try_state::<std::sync::Arc<crate::mp4_cache::Mp4Cache>>() {
+            if let Some(proxy_url) = cache.register(url, headers) {
+                crate::logs::push("info", format!("直连媒体缓存代理已启用: {proxy_url}"));
+                return Ok(ReadyMedia {
+                    url: proxy_url,
+                    headers: Vec::new(),
+                    hls_id: None,
+                });
+            }
+        }
     }
     if force_direct || !is_hls {
         return Ok(direct);

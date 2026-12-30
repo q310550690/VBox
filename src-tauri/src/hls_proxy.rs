@@ -156,6 +156,8 @@ struct Session {
     /// 因此这里用 `Mutex` 而不是不可变字段。
     dir: Mutex<PathBuf>,
     client: reqwest::blocking::Client,
+    /// 重定向目标 host 的 Referer 策略缓存（避免每个分片重复探测）
+    referer_cache: vbox_core::net::MediaRefererCache,
     entries: Mutex<HashMap<String, Entry>>,
     /// 同一分片的并发请求串行化：mpv 可能同时为主/子播放列表或 Range 探测发多次请求，
     /// 没有 singleflight 时每个请求都会各下一份，既浪费流量又容易在 rename 时互相踩。
@@ -722,7 +724,8 @@ impl HlsProxy {
             .connect_timeout(Duration::from_secs(10))
             .user_agent(UA)
             .cookie_store(true)
-            .danger_accept_invalid_certs(true);
+            .danger_accept_invalid_certs(true)
+            .redirect(reqwest::redirect::Policy::none());
         let client = vbox_core::net::apply_network(builder)
             .build()
             .map_err(|err| format!("创建 HLS 客户端失败: {err}"))?;
@@ -734,6 +737,7 @@ impl HlsProxy {
             cache_root: self.cache_root(),
             dir: Mutex::new(dir.to_path_buf()),
             client,
+            referer_cache: vbox_core::net::MediaRefererCache::new(),
             entries: Mutex::new(entries),
             flights: Mutex::new(HashMap::new()),
             audio_urls: Mutex::new(HashSet::new()),
@@ -820,7 +824,8 @@ impl HlsProxy {
             .connect_timeout(Duration::from_secs(10))
             .user_agent(UA)
             .cookie_store(true)
-            .danger_accept_invalid_certs(true);
+            .danger_accept_invalid_certs(true)
+            .redirect(reqwest::redirect::Policy::none());
         let client = vbox_core::net::apply_network(builder)
             .build()
             .map_err(|e| format!("创建 HLS 客户端失败: {e}"))?;
@@ -833,6 +838,7 @@ impl HlsProxy {
             cache_root,
             dir: Mutex::new(dir),
             client,
+            referer_cache: vbox_core::net::MediaRefererCache::new(),
             entries: Mutex::new(HashMap::new()),
             flights: Mutex::new(HashMap::new()),
             audio_urls: Mutex::new(std::collections::HashSet::new()),
@@ -1640,13 +1646,16 @@ impl Session {
         }
     }
 
-    /// 带会话请求头发起 GET。
+    /// 带会话请求头发起 GET（手动跟随重定向，按目标 host 自动探测 Referer 策略）。
     fn get(&self, url: &str) -> Result<reqwest::blocking::Response, String> {
-        let mut request = self.client.get(url);
-        for (key, value) in &self.headers {
-            request = request.header(key.as_str(), value.as_str());
-        }
-        let response = request.send().map_err(|e| format!("{url}: {e}"))?;
+        let response = vbox_core::net::media_get_with_redirects(
+            &self.client,
+            url,
+            &self.headers,
+            None,
+            None,
+            &self.referer_cache,
+        )?;
         if !response.status().is_success() {
             return Err(format!("{url}: HTTP {}", response.status()));
         }
@@ -2617,6 +2626,87 @@ fn parse_range(value: &str, total: u64) -> Option<(u64, u64)> {
 mod tests {
     use super::*;
 
+    /// 分片 302 到第三方节点时：要求 Referer 的节点自动补上一跳 URL，
+    /// 拒绝 Referer 的节点自动退回不带 Referer，均能拿到内容。
+    #[test]
+    fn get_follows_redirects_with_adaptive_referer() {
+        use std::io::Read as _;
+        let source = "https://jimaoys96.com/public/playback/x/smart.m3u8";
+
+        // 1) 目标节点要求 Referer：首个分片 403→带 Referer 重试成功，按 host 缓存后
+        //    第二个分片不再触发 403（共 5 个请求：2 次入口 + 3 次目标）。
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let handle = std::thread::spawn(move || {
+            for req in server.incoming_requests().take(5) {
+                let has_referer = req.headers().iter().any(|header| {
+                    header.field.equiv("Referer") && !header.value.as_str().trim().is_empty()
+                });
+                let response = if req.url().starts_with("/seg") {
+                    let location = format!("http://{addr}/need-ref");
+                    Response::from_string("")
+                        .with_status_code(StatusCode(302))
+                        .with_header(
+                            tiny_http::Header::from_bytes(&b"Location"[..], location.as_bytes())
+                                .unwrap(),
+                        )
+                } else if has_referer {
+                    Response::from_string("need-ok")
+                } else {
+                    Response::from_string("forbidden").with_status_code(StatusCode(403))
+                };
+                let _ = req.respond(response);
+            }
+        });
+        let root = temp_cache_root("referer-need");
+        let session = session_for(&root, source, &[]);
+        for index in 0..2 {
+            let url = format!("http://{addr}/seg{index}.ts");
+            let mut response = session.get(&url).expect("需要 Referer 的重定向应成功");
+            let mut body = String::new();
+            response.read_to_string(&mut body).unwrap();
+            assert_eq!(body, "need-ok");
+        }
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 2) 目标节点拒绝任何 Referer：一直不带 Referer 直接成功（每个分片 2 个请求）
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let handle = std::thread::spawn(move || {
+            for req in server.incoming_requests().take(4) {
+                let has_referer = req.headers().iter().any(|header| {
+                    header.field.equiv("Referer") && !header.value.as_str().trim().is_empty()
+                });
+                let response = if req.url().starts_with("/seg") {
+                    let location = format!("http://{addr}/reject-ref");
+                    Response::from_string("")
+                        .with_status_code(StatusCode(302))
+                        .with_header(
+                            tiny_http::Header::from_bytes(&b"Location"[..], location.as_bytes())
+                                .unwrap(),
+                        )
+                } else if has_referer {
+                    Response::from_string("forbidden").with_status_code(StatusCode(403))
+                } else {
+                    Response::from_string("reject-ok")
+                };
+                let _ = req.respond(response);
+            }
+        });
+        let root = temp_cache_root("referer-reject");
+        let session = session_for(&root, source, &[]);
+        for index in 0..2 {
+            let url = format!("http://{addr}/seg{index}.ts");
+            let mut response = session.get(&url).expect("拒绝 Referer 的重定向应成功");
+            let mut body = String::new();
+            response.read_to_string(&mut body).unwrap();
+            assert_eq!(body, "reject-ok");
+        }
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     fn rewrite_with(text: &str, base: &str, master: bool) -> (String, Vec<(String, String)>) {
         let mut entries = Vec::new();
         let mut map = |url: &str, kind: &str| {
@@ -2726,7 +2816,11 @@ mod tests {
             headers: Vec::new(),
             cache_root,
             dir: Mutex::new(dir),
-            client: reqwest::blocking::Client::new(),
+            client: reqwest::blocking::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap(),
+            referer_cache: vbox_core::net::MediaRefererCache::new(),
             entries: Mutex::new(HashMap::new()),
             flights: Mutex::new(HashMap::new()),
             audio_urls: Mutex::new(std::collections::HashSet::new()),

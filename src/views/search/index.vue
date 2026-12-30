@@ -41,6 +41,13 @@ const ui = useUiStore()
 const inputRef = ref<InstanceType<typeof SearchInput> | null>(null)
 const resultScrollRef = ref<ScrollbarInstance | null>(null)
 const siteScrollRef = ref<ScrollbarInstance | null>(null)
+const showResultBackTop = ref(false)
+
+function scrollResultToTop(): void {
+  const smooth = !window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  resultScrollRef.value?.scrollTo({ top: 0, behavior: smooth ? 'smooth' : 'auto' })
+  showResultBackTop.value = false
+}
 
 /* ---------------- KeepAlive 缓存：结果与滚动位置 ----------------
    本页在 default 布局里被 KeepAlive 缓存（include="SearchView"）：
@@ -480,6 +487,7 @@ function resultWrap(): HTMLElement | undefined {
 
 function onResultScroll(payload: { scrollTop: number; scrollLeft: number }) {
   if (!pageActive) return
+  showResultBackTop.value = payload.scrollTop > 360
   // 子分类导航：滚动到底部继续拉该分类的下一页
   if (inFolder.value) {
     savedFolderScroll = payload.scrollTop
@@ -969,6 +977,18 @@ function goBack() {
         </el-scrollbar>
       </section>
     </section>
+    <button
+      type="button"
+      class="vbox-back-top"
+      :class="{ 'is-visible': showResultBackTop }"
+      :aria-hidden="!showResultBackTop"
+      :tabindex="showResultBackTop ? 0 : -1"
+      aria-label="返回顶部"
+      title="返回顶部"
+      @click="scrollResultToTop"
+    >
+      <SolarIcon name="alt-arrow-up" :size="18" />
+    </button>
   </div>
 </template>
 

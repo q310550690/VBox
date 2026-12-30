@@ -9,7 +9,7 @@
     pluginId: '',
     name: '',
     version: '',
-    sdkVersion: '1.13.0',
+    sdkVersion: '1.14.0',
     hostVersion: '',
     isDev: false,
     permissions: [],
@@ -55,6 +55,7 @@
     'history',
     'favorites',
     'auth.login',
+    'auth.token',
     'files.pick',
     'ui',
     'ui.kit',
@@ -73,8 +74,9 @@
   function postToHost(message) {
     try {
       parentWindow.postMessage(message, '*')
+      return null
     } catch (error) {
-      /* 宿主已关闭时忽略 */
+      return error || new Error('postMessage failed')
     }
   }
 
@@ -82,7 +84,23 @@
     return new Promise(function (resolve, reject) {
       var id = String(++seq)
       pending.set(id, { resolve: resolve, reject: reject })
-      postToHost({ source: 'vbox-plugin', type: 'call', id: id, method: method, params: params || {} })
+      var postError = postToHost({
+        source: 'vbox-plugin',
+        type: 'call',
+        id: id,
+        method: method,
+        params: params || {},
+      })
+      if (postError) {
+        pending.delete(id)
+        reject(
+          rpcError(
+            'E_INVALID_ARGUMENT',
+            '调用参数无法传给宿主（需要可结构化克隆的纯数据）: ' +
+              (postError && postError.message ? postError.message : postError),
+          ),
+        )
+      }
     })
   }
 
@@ -1578,9 +1596,62 @@
     cache: playerCache,
   }
 
+  function copyDownloadRequest(input) {
+    var src = input && typeof input === 'object' ? input : {}
+    var out = {}
+    var textKeys = [
+      'url',
+      'title',
+      'seriesTitle',
+      'episodeTitle',
+      'cover',
+      'referer',
+      'userAgent',
+      'decryptKey',
+    ]
+    textKeys.forEach(function (key) {
+      if (typeof src[key] === 'string') out[key] = src[key]
+    })
+    if (src.headers && typeof src.headers === 'object' && !Array.isArray(src.headers)) {
+      var headers = {}
+      Object.keys(src.headers).forEach(function (key) {
+        if (typeof src.headers[key] === 'string') headers[key] = src.headers[key]
+      })
+      if (Object.keys(headers).length) out.headers = headers
+    }
+    if (Array.isArray(src.danmaku)) {
+      var items = []
+      src.danmaku.slice(0, 20000).forEach(function (raw) {
+        if (!raw || typeof raw !== 'object') return
+        var text = typeof raw.text === 'string' ? raw.text : ''
+        var timeMs = Number(raw.timeMs)
+        if (!text || !isFinite(timeMs) || timeMs < 0) return
+        var item = { timeMs: Math.floor(timeMs), text: text }
+        if (typeof raw.mode === 'number' && isFinite(raw.mode)) {
+          item.mode = Math.floor(raw.mode)
+        } else if (
+          raw.mode === 'rtl' ||
+          raw.mode === 'ltr' ||
+          raw.mode === 'top' ||
+          raw.mode === 'bottom'
+        ) {
+          item.mode = raw.mode
+        }
+        if (typeof raw.color === 'number' && isFinite(raw.color)) {
+          item.color = Math.floor(raw.color) & 0xffffff
+        } else if (typeof raw.color === 'string' && /^#[0-9a-f]{3,8}$/i.test(raw.color.trim())) {
+          item.color = raw.color.trim().toLowerCase()
+        }
+        items.push(item)
+      })
+      if (items.length) out.danmaku = items
+    }
+    return out
+  }
+
   var download = {
     create: function (request) {
-      return rpc('download.create', { request: request || {} })
+      return rpc('download.create', { request: copyDownloadRequest(request) })
     },
     list: function () {
       return rpc('download.list', {})
@@ -1677,21 +1748,40 @@
   }
 
   var auth = {
-    /** 打开登录窗口，Promise  resolves { success: boolean }。Cookie 由宿主隔离保存，插件读不到明文。 */
+    /**
+     * 打开登录窗口，Promise resolves { success: boolean, token?: string }。
+     * Cookie 由宿主隔离保存，插件读不到明文；配置 readyTokenKey 时宿主捕获 Web Storage
+     * 中的登录令牌并在成功后返回 token（同时持久化，可用 getToken 读取）。
+     */
     openLogin: function (options) {
       if (!supports('auth.login')) {
         return Promise.reject(rpcError('E_NOT_SUPPORTED', '当前宿主不支持 auth.login'))
       }
-      return rpc('auth.openLogin', { options: options || {} })
+      return rpc('auth.openLogin', { options: options || {} }).then(function (result) {
+        var out = { success: !!(result && result.success) }
+        if (result && typeof result.token === 'string' && result.token) {
+          out.token = result.token
+        }
+        return out
+      })
     },
-    /** 查询是否已登录：resolves { loggedIn: boolean }。 */
+    /** 查询是否已登录：resolves { loggedIn: boolean }（Cookie 容器或令牌任一非空）。 */
     status: function () {
       if (!supports('auth.login')) {
         return Promise.reject(rpcError('E_NOT_SUPPORTED', '当前宿主不支持 auth.login'))
       }
       return rpc('auth.status', {})
     },
-    /** 退出登录，清空本插件的 Cookie 容器。 */
+    /** 读取 openLogin 捕获并持久化的登录令牌（需 auth.token 能力）；没有时返回 null。 */
+    getToken: function () {
+      if (!supports('auth.token')) {
+        return Promise.reject(rpcError('E_NOT_SUPPORTED', '当前宿主不支持 auth.token'))
+      }
+      return rpc('auth.getToken', {}).then(function (result) {
+        return typeof result === 'string' && result ? result : null
+      })
+    },
+    /** 退出登录，清空本插件的 Cookie 容器与登录令牌。 */
     logout: function () {
       if (!supports('auth.login')) {
         return Promise.reject(rpcError('E_NOT_SUPPORTED', '当前宿主不支持 auth.login'))
@@ -1940,7 +2030,7 @@
     id: boot.pluginId || '',
     name: boot.name || '',
     version: boot.version || '',
-    sdkVersion: boot.sdkVersion || '1.13.0',
+    sdkVersion: boot.sdkVersion || '1.14.0',
     hostVersion: boot.hostVersion || '',
     isDev: Boolean(boot.isDev),
     windowKind: detectWindowKind(),

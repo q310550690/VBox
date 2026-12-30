@@ -8,6 +8,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import * as api from '@/api'
 import PlayerPane from '@/components/PlayerPane.vue'
+import SolarIcon from '@/components/SolarIcon.vue'
 import PluginDanmaku from '@/components/PluginDanmaku.vue'
 import PluginPlayerControls from '@/components/PluginPlayerControls.vue'
 import { usePlayer } from '@/composables/usePlayer'
@@ -163,6 +164,30 @@ const session = ref<ExtSessionInfo | null>(null)
 const localBase = ref('')
 const loading = ref(true)
 const errorText = ref('')
+const pageReady = ref(false)
+const PLUGIN_READY_TIMEOUT_MS = 20000
+let pageReadyTimer: number | null = null
+const showPageLoading = computed(
+  () => !errorText.value && (loading.value || (!!session.value && !pageReady.value)),
+)
+
+function clearPageReadyTimer(): void {
+  if (pageReadyTimer !== null) {
+    window.clearTimeout(pageReadyTimer)
+    pageReadyTimer = null
+  }
+}
+
+function armPageReadyTimer(): void {
+  clearPageReadyTimer()
+  pageReadyTimer = window.setTimeout(() => {
+    pageReadyTimer = null
+    if (!pageReady.value && !errorText.value) {
+      errorText.value = `插件加载超时（${PLUGIN_READY_TIMEOUT_MS / 1000} 秒），请检查插件或开发服务后重试`
+    }
+  }, PLUGIN_READY_TIMEOUT_MS)
+}
+
 const iframeEl = ref<HTMLIFrameElement | null>(null)
 const pluginPageEl = ref<HTMLElement | null>(null)
 
@@ -734,7 +759,9 @@ async function init() {
   stopDownloadPolling()
   downloads.clear()
   closeCurrentSession()
+  clearPageReadyTimer()
   sdkReady = false
+  pageReady.value = false
   loading.value = true
   errorText.value = ''
   if (!target) {
@@ -758,7 +785,9 @@ async function init() {
     }
     localBase.value = base.replace(/\/+$/, '')
     session.value = info
+    armPageReadyTimer()
   } catch (error) {
+    clearPageReadyTimer()
     if (seq === loadSeq) errorText.value = api.formatError(error)
   } finally {
     if (seq === loadSeq) loading.value = false
@@ -3299,8 +3328,7 @@ async function dispatchRpc(method: string, params: Record<string, unknown>): Pro
       const options = asRecord(params.options) ?? {}
       authLoginPending = true
       try {
-        const ok = await api.appPluginAuthOpenLogin(current.sessionId, options)
-        return { success: ok }
+        return await api.appPluginAuthOpenLogin(current.sessionId, options)
       } finally {
         authLoginPending = false
       }
@@ -3308,6 +3336,9 @@ async function dispatchRpc(method: string, params: Record<string, unknown>): Pro
     case 'auth.status':
       requirePermission('auth')
       return api.appPluginAuthStatus(current.sessionId)
+    case 'auth.getToken':
+      requirePermission('auth')
+      return api.appPluginAuthGetToken(current.sessionId)
     case 'auth.logout':
       requirePermission('auth')
       await api.appPluginAuthLogout(current.sessionId)
@@ -3361,6 +3392,8 @@ function onMessage(event: MessageEvent) {
   if (!data || typeof data !== 'object' || data.source !== 'vbox-plugin') return
   if (data.type === 'ready') {
     sdkReady = true
+    pageReady.value = true
+    clearPageReadyTimer()
     sendTheme()
     emitPluginTracks()
     sendFullscreenState()
@@ -3432,6 +3465,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   loadSeq += 1
+  clearPageReadyTimer()
   devChangedUnlisten?.()
   devChangedUnlisten = null
   pluginWindowOpenedUnlisten?.()
@@ -3473,12 +3507,15 @@ watch(iframeEl, (el, prev) => {
 
 <template>
   <div ref="pluginPageEl" class="plugin-page">
-    <div v-if="loading" class="plugin-page-state">
+    <div v-if="showPageLoading" class="plugin-page-state is-loading" role="status">
       <span class="plugin-page-spinner" aria-hidden="true" />
-      <p>正在启动插件…</p>
+      <p>插件加载中…</p>
     </div>
 
-    <div v-else-if="errorText" class="plugin-page-state is-error">
+    <div v-else-if="errorText" class="plugin-page-state is-error" role="alert">
+      <div class="plugin-page-error-icon" aria-hidden="true">
+        <SolarIcon name="danger-triangle" :size="28" />
+      </div>
       <p class="plugin-page-error-title">无法打开插件</p>
       <p class="plugin-page-error-text">{{ errorText }}</p>
       <div class="plugin-page-actions">
@@ -3488,7 +3525,7 @@ watch(iframeEl, (el, prev) => {
     </div>
 
     <iframe
-      v-if="session && !loading && !errorText"
+      v-if="session && !errorText"
       ref="iframeEl"
       class="plugin-frame"
       :src="iframeSrc"
@@ -3560,14 +3597,26 @@ watch(iframeEl, (el, prev) => {
 .plugin-page-state {
   position: absolute;
   inset: 0;
+  z-index: 4;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   gap: 12px;
   padding: 24px;
+  background: var(--content-bg, var(--bg, var(--surface-card)));
   color: var(--text-regular);
   text-align: center;
+}
+
+.plugin-page-error-icon {
+  display: grid;
+  place-items: center;
+  width: 52px;
+  height: 52px;
+  border-radius: 50%;
+  background: var(--danger-weak, color-mix(in srgb, var(--danger) 14%, transparent));
+  color: var(--danger);
 }
 
 .plugin-page-state p {

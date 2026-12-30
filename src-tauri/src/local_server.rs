@@ -33,6 +33,7 @@ use std::time::{Duration, SystemTime};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 use crate::hls_proxy::HlsProxy;
+use crate::mp4_cache::Mp4Cache;
 use crate::app_plugins::ExtRuntime;
 
 /// 单次响应体上限：10MB（超过时返回 413/502，避免大文件拖垮桌面端）。
@@ -90,13 +91,20 @@ impl LocalServer {
 pub fn start(root: PathBuf, hls: Arc<HlsProxy>) -> Result<LocalServer, String> {
     let ext = Arc::new(ExtRuntime::new());
     ext.set_media_cache_root(root.join("plugin-media-cache"));
-    start_with_plugins(root, hls, ext)
+    let prefs = Arc::new(crate::playback_cache::PlaybackCacheStore::new(&root));
+    let mp4 = Arc::new(Mp4Cache::new(
+        root.join("plugin-media-cache").join("mp4"),
+        prefs,
+    ));
+    start_with_plugins(root, hls, mp4, ext)
 }
 
-/// 带应用插件运行时的启动入口：除现有端点外额外提供 `/ext/{sessionId}/...`。
+/// 带应用插件运行时与直连媒体缓存的启动入口：除现有端点外额外提供
+/// `/ext/{sessionId}/...` 与 `/mp4/<key>`。
 pub fn start_with_plugins(
     root: PathBuf,
     hls: Arc<HlsProxy>,
+    mp4: Arc<Mp4Cache>,
     ext: Arc<ExtRuntime>,
 ) -> Result<LocalServer, String> {
     std::fs::create_dir_all(&root)
@@ -114,11 +122,13 @@ pub fn start_with_plugins(
         .ok_or_else(|| "无法获取本地服务端口".to_string())?;
     let base_url = format!("http://127.0.0.1:{port}");
     hls.set_base_url(base_url.clone());
+    mp4.set_base_url(base_url.clone());
 
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = stop.clone();
     let thread_root = root.clone();
     let thread_hls = Arc::clone(&hls);
+    let thread_mp4 = Arc::clone(&mp4);
     let thread_ext = Arc::clone(&ext);
     let handle = std::thread::spawn(move || {
         while !thread_stop.load(Ordering::SeqCst) {
@@ -127,9 +137,10 @@ pub fn start_with_plugins(
                     // 每个请求一个线程：/proxy 可能等待上游，避免阻塞 /file 与 /health。
                     let root = thread_root.clone();
                     let hls = Arc::clone(&thread_hls);
+                    let mp4 = Arc::clone(&thread_mp4);
                     let ext = Arc::clone(&thread_ext);
                     std::thread::spawn(move || {
-                        if let Err(err) = handle_request(request, &root, &hls, &ext) {
+                        if let Err(err) = handle_request(request, &root, &hls, &mp4, &ext) {
                             eprintln!("[vbox-local] 请求处理失败: {err}");
                         }
                     });
@@ -190,6 +201,7 @@ fn handle_request(
     request: Request,
     root: &Path,
     hls: &Arc<HlsProxy>,
+    mp4: &Arc<Mp4Cache>,
     ext: &Arc<ExtRuntime>,
 ) -> Result<(), String> {
     if request.method() != &Method::Get {
@@ -222,6 +234,7 @@ fn handle_request(
         _ if path.starts_with("/stream/") => {
             handle_stream(request, ext, &path["/stream/".len()..])
         }
+        _ if path.starts_with("/mp4/") => mp4.handle(request, &path["/mp4/".len()..]),
         _ if HlsProxy::matches(&path) => hls.handle(request, &path),
         _ if path.starts_with("/ext/") => handle_ext(request, ext, &path["/ext/".len()..]),
         _ if path.starts_with("/file/") => {

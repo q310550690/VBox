@@ -1,8 +1,8 @@
 # VBox 插件开发手册
 
-本手册按「从零到上架」的顺序讲解如何写一个 VBox 应用型插件。接口语义以《VBox 应用型插件规范 v1.1》为准，类型声明见 `vbox-api.d.ts`（当前宿主 SDK 1.13.0）。
+本手册按「从零到上架」的顺序讲解如何写一个 VBox 应用型插件。接口语义以《VBox 应用型插件规范 v1.1》为准，类型声明见 `vbox-api.d.ts`（当前宿主 SDK 1.14.0）。
 
-> 状态：插件管理、运行时（沙箱 iframe 与 `window.vbox` 注入）、内嵌播放（`player.embed` / `player.surface`）、宿主控制条（`player.controls`，含章节进度条与悬停画面预览，SDK 1.13.0）、字幕/音轨轨道（`player.tracks`）、插件播放缓存（`player.cache`，SDK 1.12.0）、弹幕（`danmaku`）、统一文件选择（`files.pick`）、图片批量预取（`media.prefetch`）、受控视频预览流（`media.stream`）、登录（`auth.login`）、会话滤镜（`filters`）、收藏与历史（`history` / `favorites`）、系统时钟（`system.clock`）、SDK UI Kit（`ui.kit`）与开发者模式均已实现。调用能力前先用 `vbox.supports()` 检测，并为不支持的情况准备降级界面。
+> 状态：插件管理、运行时（沙箱 iframe 与 `window.vbox` 注入）、内嵌播放（`player.embed` / `player.surface`）、宿主控制条（`player.controls`，含章节进度条与悬停画面预览，SDK 1.13.0）、字幕/音轨轨道（`player.tracks`）、插件播放缓存（`player.cache`，SDK 1.12.0）、弹幕（`danmaku`）、统一文件选择（`files.pick`）、图片批量预取（`media.prefetch`）、受控视频预览流（`media.stream`）、登录（`auth.login`，SDK 1.14.0 新增 `auth.token` 令牌捕获）、会话滤镜（`filters`）、收藏与历史（`history` / `favorites`）、系统时钟（`system.clock`）、SDK UI Kit（`ui.kit`）与开发者模式均已实现。调用能力前先用 `vbox.supports()` 检测，并为不支持的情况准备降级界面。
 
 完整可运行示例位于 `VBox-plugins` 仓库的 `plugins/vbox-hello/`：它演示网络、媒体、播放、下载、滤镜、存储与开发者模式的常用用法及降级处理，并通过 `player.embed` 与宿主 libmpv 演示竖屏视频流的上下滑动切换；既可以通过开发者模式直接打开目录调试，也可以使用 `vbox-hello` 插件包安装运行。
 
@@ -264,7 +264,7 @@ export function installDevMock() {
       id: 'com.example.douyin',
       name: '抖音',
       version: '1.0.0',
-      sdkVersion: '1.13.0',
+      sdkVersion: '1.14.0',
       hostVersion: '0.0.0-dev',
       isDev: true,
       windowKind: 'main',
@@ -841,6 +841,28 @@ if (vbox.supports('auth.login')) {
 ```
 
 - 登录窗口由 VBox 打开，使用按插件隔离的 Cookie 容器；用户自己扫码、输入验证码。插件看不到 Cookie。
+- **token 体系站点（SDK 1.14.0，需 `vbox.supports('auth.token')`）**：有些站点登录态存在 `localStorage` / `sessionStorage` 而不是 Cookie（例如人人视频的 `localStorage.token = {"value":"...","exp":...}`）。传入 `readyTokenKey` 即可让宿主在登录窗口中捕获令牌：
+
+```ts
+if (vbox.supports('auth.login') && vbox.supports('auth.token')) {
+  const result = await vbox.auth.openLogin({
+    url: 'https://example.com/login',
+    readyTokenKey: 'token',   // 该 Web Storage 键非空即视为登录成功
+    tokenStorage: 'local',    // 默认 local；也可用 'session'
+    tokenPath: 'value',       // 键值是 JSON 时取 value 字段；省略会尝试 value/token/accessToken 等
+    timeoutSecs: 180,
+    autoClickText: '登录',
+  })
+  if (result.success && result.token) {
+    // 插件把 token 放到自己的业务请求头里（例如 token / Authorization）
+  }
+  // 重新打开应用后可读取宿主持久化的令牌：
+  const token = await vbox.auth.getToken()  // string | null
+  // 退出登录会同时清空 Cookie 容器与令牌：await vbox.auth.logout()
+}
+```
+
+- token 模式下宿主会先清掉登录窗里该键残留的旧令牌，避免退出后重新登录捕获到失效令牌；`openLogin` 成功后令牌同时持久化到 `extensions-data/<id>/auth-token.json`，`status()` 的 `loggedIn` 在 Cookie 或令牌任一非空时为 `true`。插件不得把 token 写日志或放进展示缓存。
 - 登录后，宿主会在该插件命中白名单的请求里自动附带 Cookie；视频 CDN 需要的 Referer / Cookie、播放和下载请求也一样。
 - 登录页和跳转域名必须在 `net` 白名单里；把 OAuth 相关域名提前写进清单。
 - 不要在插件 iframe 里嵌入登录页：`frame-src 'none'` 会拦截，而且站点通常会禁止被 iframe 嵌入。

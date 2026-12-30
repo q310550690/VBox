@@ -470,6 +470,8 @@ struct StoreInner {
     app: Mutex<Option<AppHandle>>,
     /// 正在执行「缓存优先下载」的任务 id：resume 时区分「运行中暂停」与「重启后暂停」
     active_cached: Mutex<HashSet<String>>,
+    /// 重定向目标 host 的 Referer 策略缓存（HLS 分片 / 直链下载共用）
+    referer_cache: vbox_core::net::MediaRefererCache,
 }
 
 /// 下载存储 + 后台工作线程句柄（Tauri managed state）。
@@ -536,6 +538,7 @@ impl DownloadStore {
                 limiter: SpeedLimiter::default(),
                 app: Mutex::new(None),
                 active_cached: Mutex::new(HashSet::new()),
+                referer_cache: vbox_core::net::MediaRefererCache::new(),
             }),
         };
         // 首次/迁移后确保目录存在
@@ -566,6 +569,7 @@ impl DownloadStore {
                         limiter: SpeedLimiter::default(),
                         app: Mutex::new(None),
                         active_cached: Mutex::new(HashSet::new()),
+                        referer_cache: vbox_core::net::MediaRefererCache::new(),
                     }),
                 };
                 let _ = fs::create_dir_all(store.media_dir());
@@ -1225,6 +1229,13 @@ impl StoreInner {
                     .is_some()
             })
             .unwrap_or(false)
+    }
+
+    /// 直连媒体缓存（普通 MP4 播放缓存，下载时优先复用已缓存前缀）。
+    fn mp4_cache_handle(&self) -> Option<Arc<crate::mp4_cache::Mp4Cache>> {
+        let app = self.app_handle()?;
+        app.try_state::<std::sync::Arc<crate::mp4_cache::Mp4Cache>>()
+            .map(|state| Arc::clone(state.inner()))
     }
 
     fn install_emitter(&self, app: AppHandle) {
@@ -2359,7 +2370,55 @@ impl StoreInner {
             return Err(Outcome::Paused);
         }
 
-        let existing = file_len(&part_path).unwrap_or(0);
+        let mut existing = file_len(&part_path).unwrap_or(0);
+        // 普通直连媒体优先复用播放缓存：完整命中直接复制成品，零网络请求；
+        // 仅缓存了前缀时先复制到 .part，再按 Range 从缓存末尾续传。
+        if crate::mp4_cache::is_cacheable_url(&url) {
+            if let Some(cache) = self.mp4_cache_handle() {
+                if let Some(state) = cache.restore_cached_prefix(&url, &part_path, existing) {
+                    if state.cached_prefix > existing {
+                        existing = file_len(&part_path).unwrap_or(existing);
+                    }
+                    if let Some(total) = state.total {
+                        if total > 0
+                            && state.cached_prefix >= total
+                            && file_len(&part_path).unwrap_or(0) == total
+                        {
+                            if control.cancelled() {
+                                return Err(Outcome::Cancelled);
+                            }
+                            crate::logs::push(
+                                "info",
+                                format!("下载命中直连媒体缓存：{}", task_label(task)),
+                            );
+                            let _ = self.report_progress(
+                                &task.id,
+                                total as i64,
+                                total as i64,
+                                0.0,
+                                100.0,
+                            );
+                            let final_size = Self::publish_download_file(
+                                &part_path,
+                                &final_path,
+                                decrypt_key.as_deref(),
+                            )
+                            .map_err(failed)?;
+                            self.mark_completed(
+                                &task.id,
+                                &final_path,
+                                final_size as i64,
+                                final_size as i64,
+                                KIND_FILE,
+                                None,
+                            )
+                            .map_err(|e| failed(e))?;
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
         let mut response = self
             .http_get(&url, &headers, Some(existing), None)
             .map_err(failed)?;
@@ -2533,36 +2592,39 @@ impl StoreInner {
         range_start: Option<u64>,
         timeout: Option<Duration>,
     ) -> Result<reqwest::blocking::Response, String> {
-        let mut request = self.http_client().get(url);
         // 分片/小文件请求加超时：避免个别卡死的连接把单线程下载 worker 永久占住
         // （表现为「暂停后再点继续一直不动」，其实 worker 卡在上一个请求里）。
-        if let Some(timeout) = timeout {
-            request = request.timeout(timeout);
-        }
-        for (key, value) in headers {
-            if !key.trim().is_empty() && !value.trim().is_empty() {
-                request = request.header(key.trim(), value.trim());
-            }
-        }
-        if let Some(start) = range_start.filter(|start| *start > 0) {
-            request = request.header("Range", format!("bytes={start}-"));
-        }
-        request.send().map_err(|e| format!("网络请求失败: {e}"))
+        let pairs: Vec<(String, String)> = headers
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        let range = range_start
+            .filter(|start| *start > 0)
+            .map(|start| format!("bytes={start}-"));
+        vbox_core::net::media_get_with_redirects(
+            &self.http_client(),
+            url,
+            &pairs,
+            range.as_deref(),
+            timeout,
+            &self.referer_cache,
+        )
     }
 
     fn fetch_text(&self, url: &str, headers: &HashMap<String, String>) -> StepResult<String> {
-        let mut request = self
-            .http_client()
-            .get(url)
-            .timeout(Duration::from_secs(30));
-        for (key, value) in headers {
-            if !key.trim().is_empty() && !value.trim().is_empty() {
-                request = request.header(key.trim(), value.trim());
-            }
-        }
-        let response = request
-            .send()
-            .map_err(|e| failed(format!("下载播放列表失败: {e}")))?;
+        let pairs: Vec<(String, String)> = headers
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        let response = vbox_core::net::media_get_with_redirects(
+            &self.http_client(),
+            url,
+            &pairs,
+            None,
+            Some(Duration::from_secs(30)),
+            &self.referer_cache,
+        )
+        .map_err(failed)?;
         if !response.status().is_success() {
             return Err(failed(format!(
                 "下载播放列表失败: HTTP {}",
@@ -3388,6 +3450,7 @@ fn build_client() -> reqwest::blocking::Client {
     let builder = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .danger_accept_invalid_certs(true)
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
              (KHTML, like Gecko) Chrome/120 Safari/537.36",
@@ -3401,6 +3464,7 @@ fn build_client() -> reqwest::blocking::Client {
             );
             reqwest::blocking::Client::builder()
                 .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap_or_else(|_| reqwest::blocking::Client::new())
         })
@@ -3987,11 +4051,13 @@ pub fn download_settings(store: State<'_, DownloadStore>) -> Result<DownloadSett
 pub fn download_set_dir(
     store: State<'_, DownloadStore>,
     hls: State<'_, std::sync::Arc<crate::hls_proxy::HlsProxy>>,
+    mp4: State<'_, std::sync::Arc<crate::mp4_cache::Mp4Cache>>,
     dir: String,
 ) -> Result<DownloadSettings, String> {
     let settings = store.set_dir(&dir)?;
     // 播放缓存跟着下载目录走：新会话用新目录，旧目录在最后一个旧会话结束后清理。
     hls.set_cache_root(store.cache_dir().join("hls"));
+    mp4.set_cache_root(store.cache_dir().join("mp4"));
     Ok(settings)
 }
 

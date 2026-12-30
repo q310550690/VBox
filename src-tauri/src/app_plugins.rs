@@ -24,7 +24,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use url::Url;
 
-pub const SDK_VERSION: &str = "1.13.0";
+pub const SDK_VERSION: &str = "1.14.0";
 
 const ROOT_NAME: &str = "extensions";
 const DATA_ROOT_NAME: &str = "extensions-data";
@@ -1080,6 +1080,7 @@ const MAX_NET_REDIRECTS: usize = 5;
 const SDK_SOURCE: &str = include_str!("plugin_sdk.js");
 const CRYPTO_SOURCE: &str = include_str!("plugin_crypto.js");
 // 与 Host 前端共用同一份样式源（src/main.ts 直接 import），避免原生与插件两套 UI 漂移。
+// 新增的 .vbox-text-tabs* / .vbox-back-top / 空态撑满工具类与视频黑底垫层随这份 UI Kit 注入插件 iframe（视频舞台保持透明以透出 libmpv 挖空画面）。
 const UI_KIT_SOURCE: &str = include_str!("../../src/styles/vbox-ui-kit.css");
 
 fn coded_error(code: &str, message: impl Into<String>) -> String {
@@ -1381,6 +1382,114 @@ impl PluginCookieJar {
     }
 }
 
+/// token 体系站点的登录令牌存储（如人人视频的 `localStorage.token`）。
+///
+/// 与 Cookie 容器同目录、同样按插件隔离；文件仅含 `{ token, savedAt }`，
+/// 不写入日志。插件只能通过 `openLogin` 返回值或 `vbox.auth.getToken()` 拿到令牌，
+/// 由插件自己附加到业务请求头（例如 `token`）。
+#[derive(Debug)]
+struct PluginTokenStore {
+    token: Mutex<Option<String>>,
+    path: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct StoredAuthToken {
+    #[serde(default)]
+    token: String,
+    #[serde(default)]
+    saved_at: u64,
+}
+
+fn parse_stored_token_file(text: &str) -> Option<String> {
+    let record: StoredAuthToken = serde_json::from_str(text).ok()?;
+    let token = record.token.trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_string())
+    }
+}
+
+impl PluginTokenStore {
+    fn load(path: PathBuf) -> Self {
+        let token = match fs::read_to_string(&path) {
+            Ok(text) => parse_stored_token_file(&text),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => {
+                eprintln!(
+                    "[vbox] 插件登录令牌文件读取失败（{}）：{err}",
+                    path.display()
+                );
+                None
+            }
+        };
+        Self {
+            token: Mutex::new(token),
+            path,
+        }
+    }
+
+    fn get(&self) -> Option<String> {
+        lock(&self.token).clone()
+    }
+
+    fn is_empty(&self) -> bool {
+        lock(&self.token).is_none()
+    }
+
+    fn set(&self, token: &str) -> Result<(), String> {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return Err(coded_error("E_INVALID_ARGUMENT", "登录令牌为空"));
+        }
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|err| {
+                    coded_error("E_INTERNAL", format!("创建插件认证目录失败: {err}"))
+                })?;
+            }
+        }
+        let record = StoredAuthToken {
+            token: trimmed.to_string(),
+            saved_at: now_millis(),
+        };
+        let text = serde_json::to_string(&record)
+            .map_err(|err| coded_error("E_INTERNAL", format!("序列化登录令牌失败: {err}")))?;
+        let tmp = self.path.with_file_name("auth-token.tmp");
+        let write_result = (|| -> io::Result<()> {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all().ok();
+            fs::rename(&tmp, &self.path)
+        })();
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp);
+            return Err(coded_error(
+                "E_INTERNAL",
+                format!("保存插件登录令牌失败: {err}"),
+            ));
+        }
+        restrict_permissions(&self.path);
+        *lock(&self.token) = Some(trimmed.to_string());
+        Ok(())
+    }
+
+    fn clear(&self) {
+        *lock(&self.token) = None;
+        if let Err(err) = fs::remove_file(&self.path) {
+            if err.kind() != io::ErrorKind::NotFound {
+                eprintln!("[vbox] 清除插件登录令牌失败: {err}");
+            }
+        }
+    }
+}
+
 impl reqwest::cookie::CookieStore for PluginCookieJar {
     fn set_cookies(
         &self,
@@ -1426,6 +1535,8 @@ struct RuntimeSession {
     dev_base: Option<String>,
     /// 该插件会话隔离的 Cookie 容器（与 net / 宿主代理共享）。
     cookie_jar: Arc<PluginCookieJar>,
+    /// token 体系登录（`auth.openLogin` 的 `readyTokenKey`）捕获并持久化的令牌。
+    auth_token: Arc<PluginTokenStore>,
 }
 
 impl RuntimeSession {
@@ -1623,6 +1734,7 @@ impl ExtRuntime {
         };
         let session_id = next_token();
         let cookie_path = self.cookie_path(&key, &manifest.id, is_dev);
+        let auth_token_path = cookie_path.with_file_name("auth-token.json");
         let session = RuntimeSession {
             session_id: session_id.clone(),
             key: key.clone(),
@@ -1632,6 +1744,7 @@ impl ExtRuntime {
             dev_server,
             dev_base,
             cookie_jar: Arc::new(PluginCookieJar::load(cookie_path)),
+            auth_token: Arc::new(PluginTokenStore::load(auth_token_path)),
         };
         let info = session.info();
         {
@@ -3347,16 +3460,25 @@ impl ExtStore {
         self.runtime_session_with_permission(session_id, "auth")
     }
 
-    /// 是否有登录态（只看 Cookie 容器非空，不含明文）。
+    /// 是否有登录态（Cookie 容器或 token 存储任一非空，不含明文）。
     pub fn auth_status(&self, session_id: &str) -> Result<Value, String> {
         let session = self.auth_session(session_id)?;
-        Ok(json!({ "loggedIn": !session.cookie_jar.is_empty() }))
+        Ok(json!({
+            "loggedIn": !session.cookie_jar.is_empty() || !session.auth_token.is_empty()
+        }))
     }
 
-    /// 退出登录：清空该插件的 Cookie 容器。
+    /// 读取 `openLogin` 捕获并持久化的登录令牌（仅 token 体系登录存在）。
+    pub fn auth_get_token(&self, session_id: &str) -> Result<Option<String>, String> {
+        let session = self.auth_session(session_id)?;
+        Ok(session.auth_token.get())
+    }
+
+    /// 退出登录：清空该插件的 Cookie 容器与登录令牌。
     pub fn auth_logout(&self, session_id: &str) -> Result<(), String> {
         let session = self.auth_session(session_id)?;
         session.cookie_jar.clear();
+        session.auth_token.clear();
         Ok(())
     }
 
@@ -4023,27 +4145,165 @@ pub fn ext_auth_status(store: State<'_, ExtStore>, sid: String) -> Result<Value,
     store.auth_status(&sid)
 }
 
-/// 退出插件登录态：清空该插件隔离的 Cookie 容器。
+/// 读取 `openLogin` 为 token 体系站点捕获并持久化的登录令牌；没有时返回 null。
+#[tauri::command]
+pub fn ext_auth_get_token(
+    store: State<'_, ExtStore>,
+    sid: String,
+) -> Result<Option<String>, String> {
+    store.auth_get_token(&sid)
+}
+
+/// 退出插件登录态：清空该插件隔离的 Cookie 容器与登录令牌。
 #[tauri::command]
 pub fn ext_auth_logout(store: State<'_, ExtStore>, sid: String) -> Result<(), String> {
     store.auth_logout(&sid)
 }
 
-/// 打开独立登录 WebView，等待登录成功后把 Cookie 写入该插件的 Cookie 容器。
+const MAX_AUTH_TOKEN_CHARS: usize = 8192;
+const MAX_AUTH_TOKEN_KEY_CHARS: usize = 128;
+const MAX_AUTH_TOKEN_PATH_CHARS: usize = 128;
+
+fn value_to_token_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+/// 解析登录窗口 storage 里的原始字符串，按 `tokenPath`（如 `value` / `data.token`）
+/// 或常见字段（`value` / `token` / `accessToken` / `access_token` / `tokenValue`）
+/// 提取令牌；普通非 JSON 字符串按原值处理。
+fn parse_auth_token_value(raw: &str, token_path: Option<&str>) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = serde_json::from_str::<Value>(trimmed).ok();
+    let path = token_path.map(str::trim).filter(|p| !p.is_empty());
+    let candidate = if let Some(path) = path {
+        let mut current = parsed.as_ref()?;
+        for segment in path.split('.').map(str::trim).filter(|s| !s.is_empty()) {
+            match current {
+                Value::Object(map) => current = map.get(segment)?,
+                Value::Array(list) => {
+                    let index: usize = segment.parse().ok()?;
+                    current = list.get(index)?;
+                }
+                _ => return None,
+            }
+        }
+        value_to_token_string(current)?
+    } else {
+        match parsed.as_ref() {
+            Some(Value::String(text)) => {
+                if text.trim().is_empty() {
+                    return None;
+                }
+                text.trim().to_string()
+            }
+            Some(Value::Object(map)) => ["value", "token", "accessToken", "access_token", "tokenValue"]
+                .iter()
+                .find_map(|key| map.get(*key).and_then(value_to_token_string))?,
+            Some(Value::Number(number)) => number.to_string(),
+            Some(_) => return None,
+            None => trimmed.to_string(),
+        }
+    };
+    let token = candidate.trim();
+    if token.is_empty()
+        || token.chars().count() > MAX_AUTH_TOKEN_CHARS
+        || token.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    Some(token.to_string())
+}
+
+/// 生成读取登录窗口 localStorage / sessionStorage 某键的脚本。
+/// 返回 `JSON.stringify({ raw })`，由 `parse_storage_callback_result` 解包。
+fn build_storage_read_script(key: &str, area: &str) -> String {
+    let store = if area == "session" {
+        "sessionStorage"
+    } else {
+        "localStorage"
+    };
+    let key_json = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        "(function(){{try{{var s=window.{store};var v=s?s.getItem({key_json}):null;return JSON.stringify({{raw:(v===null||v===undefined)?null:String(v)}});}}catch(e){{return JSON.stringify({{raw:null}});}}}})()"
+    )
+}
+
+/// 解包 Tauri `eval_with_callback` 返回的（可能多层 JSON 编码的）结果。
+fn parse_storage_callback_result(raw: &str) -> Option<String> {
+    let mut value: Value = serde_json::from_str(raw).ok()?;
+    for _ in 0..4 {
+        match value {
+            Value::String(text) => {
+                let trimmed = text.trim();
+                if trimmed.starts_with('{') || trimmed.starts_with('"') {
+                    if let Ok(next) = serde_json::from_str::<Value>(trimmed) {
+                        value = next;
+                        continue;
+                    }
+                }
+                return Some(text);
+            }
+            Value::Object(map) => {
+                return map.get("raw").and_then(Value::as_str).map(str::to_string);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn read_login_storage_raw(
+    window: &tauri::WebviewWindow,
+    key: &str,
+    area: &str,
+) -> Option<String> {
+    let script = build_storage_read_script(key, area);
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    if window
+        .eval_with_callback(script, move |result| {
+            let _ = tx.send(result);
+        })
+        .is_err()
+    {
+        return None;
+    }
+    rx.recv_timeout(Duration::from_millis(1_200))
+        .ok()
+        .and_then(|raw| parse_storage_callback_result(&raw))
+}
+
+/// 打开独立登录 WebView，等待登录成功后把 Cookie / 令牌写入该插件的隔离存储。
 ///
 /// `options` 可含：
 /// - `url`：登录页地址（必须命中该插件 net 白名单）；
-/// - `readyCookie`：判定登录成功的 Cookie 名，默认 `sessionid`；
+/// - `readyCookie`：判定登录成功的 Cookie 名，默认 `sessionid`（未设置 `readyTokenKey` 时生效）；
+/// - `readyTokenKey`：判定登录成功的 Web Storage 键（设置后进入 token 模式，忽略 `readyCookie`）；
+/// - `tokenStorage`：`local`（默认）或 `session`，读取令牌的 Web Storage 区域；
+/// - `tokenPath`：键值为 JSON 时提取令牌的点路径（如 `value` / `data.token`）；
 /// - `timeoutSecs`：等待秒数，默认 180，范围 30–900。
 ///
-/// 返回 `true` 表示登录成功并已导入 Cookie，`false` 表示用户取消；不含 Cookie 明文。
+/// 返回 `{ success: boolean, token?: string }`；token 仅在 token 模式登录成功时返回。
 #[tauri::command]
 pub async fn ext_auth_open_login(
     app: AppHandle,
     store: State<'_, ExtStore>,
     sid: String,
     options: Value,
-) -> Result<bool, String> {
+) -> Result<Value, String> {
     let session = store.auth_session(&sid)?;
     let raw_url = options
         .get("url")
@@ -4054,6 +4314,42 @@ pub async fn ext_auth_open_login(
         return Err(coded_error("E_INVALID_ARGUMENT", "缺少登录地址 url"));
     }
     let url = store.validate_login_url(&session, raw_url)?;
+    let ready_token_key = options
+        .get("readyTokenKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(str::to_string);
+    if let Some(key) = ready_token_key.as_deref() {
+        if key.chars().count() > MAX_AUTH_TOKEN_KEY_CHARS {
+            return Err(coded_error("E_INVALID_ARGUMENT", "readyTokenKey 过长"));
+        }
+    }
+    let token_storage = match options
+        .get("tokenStorage")
+        .and_then(Value::as_str)
+        .map(str::trim)
+    {
+        None | Some("") | Some("local") => "local",
+        Some("session") => "session",
+        Some(other) => {
+            return Err(coded_error(
+                "E_INVALID_ARGUMENT",
+                format!("tokenStorage 只支持 local 或 session: {other}"),
+            ));
+        }
+    };
+    let token_path = options
+        .get("tokenPath")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(str::to_string);
+    if let Some(path) = token_path.as_deref() {
+        if path.chars().count() > MAX_AUTH_TOKEN_PATH_CHARS {
+            return Err(coded_error("E_INVALID_ARGUMENT", "tokenPath 过长"));
+        }
+    }
     let ready_cookie = options
         .get("readyCookie")
         .and_then(Value::as_str)
@@ -4088,6 +4384,30 @@ pub async fn ext_auth_open_login(
     let mut builder = WebviewWindowBuilder::new(&app, &label, WebviewUrl::External(url.clone()))
         .title("账号登录")
         .inner_size(window_width, window_height);
+    if let Some(key) = ready_token_key.as_deref() {
+        // 每次打开登录窗先清掉该站点上次残留在 Web Storage 的旧令牌（仅首次页面加载，
+        // 用 sessionStorage 标记避免登录后站内跳转把刚写入的新令牌清掉）。
+        let store_name = if token_storage == "session" {
+            "sessionStorage"
+        } else {
+            "localStorage"
+        };
+        let key_json = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_string());
+        let clear_script = format!(
+            r#"(function() {{
+  try {{
+    var flag = '__vbox_login_token_cleared__';
+    if (window.sessionStorage && window.sessionStorage.getItem(flag) === '1') return;
+    if (window.sessionStorage) window.sessionStorage.setItem(flag, '1');
+    var s = window.{store_name};
+    if (s) s.removeItem({key_json});
+  }} catch (e) {{}}
+}})();"#,
+            store_name = store_name,
+            key_json = key_json
+        );
+        builder = builder.initialization_script(&clear_script);
+    }
     if let Some(text) = auto_click_text {
         let target = serde_json::to_string(&text).unwrap_or_else(|_| "\"登录\"".to_string());
         let script = format!(
@@ -4126,21 +4446,34 @@ pub async fn ext_auth_open_login(
 
     let window_handle = window.clone();
     let jar = session.cookie_jar.clone();
-    let poll = tauri::async_runtime::spawn_blocking(move || -> Result<bool, String> {
+    let token_store = session.auth_token.clone();
+    let poll = tauri::async_runtime::spawn_blocking(move || -> Result<Value, String> {
         let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
         loop {
             std::thread::sleep(Duration::from_millis(800));
             // 用户关闭窗口 → 取消。
             let cookies = match window_handle.cookies() {
                 Ok(cookies) => cookies,
-                Err(_) => return Ok(false),
+                Err(_) => return Ok(json!({ "success": false })),
             };
-            if cookies
+            if let Some(key) = ready_token_key.as_deref() {
+                let raw = read_login_storage_raw(&window_handle, key, token_storage);
+                if let Some(token) = raw
+                    .as_deref()
+                    .and_then(|value| parse_auth_token_value(value, token_path.as_deref()))
+                {
+                    if !cookies.is_empty() {
+                        jar.import_cookies(cookies, &url);
+                    }
+                    token_store.set(&token)?;
+                    return Ok(json!({ "success": true, "token": token }));
+                }
+            } else if cookies
                 .iter()
                 .any(|cookie| cookie.name().eq_ignore_ascii_case(&ready_cookie))
             {
                 jar.import_cookies(cookies, &url);
-                return Ok(true);
+                return Ok(json!({ "success": true }));
             }
             if std::time::Instant::now() >= deadline {
                 return Err(format!("等待登录超时（{timeout_secs} 秒）"));
@@ -5373,9 +5706,13 @@ mod tests {
 
     #[test]
     fn sdk_version_is_bumped_with_capabilities() {
-        assert_eq!(SDK_VERSION, "1.13.0");
+        assert_eq!(SDK_VERSION, "1.14.0");
         assert!(SDK_SOURCE.contains("'player.cache'"));
         assert!(SDK_SOURCE.contains("playerCache"));
+        assert!(SDK_SOURCE.contains("'auth.token'"));
+        assert!(SDK_SOURCE.contains("getToken"));
+        assert!(SDK_SOURCE.contains("readyTokenKey"));
+        assert!(SDK_SOURCE.contains("copyDownloadRequest"));
         assert!(PERMISSIONS.contains(&"files"));
         assert!(PERMISSIONS.contains(&"library"));
         assert!(UI_KIT_SOURCE.contains(".vbox-poster-card"));
@@ -5396,6 +5733,76 @@ mod tests {
         assert!(SDK_SOURCE.contains("onVisibility"));
         assert!(SDK_SOURCE.contains("data-vbox-controls-hover"));
         assert!(SDK_SOURCE.contains("hasOwnKey(src, 'preview')"));
+    }
+
+    #[test]
+    fn auth_token_value_parses_plain_json_and_paths() {
+        assert_eq!(parse_auth_token_value("tok", None).as_deref(), Some("tok"));
+        assert_eq!(
+            parse_auth_token_value("\"quoted-token\"", None).as_deref(),
+            Some("quoted-token")
+        );
+        assert_eq!(
+            parse_auth_token_value(r#"{"value":"abc","exp":123}"#, Some("value")).as_deref(),
+            Some("abc")
+        );
+        assert_eq!(
+            parse_auth_token_value(r#"{"value":"abc"}"#, None).as_deref(),
+            Some("abc")
+        );
+        assert_eq!(
+            parse_auth_token_value(r#"{"token":"t2"}"#, None).as_deref(),
+            Some("t2")
+        );
+        assert_eq!(
+            parse_auth_token_value(r#"{"data":{"token":"deep"}}"#, Some("data.token")).as_deref(),
+            Some("deep")
+        );
+        assert_eq!(
+            parse_auth_token_value(r#"{"list":["a","b"]}"#, Some("list.1")).as_deref(),
+            Some("b")
+        );
+        assert_eq!(parse_auth_token_value(r#"{"value":""}"#, Some("value")), None);
+        assert_eq!(parse_auth_token_value(r#"{"value":"abc"}"#, Some("missing")), None);
+        assert_eq!(parse_auth_token_value("   ", None), None);
+        assert_eq!(parse_auth_token_value(&"x".repeat(9000), None), None);
+    }
+
+    #[test]
+    fn auth_storage_callback_unwraps_eval_results() {
+        assert_eq!(
+            parse_storage_callback_result(r#"{"raw":"{\"value\":\"abc\"}"}"#).as_deref(),
+            Some(r#"{"value":"abc"}"#)
+        );
+        assert_eq!(
+            parse_storage_callback_result(r#""{\"raw\":\"tok\"}""#).as_deref(),
+            Some("tok")
+        );
+        assert_eq!(parse_storage_callback_result(r#"{"raw":null}"#), None);
+        assert_eq!(
+            build_storage_read_script("a\"b", "local").contains("a\\\"b"),
+            true
+        );
+    }
+
+    #[test]
+    fn auth_token_store_persists_and_clears_per_plugin() {
+        let dir = temp_dir("auth-token-store");
+        let path = dir.0.join("com.example.renren/auth-token.json");
+        let store = PluginTokenStore::load(path.clone());
+        assert!(store.is_empty());
+        assert_eq!(store.get(), None);
+        store.set("tok-123").unwrap();
+        assert_eq!(store.get().as_deref(), Some("tok-123"));
+        assert_eq!(
+            PluginTokenStore::load(path.clone()).get().as_deref(),
+            Some("tok-123")
+        );
+        let other = PluginTokenStore::load(dir.0.join("com.example.other/auth-token.json"));
+        assert!(other.is_empty());
+        store.clear();
+        assert!(store.is_empty());
+        assert_eq!(PluginTokenStore::load(path).get(), None);
     }
 
     #[test]

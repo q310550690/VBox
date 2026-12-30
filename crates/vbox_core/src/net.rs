@@ -13,7 +13,8 @@
 //! 客户端构建器统一调用 [`apply_network`] 即可生效；修改设置时重新注入即可，
 //! 运行中的客户端在下次重建时使用新配置。
 
-use std::sync::{OnceLock, RwLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -430,6 +431,183 @@ fn apply_proxy_url(
     }
 }
 
+/// 媒体地址的默认 Referer（origin 形式：`scheme://host[:port]/`）。
+///
+/// 部分 HLS 源 / 分片会 302 到要求 Referer 的第三方 CDN；缺少时会被 CDN
+/// 以 403 拒绝。调用方在未显式提供 Referer 时可用播放源 origin 兜底
+///（与浏览器跨站请求发送 origin 的行为一致）；实际请求建议走
+/// [`media_get_with_redirects`]，按目标 host 自动探测是否需要 Referer。
+pub fn media_referer(source_url: &str) -> Option<String> {
+    let url = url::Url::parse(source_url.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let origin = url.origin();
+    if !origin.is_tuple() {
+        return None;
+    }
+    Some(format!("{}/", origin.ascii_serialization()))
+}
+
+/// 媒体重定向目标的 Referer 策略缓存：host → 是否需要 Referer。
+///
+/// 同一 CDN 的每个分片都会走同一跳转规则，缓存后只需首个请求探测一次，
+/// 避免每个分片都多一次 403 重试。内部用 `Arc<Mutex<..>>`，可跨线程共享。
+#[derive(Debug, Clone, Default)]
+pub struct MediaRefererCache {
+    hosts: Arc<Mutex<HashMap<String, bool>>>,
+}
+
+impl MediaRefererCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn get(&self, host: &str) -> Option<bool> {
+        self.hosts
+            .lock()
+            .ok()
+            .and_then(|map| map.get(host).copied())
+    }
+
+    fn set(&self, host: &str, needs_referer: bool) {
+        if let Ok(mut map) = self.hosts.lock() {
+            map.insert(host.to_string(), needs_referer);
+        }
+    }
+}
+
+const MAX_MEDIA_REDIRECTS: usize = 10;
+
+fn is_media_redirect(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
+}
+
+/// 手动跟随重定向的媒体 GET 请求（调用方 client 必须设置 `redirect::Policy::none()`）。
+///
+/// 背景：部分源站分片会 302 到第三方 CDN，但节点策略互相冲突：有的要求
+/// Referer（如 koyoo，缺了返回 403），有的带任何 Referer 都 403（如 nxin）。
+/// reqwest 默认重定向在同一协议会自动覆盖 Referer，在 HTTPS→HTTP 降级又会丢掉
+/// Referer，两边都不对。这里改为手动跟随：
+/// - 初始请求不放 Referer（除非调用方 headers 显式指定）；
+/// - 目标 host 首次访问时先按首选方式请求，若 403 则切换（带上一跳 URL 作为
+///   Referer / 去掉 Referer）重试一次，并按 host 记住结果；
+/// - 已缓存的 host 直接按结论请求，不再重复试错。
+pub fn media_get_with_redirects(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    headers: &[(String, String)],
+    range: Option<&str>,
+    timeout: Option<Duration>,
+    referer_cache: &MediaRefererCache,
+) -> Result<reqwest::blocking::Response, String> {
+    let explicit_referer = headers
+        .iter()
+        .find(|(key, value)| {
+            key.trim().eq_ignore_ascii_case("referer") && !value.trim().is_empty()
+        })
+        .map(|(_, value)| value.trim().to_string());
+
+    let mut current = url::Url::parse(url.trim()).map_err(|e| format!("无效的 URL: {e}"))?;
+    if !matches!(current.scheme(), "http" | "https") {
+        return Err(format!("不支持的 URL 协议: {}", current.scheme()));
+    }
+    let mut previous: Option<String> = None;
+
+    for _ in 0..=MAX_MEDIA_REDIRECTS {
+        let current_text = current.to_string();
+        let host = current.host_str().unwrap_or_default().to_ascii_lowercase();
+        // 跳转目标的候选 Referer：显式请求头 > 上一跳 URL > 当前 URL origin。
+        let candidate = explicit_referer.clone().or_else(|| previous.clone()).or_else(|| {
+            media_referer(&current_text)
+        });
+
+        // 未缓存时：有显式 Referer 先带着试；否则先不带，403 再补。
+        let mut used_referer = match referer_cache.get(&host) {
+            Some(value) => value,
+            None => explicit_referer.is_some(),
+        };
+        let first_referer = if used_referer {
+            candidate.clone()
+        } else {
+            None
+        };
+        let mut response =
+            send_media_hop(client, &current_text, headers, range, timeout, first_referer.as_deref())?;
+
+        if response.status().as_u16() == 403 {
+            // 切换另一种 Referer 策略重试一次：带→不带，或 不带→带候选 Referer。
+            let alternate = if used_referer {
+                Some(None)
+            } else {
+                candidate.as_deref().map(Some)
+            };
+            if let Some(alt) = alternate {
+                let alt_used = alt.is_some();
+                let second =
+                    send_media_hop(client, &current_text, headers, range, timeout, alt)?;
+                if second.status().as_u16() != 403 || used_referer {
+                    response = second;
+                    used_referer = alt_used;
+                }
+            }
+        }
+
+        if !is_media_redirect(response.status()) {
+            referer_cache.set(&host, used_referer);
+            return Ok(response);
+        }
+
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let Some(location) = location else {
+            return Ok(response);
+        };
+        let next = current
+            .join(location.trim())
+            .map_err(|e| format!("重定向地址无效({location}): {e}"))?;
+        if !matches!(next.scheme(), "http" | "https") {
+            return Err(format!("不支持的重定向协议: {}", next.scheme()));
+        }
+        previous = Some(current_text);
+        current = next;
+    }
+
+    Err(format!("重定向次数过多: {url}"))
+}
+
+fn send_media_hop(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    headers: &[(String, String)],
+    range: Option<&str>,
+    timeout: Option<Duration>,
+    referer: Option<&str>,
+) -> Result<reqwest::blocking::Response, String> {
+    let mut request = client.get(url);
+    if let Some(timeout) = timeout {
+        request = request.timeout(timeout);
+    }
+    for (key, value) in headers {
+        let key = key.trim();
+        let value = value.trim();
+        if key.is_empty() || value.is_empty() || key.eq_ignore_ascii_case("referer") {
+            continue;
+        }
+        request = request.header(key, value);
+    }
+    if let Some(referer) = referer.filter(|value| !value.trim().is_empty()) {
+        request = request.header(reqwest::header::REFERER, referer.trim());
+    }
+    if let Some(range) = range.filter(|value| !value.trim().is_empty()) {
+        request = request.header(reqwest::header::RANGE, range.trim());
+    }
+    request.send().map_err(|e| format!("{url}: {e}"))
+}
+
 /// 兼容旧调用：等同 [`apply_network`]。
 pub fn apply_system_proxy(
     builder: reqwest::blocking::ClientBuilder,
@@ -787,6 +965,116 @@ mod tests {
             normalize_proxy_url("https://proxy.example:8443").as_deref(),
             Some("https://proxy.example:8443")
         );
+    }
+
+    #[test]
+    fn media_referer_uses_source_origin() {
+        assert_eq!(
+            media_referer("https://jimaoys96.com/public/playback/x/smart.m3u8").as_deref(),
+            Some("https://jimaoys96.com/")
+        );
+        assert_eq!(
+            media_referer("http://cdn.example:8080/a/b.ts?x=1").as_deref(),
+            Some("http://cdn.example:8080/")
+        );
+        assert_eq!(
+            media_referer("https://cdn.example/seg.ts?hash=1").as_deref(),
+            Some("https://cdn.example/")
+        );
+        assert_eq!(media_referer("not a url"), None);
+        assert_eq!(media_referer("ftp://example.com/a.ts"), None);
+    }
+
+    #[test]
+    fn media_get_adapts_referer_across_redirects() {
+        use std::io::Read as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tiny_http::{Header, Response, Server, StatusCode};
+
+        let client = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let headers: Vec<(String, String)> = Vec::new();
+
+        // 1) 目标 host 要求 Referer：首个分片 403 后带上一跳 URL 重试成功并缓存策略；
+        //    第二个分片直接带 Referer，不再产生 403。
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let forbidden = Arc::new(AtomicUsize::new(0));
+        let forbidden_thread = Arc::clone(&forbidden);
+        let handle = std::thread::spawn(move || {
+            for req in server.incoming_requests().take(5) {
+                let has_referer = req
+                    .headers()
+                    .iter()
+                    .any(|header| header.field.equiv("Referer"));
+                let response = if req.url().starts_with("/seg") {
+                    let location = format!("http://{addr}/target.ts");
+                    Response::from_string("")
+                        .with_status_code(StatusCode(302))
+                        .with_header(
+                            Header::from_bytes(&b"Location"[..], location.as_bytes()).unwrap(),
+                        )
+                } else if has_referer {
+                    Response::from_string("ok")
+                } else {
+                    forbidden_thread.fetch_add(1, Ordering::SeqCst);
+                    Response::from_string("forbidden").with_status_code(StatusCode(403))
+                };
+                let _ = req.respond(response);
+            }
+        });
+        let cache = MediaRefererCache::new();
+        for index in 0..2 {
+            let url = format!("http://{addr}/seg{index}.ts");
+            let mut response = media_get_with_redirects(
+                &client, &url, &headers, None, None, &cache,
+            )
+            .expect("需要 Referer 的重定向应成功");
+            let mut body = String::new();
+            response.read_to_string(&mut body).unwrap();
+            assert_eq!(body, "ok");
+        }
+        handle.join().unwrap();
+        assert_eq!(forbidden.load(Ordering::SeqCst), 1);
+
+        // 2) 目标 host 拒绝任何 Referer：直接不带 Referer 成功，且缓存该策略。
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let handle = std::thread::spawn(move || {
+            for req in server.incoming_requests().take(4) {
+                let has_referer = req
+                    .headers()
+                    .iter()
+                    .any(|header| header.field.equiv("Referer"));
+                let response = if req.url().starts_with("/seg") {
+                    let location = format!("http://{addr}/target.ts");
+                    Response::from_string("")
+                        .with_status_code(StatusCode(302))
+                        .with_header(
+                            Header::from_bytes(&b"Location"[..], location.as_bytes()).unwrap(),
+                        )
+                } else if has_referer {
+                    Response::from_string("forbidden").with_status_code(StatusCode(403))
+                } else {
+                    Response::from_string("ok")
+                };
+                let _ = req.respond(response);
+            }
+        });
+        let cache = MediaRefererCache::new();
+        for index in 0..2 {
+            let url = format!("http://{addr}/seg{index}.ts");
+            let mut response = media_get_with_redirects(
+                &client, &url, &headers, None, None, &cache,
+            )
+            .expect("拒绝 Referer 的重定向应成功");
+            let mut body = String::new();
+            response.read_to_string(&mut body).unwrap();
+            assert_eq!(body, "ok");
+        }
+        handle.join().unwrap();
     }
 
     #[test]

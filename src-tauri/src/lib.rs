@@ -17,6 +17,7 @@ mod hls_util;
 mod local_server;
 mod logs;
 mod media_crypto;
+mod mp4_cache;
 #[cfg(target_os = "macos")]
 mod macos_video;
 mod menu;
@@ -306,6 +307,12 @@ pub fn run() {
                 download_store.cache_dir().join("hls"),
                 playback_cache.clone(),
             ));
+            // 普通直连 MP4 等渐进式媒体的磁盘缓存：同样挂在下载缓存目录下，
+            // 复用播放缓存保留策略（<下载目录>/cache/mp4，跨重启保留）。
+            let mp4_cache = std::sync::Arc::new(mp4_cache::Mp4Cache::new(
+                download_store.cache_dir().join("mp4"),
+                playback_cache.clone(),
+            ));
             // 应用型插件：<app_data_dir>/extensions/<id>/（静态 HTML 站点 + plugin.json），
             // 数据目录 extensions-data/，启用状态与安装来源 extensions.json。
             // 先创建 store 并把它会话表句柄交给本地服务，之后再将 store 托管进 Tauri。
@@ -316,6 +323,7 @@ pub fn run() {
             match local_server::start_with_plugins(
                 data_dir.join("clan"),
                 hls_proxy.clone(),
+                mp4_cache.clone(),
                 ext_runtime,
             ) {
                 Ok(server) => {
@@ -341,6 +349,7 @@ pub fn run() {
 
             app.manage(state);
             app.manage(hls_proxy);
+            app.manage(mp4_cache);
             app.manage(playback_cache);
 
             // 观看历史：SQLite 库落在 <app_data_dir>/history.db。
@@ -608,6 +617,7 @@ pub fn run() {
             app_plugins::ext_media_stream_release,
             app_plugins::ext_auth_status,
             app_plugins::ext_auth_logout,
+            app_plugins::ext_auth_get_token,
             app_plugins::ext_auth_open_login,
             player::player_set_audio_track,
             player::player_set_subtitle_track,

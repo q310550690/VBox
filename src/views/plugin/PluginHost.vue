@@ -14,22 +14,39 @@ import { useUiStore } from '@/store/ui'
 type PluginViewComponent = (typeof import('./index.vue'))['default']
 const PluginView = shallowRef<PluginViewComponent | null>(null)
 const viewLoadError = ref('')
+const VIEW_LOAD_TIMEOUT_MS = 15000
 let viewLoadPromise: Promise<void> | null = null
+let viewLoadTimer: number | null = null
+
+function clearViewLoadTimer(): void {
+  if (viewLoadTimer !== null) {
+    window.clearTimeout(viewLoadTimer)
+    viewLoadTimer = null
+  }
+}
 
 function loadPluginView(): Promise<void> {
   if (PluginView.value) return Promise.resolve()
   if (viewLoadPromise) return viewLoadPromise
   viewLoadError.value = ''
+  clearViewLoadTimer()
+  viewLoadTimer = window.setTimeout(() => {
+    viewLoadTimer = null
+    if (!PluginView.value) viewLoadError.value = '插件页面加载超时，请重试'
+  }, VIEW_LOAD_TIMEOUT_MS)
   viewLoadPromise = import('./index.vue')
     .then((mod) => {
+      clearViewLoadTimer()
       PluginView.value = mod.default
       viewLoadError.value = ''
     })
     .catch((error) => {
+      clearViewLoadTimer()
       PluginView.value = null
       viewLoadError.value = error instanceof Error ? error.message : String(error)
     })
     .finally(() => {
+      clearViewLoadTimer()
       viewLoadPromise = null
     })
   return viewLoadPromise
@@ -288,6 +305,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  clearViewLoadTimer()
   dragCleanup?.()
   dragCleanup = null
   window.removeEventListener('resize', onWindowResize)
@@ -355,22 +373,25 @@ onBeforeUnmount(() => {
           </el-button>
         </div>
         <div
+          v-else-if="!PluginView && viewLoadError"
+          class="plugin-popout-state is-error"
+          role="alert"
+        >
+          <div class="plugin-popout-icon is-error" aria-hidden="true">
+            <SolarIcon name="danger-triangle" :size="26" />
+          </div>
+          <p class="plugin-popout-title">插件加载失败</p>
+          <p class="plugin-popout-desc">{{ viewLoadError }}</p>
+          <el-button type="primary" size="small" @click="loadPluginView">重试</el-button>
+        </div>
+        <div
           v-else-if="!PluginView"
-          class="plugin-popout-state"
+          class="plugin-popout-state is-loading"
           role="status"
         >
-          <div class="plugin-popout-icon" aria-hidden="true">
-            <SolarIcon :name="entryIcon(entry.key, entry.page)" :size="26" />
-          </div>
-          <template v-if="viewLoadError">
-            <p class="plugin-popout-title">插件页面加载失败</p>
-            <p class="plugin-popout-desc">{{ viewLoadError }}</p>
-            <el-button type="primary" size="small" @click="loadPluginView">重新加载</el-button>
-          </template>
-          <template v-else>
-            <p class="plugin-popout-title">正在加载插件页面…</p>
-            <p class="plugin-popout-desc">{{ entryTitle(entry.key, entry.page) }}</p>
-          </template>
+          <span class="plugin-host-spinner" aria-hidden="true" />
+          <p class="plugin-popout-title">插件加载中…</p>
+          <p class="plugin-popout-desc">{{ entryTitle(entry.key, entry.page) }}</p>
         </div>
         <component
           v-else
@@ -451,6 +472,26 @@ onBeforeUnmount(() => {
   border-radius: 50%;
   background: var(--surface-2);
   color: var(--accent);
+}
+
+.plugin-popout-icon.is-error {
+  background: var(--danger-weak, color-mix(in srgb, var(--danger) 14%, transparent));
+  color: var(--danger);
+}
+
+.plugin-host-spinner {
+  width: 26px;
+  height: 26px;
+  border: 2px solid var(--border, rgba(127, 127, 127, 0.25));
+  border-top-color: var(--accent, #5b8cff);
+  border-radius: 50%;
+  animation: plugin-host-spin 0.9s linear infinite;
+}
+
+@keyframes plugin-host-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .plugin-popout-title {

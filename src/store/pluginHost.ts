@@ -77,6 +77,17 @@ export const usePluginHostStore = defineStore('pluginHost', {
     toggleFloating() {
       this.setFloating(!this.floating)
     },
+    /** 完全退出插件：卸载 iframe 与宿主会话，下次打开重新初始化 */
+    removeEntry(key: string) {
+      const index = this.entries.findIndex((entry) => entry.key === key)
+      if (index >= 0) this.entries.splice(index, 1)
+      if (this.activeKey === key) {
+        this.activeKey = ''
+        this.routeVisible = false
+        this.floating = false
+      }
+      this.layoutTick += 1
+    },
     touchLayout() {
       this.layoutTick += 1
     },

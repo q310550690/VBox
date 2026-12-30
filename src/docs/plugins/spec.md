@@ -1,4 +1,4 @@
-# VBox 应用型插件规范 v1.1（SDK 1.13.0）
+# VBox 应用型插件规范 v1.1（SDK 1.14.0）
 
 > 状态：规范 v1.1；插件管理、运行时、开发者模式与本文列出的能力均已实现（标注「规划」的条目除外）。插件调用能力前仍必须用 `vbox.supports()` 检测并准备降级。VBox 现有的滤镜资源包（`<app_data_dir>/plugins/` 下的 GLSL / lavfi 包）是另一套机制，不受本文影响。
 
@@ -242,7 +242,7 @@ form-action 'none';
 | `download` | `vbox.download.*` | 下载队列 |
 | `filters` | `vbox.filters.*` | 只对已安装滤镜包做选择，不能注入任意 GLSL / lavfi 字符串 |
 | `storage` | `vbox.storage.*` | 插件私有存储，有配额 |
-| `auth` | `vbox.auth.openLogin` / `status` / `logout` | 已实现 |
+| `auth` | `vbox.auth.openLogin` / `status` / `getToken` / `logout` | 已实现（`getToken` 与 `readyTokenKey` 需 SDK 1.14.0 / `auth.token`） |
 | `files` | `vbox.files.pick` / `pickMultiple` | 宿主原生文件选择框（返回用户明确选择的本地路径） |
 | `library` | `vbox.history.*` / `vbox.favorites.*` | 插件与 VBox 收藏、历史记录互通（记录按插件 id 隔离） |
 
@@ -257,7 +257,7 @@ form-action 'none';
 
 - `vbox.app.sdkVersion` 是宿主 SDK 版本；插件清单的 `sdk` 范围必须包含它。
 - `vbox.supports(capability)` 返回宿主是否实现了某能力。它**不**检查权限；调用是否被允许仍以安装时授予的权限为准。
-- 当前 SDK 1.13.0 状态：
+- 当前 SDK 1.14.0 状态：
 
 | 能力 | `supports` 键 | 状态 | 权限 |
 | --- | --- | --- | --- |
@@ -278,13 +278,13 @@ form-action 'none';
 | 存储 | `storage` | 首期 | `storage` |
 | 观看历史 | `history` | 已实现（SDK 1.2.0） | `library` |
 | 收藏 | `favorites` | 已实现（SDK 1.2.0） | `library` |
-| 登录窗口 | `auth.login` | 已实现 | `auth` |
+| 登录窗口 / 令牌捕获 | `auth.login` / `auth.token` | 已实现（`auth.token` 为 SDK 1.14.0） | `auth` |
 | 本地文件选择 | `files.pick` | 已实现 | `files` |
 | 宿主 UI / 日志 / 主题 | `ui`、`log`、`theme` | 首期 | 无 |
 | VBox UI Kit 公共样式 / 海报卡片 | `ui.kit` | 已实现（SDK 1.3.0） | 无 |
 | 系统时钟 | `system.clock` | 已实现（SDK 1.5.0） | 无 |
 
-当前已包含 `player.embed`（`player.play` 的 `element` 选项）、`player.controls`（宿主渲染 VBox 原版播放器控制条，插件声明按钮与分辨率选项；`onVisibility` / `loading` / `hovering` / `data-vbox-controls-hover` 同步显隐与悬停；`chapters` 章节进度条与 `highlightPoints` 高能进度条为 SDK 1.9.0；章节封面 `image` 与悬停画面预览 `preview` 为 SDK 1.13.0）、`player.surface`（独立表面句柄：`setFit` / `setSource` / `autoPause` / `destroy`）、`player.tracks`（轨道读取、音轨/字幕切换、本地字幕选择与加载）、`player.cache`（插件独立播放缓存：详情/解析结果/短期播放地址持久化，不占 `vbox.storage` 配额；SDK 1.12.0）、`danmaku`（宿主用 `danmaku` 库渲染弹幕叠加层，原生播放器与插件共用）、`auth.login`（登录窗口 + 按插件隔离的持久化 Cookie 容器）、`crypto`（同步加密原语，纯本地计算、无需权限）、`media.stream`（带登录态的预览流代理，复用 HlsProxy）、`media.prefetch`（批量解析并在插件页内预加载图片，配合宿主磁盘缓存与缓存策略）、`files.pick`（统一原生文件选择器）与 `filters`（插件会话级附加已安装滤镜包，不修改全局设置）；`play()` / `mount()` 的 `options.rate` 与 `handle.setRate()` 倍速控制为 SDK 1.10.0；UI Kit 1.3.0 新增视频插件评论回复样式（SDK 1.10.0）；`vbox.app.windowKind`（SDK 1.7.0）标识主窗口/独立窗口。调用前仍应用 `vbox.supports()` 检测能力并准备降级界面。
+当前已包含 `player.embed`（`player.play` 的 `element` 选项）、`player.controls`（宿主渲染 VBox 原版播放器控制条，插件声明按钮与分辨率选项；`onVisibility` / `loading` / `hovering` / `data-vbox-controls-hover` 同步显隐与悬停；`chapters` 章节进度条与 `highlightPoints` 高能进度条为 SDK 1.9.0；章节封面 `image` 与悬停画面预览 `preview` 为 SDK 1.13.0）、`player.surface`（独立表面句柄：`setFit` / `setSource` / `autoPause` / `destroy`）、`player.tracks`（轨道读取、音轨/字幕切换、本地字幕选择与加载）、`player.cache`（插件独立播放缓存：详情/解析结果/短期播放地址持久化，不占 `vbox.storage` 配额；SDK 1.12.0）、`danmaku`（宿主用 `danmaku` 库渲染弹幕叠加层，原生播放器与插件共用）、`auth.login`（登录窗口 + 按插件隔离的持久化 Cookie 容器；SDK 1.14.0 起可通过 `readyTokenKey` 捕获 Web Storage 登录令牌并在 `auth.token` 能力下用 `getToken()` 读取）、`crypto`（同步加密原语，纯本地计算、无需权限）、`media.stream`（带登录态的预览流代理，复用 HlsProxy）、`media.prefetch`（批量解析并在插件页内预加载图片，配合宿主磁盘缓存与缓存策略）、`files.pick`（统一原生文件选择器）与 `filters`（插件会话级附加已安装滤镜包，不修改全局设置）；`play()` / `mount()` 的 `options.rate` 与 `handle.setRate()` 倍速控制为 SDK 1.10.0；UI Kit 1.3.0 新增视频插件评论回复样式（SDK 1.10.0）；`vbox.app.windowKind`（SDK 1.7.0）标识主窗口/独立窗口。调用前仍应用 `vbox.supports()` 检测能力并准备降级界面。
 
 ### 6.2 错误约定
 
@@ -344,7 +344,7 @@ form-action 'none';
 
 ```ts
 vbox.app // { id, name, version, sdkVersion, hostVersion, isDev, windowKind? }
-vbox.supports('player.surface') // boolean；当前宿主 SDK 1.13.0
+vbox.supports('player.surface') // boolean；当前宿主 SDK 1.14.0
 vbox.log.info('loaded', { count })
 ```
 
@@ -378,7 +378,7 @@ const page = await vbox.net.text('https://www.example.com/page')
 - `body` 为 `URLSearchParams` 时，宿主自动序列化并在未指定 `Content-Type` 时补 `application/x-www-form-urlencoded`。`ArrayBuffer` / `Uint8Array` 按原始字节发送。
 - `query` 里的 `null` / `undefined` 会被跳过；其余值按 `encodeURIComponent` 编码。
 - 请求头：可设置 `Content-Type`、`Accept`、`Accept-Language`、`Referer`、`User-Agent`、`Range` 等业务需要且不在禁止列表中的头。**禁止**设置 `Host`、`Cookie`、`Content-Length`、`Connection`、`Proxy-Authorization`、`Transfer-Encoding`、`Upgrade` 等由宿主控制的头，否则以 `E_NOT_ALLOWED` 拒绝。
-- Cookie：宿主按插件 id 维护独立 Cookie 容器，持久化到 `extensions-data/<id>/cookies.json`（含会话 Cookie），后续 `vbox.net` / 媒体 / 播放 / 下载请求自动附带；插件**无法读取或写入 Cookie**（响应头里不包含 `set-cookie`，请求头里 `cookie` 被忽略）。登录由 `vbox.auth.openLogin()` 完成。
+- Cookie：宿主按插件 id 维护独立 Cookie 容器，持久化到 `extensions-data/<id>/cookies.json`（含会话 Cookie），后续 `vbox.net` / 媒体 / 播放 / 下载请求自动附带；插件**无法读取或写入 Cookie**（响应头里不包含 `set-cookie`，请求头里 `cookie` 被忽略）。登录由 `vbox.auth.openLogin()` 完成；token 体系站点的登录令牌单独持久化到同目录 `auth-token.json`，仅能由 `openLogin` 返回值或 `vbox.auth.getToken()` 读取（SDK 1.14.0 / `auth.token`），由插件自行附加到业务请求头。
 - 重定向：默认自动跟随，每一跳都必须命中 `net` 白名单；最终 `res.url` 是跟随后的地址。传 `redirect: 'manual'` 时宿主不跟随，直接返回 3xx 状态与 `Location` 响应头，`res.url` 为当前请求地址，由插件自行决定是否发起下一跳（下一跳同样受白名单约束）。
 - 由于 CSP 的 `connect-src 'self'`，`fetch` / `XHR` 不可用于远程请求；所有网络必须走本节 API。插件无法控制 DNS、代理或 TLS 校验，宿主使用自己的网络栈（跟随 VBox 的网络设置）。
 
@@ -787,7 +787,7 @@ const off = vbox.theme.onChange((mode) => {
   - 视频插件图标：统一使用 `@vbox/ui-kit` 的 `AppIcon`（Solar Icons，支持 `weight="linear | line-duotone"`）。普通态用 `linear`，选中 / 开启态用 `line-duotone`（如已点赞 `heart`、已收藏 `star`、已追更 `bell-ring`、已预约 `star/check`、已关注 `userCheck`、当前评论/弹幕 Tab 与开启的弹幕）；选中色沿用各控件原有主题色，不额外覆盖 `--solar-secondary-opacity`（保持 Solar 默认值）。
   - JS 便捷方法：`vbox.ui.posterCard(options)` 返回一个填充了类名、结构、键盘/点击语义和操作按钮的 `HTMLElement`；`vbox.ui.kitVersion` 为 UI Kit 版本（当前 `1.3.0`）；支持检测使用 `vbox.supports('ui.kit')`。Vue / React 组件可直接按上述类名渲染，也可以用 `posterCard()` 生成节点。
 
-### 7.10 vbox.auth（auth.login 能力）
+### 7.10 vbox.auth（auth.login / auth.token 能力）
 
 ```ts
 // 仅当 supports('auth.login') 为 true 时可用
@@ -800,11 +800,28 @@ if (!success) return  // 用户取消或超时
 const logged = await vbox.auth.status()   // { loggedIn: boolean }
 const me = await vbox.net.json('https://www.douyin.com/aweme/v1/web/aweme/me/')
 // 退出登录：await vbox.auth.logout()
+
+// token 体系站点（SDK 1.14.0+，需 supports('auth.token')）：登录态在 localStorage / sessionStorage
+if (vbox.supports('auth.login') && vbox.supports('auth.token')) {
+  const result = await vbox.auth.openLogin({
+    url: 'https://example.com/login',
+    readyTokenKey: 'token',      // 轮询该 Web Storage 键，非空即视为登录成功（token 模式优先于 readyCookie）
+    tokenStorage: 'local',       // 'local'（默认）或 'session'
+    tokenPath: 'value',          // 键值为 JSON 时取 value 字段；省略时自动尝试 value/token/accessToken/access_token/tokenValue
+    timeoutSecs: 180,
+  })
+  if (result.success && result.token) {
+    // 插件自行把令牌放到业务请求头（如 token / Authorization），由宿主隔离存储持久化
+  }
+  const saved = await vbox.auth.getToken()   // 再次读取宿主持久化的令牌；无则 null
+  // 退出登录：await vbox.auth.logout()
+}
 ```
 
-- 宿主打开一个由宿主 UI 承载的独立登录窗口（不是插件 iframe 内的页面），使用**按插件 id 隔离**的 Cookie 容器；用户自己完成扫码、验证码、登录等流程。宿主轮询 Cookie：发现 `readyCookie` 出现即视为登录成功并 resolve `{ success: true }`；用户关闭窗口 resolve `{ success: false }`；超时以 `E_TIMEOUT` 拒绝。
+- 宿主打开一个由宿主 UI 承载的独立登录窗口（不是插件 iframe 内的页面），使用**按插件 id 隔离**的 Cookie 容器与登录令牌存储；用户自己完成扫码、验证码、登录等流程。默认轮询 Cookie：发现 `readyCookie` 出现即视为登录成功并 resolve `{ success: true }`；用户关闭窗口 resolve `{ success: false }`；超时以 `E_TIMEOUT` 拒绝。
+- token 模式（SDK 1.14.0，`auth.token`）：设置 `readyTokenKey` 后不再等待 `readyCookie`，宿主通过 WebView 读取 `tokenStorage` 中该键的原始值，按 `tokenPath`（JSON 点路径）或常见字段提取令牌；登录窗首次加载时清除该键残留旧令牌（`sessionStorage` 标记避免站内跳转误清）。成功后返回 `{ success: true, token }`，同时把令牌持久化到 `extensions-data/<id>/auth-token.json`（会话 Cookie 仍倒入 Cookie 容器）。`vbox.auth.getToken()` 返回持久化令牌或 `null`；`status()` 的 `loggedIn` 为 Cookie 容器或令牌任一非空；`logout()` 同时清空 Cookie 容器与令牌。
 - `openLogin()` 的 `url` 必须命中该插件 `net` 白名单，否则以 `E_NOT_ALLOWED` 拒绝。跨域 OAuth 跳转涉及的域名需提前写进 `net`。
-- 登录窗口中的 Cookie 保存在宿主（持久化到 `extensions-data/<id>/cookies.json`），插件无法读取、写入或导出；之后该插件在 `net` / 媒体 / 播放 / 下载中命中白名单的请求会自动附带这些 Cookie。`status()` / `logout()` 分别用于查询登录态和清除容器。
+- 登录窗口中的 Cookie 保存在宿主（持久化到 `extensions-data/<id>/cookies.json`），插件无法读取、写入或导出；之后该插件在 `net` / 媒体 / 播放 / 下载中命中白名单的请求会自动附带这些 Cookie。token 模式返回的令牌由插件显式附加到业务请求头，不写日志；`status()` / `getToken()` / `logout()` 分别用于查询登录态、读取令牌和清除登录态。
 - 若业务 API 位于不同域名，需在清单 `auth.cookieBridge` 声明来源域、目标主机与 Cookie 名（见 3.6）；宿主只在来源 Cookie 与目标主机均匹配时自动桥接，插件不能绕过该规则在同源以外直接携带 Cookie。
 - 插件应始终用 `vbox.net` 发一个自身业务请求来确认登录态可用，不要仅凭 `success` 判断业务接口权限。
 
@@ -1009,4 +1026,4 @@ button, input, select, textarea { font: inherit; color: inherit; }
 - 播放器是单实例单 mpv：现有命令 `player_open` 接收 URL 与请求头，`player_set_rect` 控制覆盖矩形的定位，`player_set_fit` 控制 contain/cover 填充，Windows 用主窗口 HWND 起窗 + 透明 WebView 挖洞露画面，macOS 用子窗口贴合内容视图。`player.embed` 与 `player.surface` 通过插件页里的占位元素矩形驱动同一套定位：SDK 逐帧测量元素并上报 `player.rect`，宿主把 mpv 的裁剪/挖洞放到背景层，保证 iframe 内的 DOM 覆盖层不会被裁掉；`player.surface` 额外提供 fit/setSource/autoPause 状态机，停止表面后恢复 contain。需要小心与页面切换、设置弹层、亚克力窗口、全屏的合成顺序。
 - 网络请求应复用 VBox 既有 Rust HTTP 栈与代理/证书设置；本地媒体代理可扩展现有 `local_server.rs` 的 Range 文件服务，新增按令牌鉴权、按插件隔离的路由，并设置正确的 CSP 源与 CORS 头；严禁让现有仅按路径访问本地文件的代理路由暴露给插件。
 - 现有 `src-tauri/tauri.conf.json` 的 CSP 与 capabilities 需要为插件 iframe、SDK 桥和受控媒体源单独放行；不要为了插件把主窗口的来源限制整体放开。SDK 注入脚本由宿主从可信协议下发，插件不能伪造宿主侧 CSP。
-- 实现顺序：安装/校验与权限 → net/storage/ui/log/theme → 覆盖层播放 → download → 侧栏导航与插件管理页 → 内嵌元素播放（`player.embed`）、登录桥（`auth.login` + 按插件隔离的持久化 Cookie 容器）、同步加密原语（`crypto`）、带登录态的预览流代理（`media.stream`）、插件会话滤镜（`filters`）、宿主控制条（`player.controls`，含 `onVisibility` / `loading` / `hovering` / `data-vbox-controls-hover`）、弹幕叠加层（`danmaku`）、独立表面（`player.surface`）、轨道（`player.tracks`）、插件播放缓存（`player.cache`）、图片批量预取/缓存（`media.prefetch`）、统一文件选择（`files.pick`）、系统时钟（`system.clock`）、统一收藏/历史（`history` / `favorites`，`library` 权限）与独立窗口角色（`app.windowKind`）均已完成；宿主 SDK 版本随能力更新递增（当前 1.13.0，新增控制条章节封面 `image` 与悬停画面预览 `preview`）。仓库签名排在后面。
+- 实现顺序：安装/校验与权限 → net/storage/ui/log/theme → 覆盖层播放 → download → 侧栏导航与插件管理页 → 内嵌元素播放（`player.embed`）、登录桥（`auth.login` + 按插件隔离的持久化 Cookie 容器）、同步加密原语（`crypto`）、带登录态的预览流代理（`media.stream`）、插件会话滤镜（`filters`）、宿主控制条（`player.controls`，含 `onVisibility` / `loading` / `hovering` / `data-vbox-controls-hover`）、弹幕叠加层（`danmaku`）、独立表面（`player.surface`）、轨道（`player.tracks`）、插件播放缓存（`player.cache`）、图片批量预取/缓存（`media.prefetch`）、统一文件选择（`files.pick`）、系统时钟（`system.clock`）、统一收藏/历史（`history` / `favorites`，`library` 权限）与独立窗口角色（`app.windowKind`）均已完成；宿主 SDK 版本随能力更新递增（当前 1.14.0，新增 `auth.token`：登录窗按 `readyTokenKey` / `tokenPath` 捕获 Web Storage 登录令牌并持久化，`vbox.auth.getToken()` 读取，`openLogin` 结果返回 `token`）。仓库签名排在后面。

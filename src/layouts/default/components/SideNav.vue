@@ -11,10 +11,11 @@ import { solarIcons, type SolarIconName } from '@/icons/solar'
 import { navTarget } from '@/router/navMemory'
 import ThemeToggle from './ThemeToggle.vue'
 import { useUiStore } from '@/store/ui'
-import { formatError, isTauri, pluginWindowOpen } from '@/api'
+import { formatError, isTauri, pluginWindowClose, pluginWindowOpen } from '@/api'
 import { appVersion, updatesSupported } from '@/api/update'
 import { useUpdateStore } from '@/store/update'
 import { usePluginsStore } from '@/store/plugins'
+import { usePluginHostStore } from '@/store/pluginHost'
 
 interface NavItem {
   /** 对应 route.meta.nav（点播详情、搜索页都归在 vod 下） */
@@ -45,6 +46,7 @@ const ui = useUiStore()
 const route = useRoute()
 const router = useRouter()
 const plugins = usePluginsStore()
+const pluginHost = usePluginHostStore()
 
 /** 展开 / 折叠由 store 统一管理（标题栏按钮切换，窗口 < 960px 自动折叠） */
 const collapsed = computed<boolean>(() => ui.sidebarCollapsed)
@@ -88,16 +90,28 @@ const pluginItems = computed<NavItem[]>(() =>
 /** 侧栏插件直接拖动排序 */
 const draggingPluginKey = ref('')
 const pluginDropTarget = ref<{ key: string; after: boolean } | null>(null)
+let suppressPluginNavClick = false
 
 function resetPluginDrag() {
   draggingPluginKey.value = ''
   pluginDropTarget.value = null
 }
 
+function onPluginNavClick(event: MouseEvent, item: NavItem) {
+  if (item.entryId && suppressPluginNavClick) {
+    event.preventDefault()
+    event.stopPropagation()
+  }
+}
+
 function onPluginDragStart(event: DragEvent, item: NavItem) {
   if (!item.entryId || !item.pluginKey) return
   draggingPluginKey.value = item.entryId
   pluginDropTarget.value = null
+  suppressPluginNavClick = true
+  window.setTimeout(() => {
+    suppressPluginNavClick = false
+  }, 300)
   if (event.dataTransfer) {
     event.dataTransfer.effectAllowed = 'move'
     event.dataTransfer.setData('text/plain', item.entryId)
@@ -168,13 +182,13 @@ async function onCheckUpdate() {
   // 发现新版本 / 已下载：由 update store 负责下载提示与安装弹窗
 }
 
-/** 分享：复制 GitHub 仓库地址到剪贴板 */
-const REPO_URL = 'https://github.com/q310550690/VBox'
+/** 分享：复制项目主页地址到剪贴板 */
+const HOMEPAGE_URL = 'https://q310550690.github.io/VBox-web/'
 
 async function onShare() {
   try {
-    await navigator.clipboard.writeText(REPO_URL)
-    ui.notify('GitHub 仓库地址已复制', 'success')
+    await navigator.clipboard.writeText(HOMEPAGE_URL)
+    ui.notify('项目主页链接已复制', 'success')
   } catch {
     ui.notify('复制失败，请检查剪贴板权限', 'error')
   }
@@ -244,6 +258,27 @@ async function openPluginWindow(item: NavItem): Promise<void> {
   }
 }
 
+/** 完全退出插件：关闭独立窗口，离开插件路由并销毁 iframe / 宿主会话 */
+async function exitPlugin(item: NavItem): Promise<void> {
+  const key = item.pluginKey
+  if (!key) return
+  const popups = plugins.popupWindows.filter((win) => win.key === key)
+  for (const win of popups) {
+    if (isTauri) {
+      try {
+        await pluginWindowClose(key, win.page || '')
+      } catch {
+        // 窗口可能已关闭
+      }
+    }
+    plugins.markPopupWindowClosed(key, win.page || '')
+  }
+  if (route.name === 'plugin' && String(route.params.key ?? '') === key) {
+    await router.push('/vod')
+  }
+  pluginHost.removeEntry(key)
+}
+
 function onPluginMenuCommand(item: NavItem, command: string): void {
   if (!item.entryId) return
   if (command === 'pin') {
@@ -255,6 +290,7 @@ function onPluginMenuCommand(item: NavItem, command: string): void {
     return
   }
   if (command === 'popout') void openPluginWindow(item)
+  if (command === 'exit') void exitPlugin(item)
 }
 </script>
 
@@ -330,7 +366,8 @@ function onPluginMenuCommand(item: NavItem, command: string): void {
               :aria-label="item.label"
               :aria-current="isActive(item.nav, item) ? 'page' : undefined"
               :title="item.pluginKey ? `${item.label}（拖动排序，点右侧菜单可固定或隐藏）` : item.label"
-              :draggable="item.entryId ? 'false' : undefined"
+              :draggable="item.entryId ? 'true' : 'false'"
+              @click="onPluginNavClick($event, item)"
             >
               <img
                 v-if="item.iconImage"
@@ -399,6 +436,12 @@ function onPluginMenuCommand(item: NavItem, command: string): void {
                       在独立窗口打开
                     </span>
                   </el-dropdown-item>
+                  <el-dropdown-item command="exit" divided>
+                    <span class="nav-menu-item is-danger">
+                      <SolarIcon name="close-circle" :size="14" />
+                      完全退出插件
+                    </span>
+                  </el-dropdown-item>
                 </el-dropdown-menu>
               </template>
             </el-dropdown>
@@ -434,8 +477,8 @@ function onPluginMenuCommand(item: NavItem, command: string): void {
           <button
             class="rail-item"
             type="button"
-            aria-label="复制仓库地址"
-            title="分享 · 复制仓库地址"
+            aria-label="复制项目主页链接"
+            title="分享 · 复制项目主页链接"
             @click="onShare"
           >
             <SolarIcon :size="18" name="link-round" />
@@ -687,6 +730,7 @@ function onPluginMenuCommand(item: NavItem, command: string): void {
 /* 插件入口：直接拖动排序 + 固定 / 拖放指示 */
 .nav-item-wrap[draggable='true'] .nav-item {
   cursor: grab;
+  user-select: none;
 }
 
 .nav-item-wrap.is-dragging .nav-item {
@@ -762,6 +806,10 @@ function onPluginMenuCommand(item: NavItem, command: string): void {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+}
+
+.nav-menu-item.is-danger {
+  color: var(--danger);
 }
 
 .nav-item {

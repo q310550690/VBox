@@ -4,7 +4,7 @@
 
 **规范的效力顺序**：`spec.md`（行为契约）＞ `vbox-api.d.ts`（类型）＞ `manual.md`（实操）＞ 本文。任何文档与类型冲突时，以 `spec.md` 为准，并在插件仓库的 issue 里报告文档差异；不要自行猜测新接口。
 
-> 状态（SDK 1.13.0）：插件管理、运行时、内嵌元素播放（`player.embed`）、独立表面（`player.surface`）、字幕/音轨轨道（`player.tracks`）、插件播放缓存（`player.cache`）、宿主播放器控制条（`player.controls`，含 `loading` / `hovering` / `onVisibility` / `data-vbox-controls-hover`，以及章节进度条 `chapters`（含可选封面 `image`）/ 高能进度条 `highlightPoints` / 悬停画面预览 `preview`）、弹幕叠加层（`danmaku`）、图片批量预取与缓存（`media.prefetch`）、统一本地文件选择与本地字幕选择（`files.pick` + `player.tracks`）、同步加密原语（`crypto`）、受控视频预览流（`media.stream`）、登录（`auth.login`）、会话滤镜（`filters`）、收藏与历史（`history` / `favorites`，需 `library` 权限）、系统时钟（`system.clock`）、播放倍速（`options.rate` / `handle.setRate`）、SDK UI Kit 公共样式（含视频插件评论/回复、选集等，UI Kit 1.3.0）/ `vbox.ui.posterCard()`（`ui.kit`）、独立窗口角色（`vbox.app.windowKind`）与开发者模式均已实现。调用任何能力前仍应先用 `vbox.supports()` 检测，并为不支持的情况准备降级。开发者模式可在插件中心（点击侧栏「插件」标题右侧的 + 打开）左侧「开发者模式」中登记本地目录（重启后保留），填写 Vite dev server 地址后可直接带 HMR 调试、无需反复 build；清单变更会自动刷新重载。完整示例见 `VBox-plugins` 仓库的 `plugins/vbox-hello/`（演示常用公开能力与降级；个别新能力以本文档和 `vbox-api.d.ts` 为准）。
+> 状态（SDK 1.14.0）：插件管理、运行时、内嵌元素播放（`player.embed`）、独立表面（`player.surface`）、字幕/音轨轨道（`player.tracks`）、插件播放缓存（`player.cache`）、宿主播放器控制条（`player.controls`，含 `loading` / `hovering` / `onVisibility` / `data-vbox-controls-hover`，以及章节进度条 `chapters`（含可选封面 `image`）/ 高能进度条 `highlightPoints` / 悬停画面预览 `preview`）、弹幕叠加层（`danmaku`）、图片批量预取与缓存（`media.prefetch`）、统一本地文件选择与本地字幕选择（`files.pick` + `player.tracks`）、同步加密原语（`crypto`）、受控视频预览流（`media.stream`）、登录（`auth.login`，SDK 1.14.0 新增 `auth.token`：`readyTokenKey` / `tokenPath` 捕获 Web Storage 令牌与 `getToken()`）、会话滤镜（`filters`）、收藏与历史（`history` / `favorites`，需 `library` 权限）、系统时钟（`system.clock`）、播放倍速（`options.rate` / `handle.setRate`）、SDK UI Kit 公共样式（含视频插件评论/回复、选集等，UI Kit 1.3.0）/ `vbox.ui.posterCard()`（`ui.kit`）、独立窗口角色（`vbox.app.windowKind`）与开发者模式均已实现。调用任何能力前仍应先用 `vbox.supports()` 检测，并为不支持的情况准备降级。开发者模式可在插件中心（点击侧栏「插件」标题右侧的 + 打开）左侧「开发者模式」中登记本地目录（重启后保留），填写 Vite dev server 地址后可直接带 HMR 调试、无需反复 build；清单变更会自动刷新重载。完整示例见 `VBox-plugins` 仓库的 `plugins/vbox-hello/`（演示常用公开能力与降级；个别新能力以本文档和 `vbox-api.d.ts` 为准）。
 
 ## 1. 给 AI 的固定输入
 
@@ -51,12 +51,12 @@
 - 主题 → CSS 变量（`--bg`、`--surface-card`、`--text`、`--border-light`、`--accent`、`--text-on-accent`、`--space-*`、`--radius-*`、`--shadow-*`、`--fs-*` 等）加 `vbox.theme.onChange`；不要写死颜色。
 - 统一卡片 UI → 优先使用 SDK UI Kit 公开类名（`.vbox-card`、`.vbox-poster-grid`、`.vbox-poster-card` 等）或 `vbox.ui.posterCard(options)`，不要重复实现 VBox 的封面卡片样式；检测 `vbox.supports('ui.kit')`。
 - 系统交互 → `vbox.ui.toast / confirm / copyText / openUrl`。不要用 `window.open`、`alert`、`confirm`、`prompt` 代替。
-- 登录 → `vbox.auth.openLogin`（必须 `vbox.supports('auth.login')`）；登录成功后在宿主里验证，插件永远拿不到 Cookie。
+- 登录 → `vbox.auth.openLogin`（必须 `vbox.supports('auth.login')`）；登录成功后在宿主里验证，插件永远拿不到 Cookie。登录态存在 Web Storage 的站点（如人人视频）需同时满足 `vbox.supports('auth.token')`：`openLogin` 传 `readyTokenKey`（可配 `tokenStorage` / `tokenPath`），成功后用返回的 `token` 或 `vbox.auth.getToken()` 读取令牌；旧宿主不支持 `auth.token` 时提示升级，不要自行读取 Cookie/在插件里搓登录页。
 - 能力是否可用用 `vbox.supports(name)` 判断。能力或较新 SDK 字段不可用时，给出明确的降级提示（例如「当前 VBox 版本不支持内嵌播放，已改用覆盖层播放」或「请升级 VBox」）。**禁止**用 `<video>` 直接拉远程视频来假装 mpv 播放，也禁止用 iframe 内嵌网页代替所需功能。
 
 ### 2.3 安全与合规红线
 
-- 不读取、推断或导出 VBox 的 Cookie、令牌、用户数据；不在日志、存储或网络请求里放敏感信息。
+- 不读取、推断或导出 VBox 自身或其它插件的 Cookie、令牌、用户数据；仅可通过 `vbox.auth.getToken()` 读取本插件自己的登录令牌（用于附加到本插件业务请求头），且不得把令牌写进日志、展示缓存或非插件隔离存储。
 - 不实现绕过 DRM、付费墙、访问控制、验证码、风控或站点反爬的能力。登录只能由用户在宿主登录窗口中完成。
 - 不伪装请求来源、不伪造 `Cookie` / `Host` / `Origin` / `Referer` 头来突破白名单或权限；请求头只设置业务需要的值。
 - 不进行后台静默播放、自动批量下载、刷量、爬取用户通讯录等行为；所有下载与播放都要有明确的用户操作或可见的任务状态。
@@ -111,7 +111,7 @@ AI 应按下面的顺序工作，每一步产出可见结果，再进入下一�
 | --- | --- | --- | --- |
 | 推荐流接口 | `vbox.net.json` | 首期 | 域名必须进 `net` 白名单 |
 | 封面/头像 | `vbox.media.image` / `vbox.media.prefetch` | 首期 | 不持久化代理地址；预取可配缓存策略 |
-| 登录 | `vbox.auth.openLogin` | 已实现 | 不支持时提示升级，不伪造登录 |
+| 登录 | `vbox.auth.openLogin` / `getToken` | 已实现（`auth.token` 为 SDK 1.14.0） | Cookie 站点直接 `openLogin`；token 站点（Web Storage）需 `supports('auth.token')` + `readyTokenKey`，不支持时提示升级，不伪造登录 |
 | 信息流内嵌 mpv | `vbox.player.play` + `options.element`（`player.embed`）或 `vbox.player.mount`（`player.surface`） | 首期 | 不支持 `player.surface` 时降级为 `player.embed` / 覆盖层 `player.play` |
 | 字幕 / 音轨 / 本地字幕 | `vbox.player.tracks` + `vbox.files.pick` | 已实现 | 能力/权限缺失时隐藏对应 UI；`addSubtitle` 仅用本会话选过的路径 |
 | 详情/播放地址缓存 | `vbox.player.cache`（SDK 1.12.0，`player` 权限） | 已实现 | 不占 `vbox.storage` 配额；旧宿主回退 `vbox.storage`；`expiresAt` 处理签名 URL 过期 |

@@ -2933,3 +2933,180 @@ textarea.vbox-video-composer-input::-webkit-scrollbar {
     transition: none;
   }
 }
+
+/* ---------------- 二级文字 Tab（可横向滚动 + 边界箭头） ---------------- */
+
+.vbox-text-tabs {
+  position: relative;
+  display: flex;
+  flex: 1;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.vbox-text-tabs__viewport {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.vbox-text-tabs__viewport::-webkit-scrollbar {
+  display: none;
+}
+
+.vbox-text-tabs__item {
+  flex: 0 0 auto;
+  padding: 7px 12px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: none;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 13px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    color var(--dur-fast, 0.12s) var(--ease, ease),
+    background-color var(--dur-fast, 0.12s) var(--ease, ease);
+}
+
+.vbox-text-tabs__item:hover {
+  background: var(--fill-1, var(--surface-2));
+  color: var(--text);
+}
+
+.vbox-text-tabs__item.is-active {
+  color: var(--text-strong, var(--text));
+  font-weight: 600;
+}
+
+.vbox-text-tabs__arrow {
+  position: absolute;
+  top: 50%;
+  z-index: 2;
+  width: 32px;
+  height: 32px;
+  margin: 0;
+  background: var(--surface-2);
+  color: var(--text-regular);
+  box-shadow: none;
+  transform: translateY(-50%);
+  transition:
+    opacity 0.16s var(--ease, ease),
+    transform 0.16s var(--ease, ease),
+    background-color 0.16s var(--ease, ease),
+    color 0.16s var(--ease, ease);
+}
+
+.vbox-text-tabs__arrow:hover {
+  background: var(--surface-3);
+  color: var(--text);
+  box-shadow: none;
+}
+
+.vbox-text-tabs__arrow.is-left {
+  left: 0;
+}
+
+.vbox-text-tabs__arrow.is-right {
+  right: 0;
+}
+
+.vbox-text-tabs__arrow.is-hidden {
+  opacity: 0;
+  transform: translateY(-50%) scale(0.9);
+  pointer-events: none;
+}
+
+/* ---------------- 返回顶部浮动按钮 ---------------- */
+
+.vbox-back-top {
+  position: fixed;
+  right: var(--space-6);
+  bottom: var(--space-6);
+  z-index: 80;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border: 1px solid var(--border-light);
+  border-radius: 50%;
+  background: var(--surface-card);
+  color: var(--text-regular);
+  box-shadow: var(--shadow-2);
+  cursor: pointer;
+  opacity: 0;
+  transform: translateY(8px);
+  pointer-events: none;
+  transition:
+    opacity 0.18s var(--ease, ease),
+    transform 0.18s var(--ease, ease),
+    background-color 0.16s var(--ease, ease),
+    color 0.16s var(--ease, ease),
+    box-shadow 0.16s var(--ease, ease);
+}
+
+.vbox-back-top.is-visible {
+  opacity: 1;
+  transform: none;
+  pointer-events: auto;
+}
+
+.vbox-back-top:hover {
+  background: var(--surface-2);
+  color: var(--text-strong);
+  box-shadow: var(--shadow-2);
+}
+
+.vbox-back-top:active {
+  transform: scale(0.96);
+}
+
+.vbox-back-top:focus-visible {
+  outline: none;
+  box-shadow: var(--ring);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vbox-text-tabs__item,
+  .vbox-text-tabs__arrow,
+  .vbox-back-top {
+    transition: none;
+  }
+}
+
+/* 撑满剩余可用高度：页面级空态居中用 */
+.vbox-stack--fill {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.vbox-empty--fill {
+  flex: 1 1 auto;
+  min-height: 0;
+  justify-content: center;
+}
+
+
+/* 视频播放根容器必须保持透明（透出 libmpv 挖空画面）；未出画时用独立垫层铺纯黑 */
+.vbox-video-stage {
+  background: transparent;
+}
+
+.vbox-video-blackout {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  background: #000;
+  pointer-events: none;
+}

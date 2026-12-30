@@ -1199,7 +1199,7 @@ function demoAppPluginOverview(): AppPluginOverview {
   return {
     root: '',
     dataRoot: '',
-    sdkVersion: '1.13.0',
+    sdkVersion: '1.14.0',
     disabled: false,
     lastError: '',
     plugins,
@@ -1492,6 +1492,11 @@ export function appPluginAuthStatus(sid: string): Promise<{ loggedIn: boolean }>
   return core.extAuthStatus(sid)
 }
 
+export function appPluginAuthGetToken(sid: string): Promise<string | null> {
+  if (demoMode) return pluginRuntimeUnavailable()
+  return core.extAuthGetToken(sid)
+}
+
 export function appPluginAuthLogout(sid: string): Promise<void> {
   if (demoMode) return pluginRuntimeUnavailable()
   return core.extAuthLogout(sid)
@@ -1500,7 +1505,7 @@ export function appPluginAuthLogout(sid: string): Promise<void> {
 export function appPluginAuthOpenLogin(
   sid: string,
   options: Record<string, unknown>,
-): Promise<boolean> {
+): Promise<{ success: boolean; token?: string }> {
   if (demoMode) return pluginRuntimeUnavailable()
   return core.extAuthOpenLogin(sid, options)
 }

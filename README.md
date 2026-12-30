@@ -13,7 +13,7 @@
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS-5b6b5a.svg)](#已知边界)
 
-[下载安装](https://github.com/q310550690/VBox/releases) · [插件仓库](https://github.com/q310550690/VBox-plugins) · [快速开始](#快速开始)
+[项目主页](https://q310550690.github.io/VBox-web/) · [下载安装](https://github.com/q310550690/VBox/releases) · [插件仓库](https://github.com/q310550690/VBox-plugins) · [快速开始](#快速开始)
 
 </div>
 

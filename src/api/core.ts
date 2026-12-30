@@ -691,14 +691,19 @@ export function extAuthStatus(sid: string) {
   return invoke<{ loggedIn: boolean }>('ext_auth_status', { sid })
 }
 
-/** 退出插件登录态（清空该插件的 Cookie 容器） */
+/** 读取 openLogin 捕获的登录令牌（token 体系登录）；没有时返回 null */
+export function extAuthGetToken(sid: string) {
+  return invoke<string | null>('ext_auth_get_token', { sid })
+}
+
+/** 退出插件登录态（清空该插件的 Cookie 容器与登录令牌） */
 export function extAuthLogout(sid: string) {
   return invoke<void>('ext_auth_logout', { sid })
 }
 
-/** 打开登录窗口，成功后把 Cookie 写入该插件容器；返回是否登录成功 */
+/** 打开登录窗口，成功后把 Cookie / 令牌写入该插件容器；返回是否登录成功及可选令牌 */
 export function extAuthOpenLogin(sid: string, options: Record<string, unknown>) {
-  return invoke<boolean>('ext_auth_open_login', { sid, options })
+  return invoke<{ success: boolean; token?: string }>('ext_auth_open_login', { sid, options })
 }
 // 上报视频区域矩形（物理像素，相对窗口客户区）
 export function playerSetRect(rect: { x: number; y: number; width: number; height: number }) {

@@ -1,5 +1,5 @@
 /**
- * VBox 应用型插件 SDK 类型声明（插件规范 v1.1 契约；当前宿主 SDK 1.13.0）
+ * VBox 应用型插件 SDK 类型声明（插件规范 v1.1 契约；当前宿主 SDK 1.14.0）
  *
  * 用法：把本文件复制到插件工程的 src/vbox-api.d.ts（保持 .d.ts 后缀即可），
  * TypeScript 会自动获得 window.vbox 的类型；不需要 import。
@@ -97,6 +97,7 @@ type VBoxCapability =
   | 'history'
   | 'favorites'
   | 'auth.login'
+  | 'auth.token'
   | 'files.pick'
   | 'ui'
   | 'ui.kit'
@@ -1108,13 +1109,25 @@ interface VBoxFavorites {
   check(id: string): Promise<boolean>
 }
 
-/* ---------------- 登录（v1.1 · auth.login 能力） ---------------- */
+/* ---------------- 登录（v1.1 · auth.login 能力；SDK 1.14.0 新增 auth.token） ---------------- */
 
 interface VBoxAuthLoginOptions {
   /** 登录页 URL，必须在插件 net 白名单内 */
   url: string
-  /** 判定登录成功的 Cookie 名，默认 "sessionid" */
+  /** 判定登录成功的 Cookie 名，默认 "sessionid"（未设置 readyTokenKey 时生效） */
   readyCookie?: string
+  /**
+   * 判定登录成功的 Web Storage 键（SDK 1.14.0 / auth.token）：设置后进入 token 模式，
+   * 不再等待 readyCookie；登录窗打开时会先清掉该键残留的旧令牌。
+   */
+  readyTokenKey?: string
+  /** 读取令牌的 Web Storage 区域，默认 "local"；"session" 读取 sessionStorage */
+  tokenStorage?: 'local' | 'session'
+  /**
+   * readyTokenKey 的值为 JSON 时的令牌点路径（如 "value" 或 "data.token"）。
+   * 省略时：JSON 字符串直接取值，JSON 对象依次尝试 value / token / accessToken / access_token / tokenValue。
+   */
+  tokenPath?: string
   /** 等待登录的超时秒数，默认 180（范围 30–900） */
   timeoutSecs?: number
   /** 登录窗口宽度（像素，默认 520，范围 360–1920） */
@@ -1126,12 +1139,14 @@ interface VBoxAuthLoginOptions {
 }
 
 interface VBoxAuthLoginResult {
-  /** 是否检测到登录成功 Cookie 并写入容器；false 表示用户取消或超时 */
+  /** 是否检测到登录成功 Cookie / 令牌并写入宿主隔离存储；false 表示用户取消 */
   success: boolean
+  /** token 模式登录成功时返回捕获到的令牌（同时已持久化，可用 getToken 读取） */
+  token?: string
 }
 
 interface VBoxAuthStatusResult {
-  /** 该插件的 Cookie 容器是否非空 */
+  /** 该插件的 Cookie 容器或登录令牌是否至少有一项非空 */
   loggedIn: boolean
 }
 
@@ -1139,11 +1154,15 @@ interface VBoxAuth {
   /**
    * 打开宿主管理的登录窗口。用户扫码/登录后宿主自动把 Cookie 存入该插件
    * 隔离的容器，后续 net.request 会带上；Cookie 明文不返回插件。
+   * 配置 readyTokenKey 时（需要 auth.token 能力）还会从登录页 Web Storage
+   * 捕获令牌、持久化并在结果中返回 token。
    */
   openLogin(options: VBoxAuthLoginOptions): Promise<VBoxAuthLoginResult>
-  /** 查询当前是否已登录（容器非空）。 */
+  /** 查询当前是否已登录（Cookie 容器或令牌非空）。 */
   status(): Promise<VBoxAuthStatusResult>
-  /** 退出登录，清空该插件的 Cookie 容器。 */
+  /** 读取 openLogin 捕获并持久化的登录令牌；没有登录令牌时返回 null。需要 auth.token。 */
+  getToken(): Promise<string | null>
+  /** 退出登录，清空该插件的 Cookie 容器与登录令牌。 */
   logout(): Promise<void>
 }
 
