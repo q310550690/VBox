@@ -1,3 +1,9 @@
-# 跨平台换行符：macOS/Linux 的 shell 脚本必须保持 LF，
-# 否则 checkout 到 macOS 后 shebang 变成 `#!/usr/bin/env bash\r`，执行时报 127。
+# 跨平台换行符：文本文件统一使用 LF，避免 Windows/macOS/Linux 混用
+* text=auto eol=lf
+
+# macOS/Linux 的 shell 脚本必须保持 LF，否则 shebang 会变成 `#!/usr/bin/env bash\r`
 *.sh text eol=lf
+
+# Windows 批处理需要 CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
