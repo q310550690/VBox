@@ -61,6 +61,11 @@ const MAX_REPO_URL_CHARS: usize = 2048;
 
 const PERMISSIONS: &[&str] = &["net", "media", "player", "download", "filters", "storage", "auth", "files", "library"];
 
+/// 全年龄分级（默认，不需要声明）。
+const RATING_G: &str = "G";
+/// 仅显式声明 R18 的插件需要「显示 R18 插件」开关放行。
+const RATING_R18: &str = "R18";
+
 /// 明确不允许出现在插件包里的可执行文件 / 原生库 / 安装脚本后缀。
 const BLOCKED_EXTENSIONS: &[&str] = &[
     "exe", "dll", "so", "dylib", "node", "msi", "msp", "com", "scr", "cpl", "msc", "bat", "cmd",
@@ -96,6 +101,9 @@ struct ExtManifest {
     homepage: Option<String>,
     #[serde(default)]
     license: Option<String>,
+    /// 插件分级：G（全年龄，默认）/ R18。
+    #[serde(default = "default_rating")]
+    rating: String,
     #[serde(default)]
     permissions: Vec<String>,
     #[serde(default)]
@@ -173,6 +181,10 @@ fn default_nav_order() -> i64 {
     100
 }
 
+fn default_rating() -> String {
+    RATING_G.to_string()
+}
+
 impl Default for ExtNav {
     fn default() -> Self {
         Self {
@@ -209,6 +221,7 @@ struct ExtDetails {
     author_url: String,
     homepage: String,
     license: String,
+    rating: String,
     permissions: Vec<String>,
     net: Vec<String>,
     nav: Vec<ExtNav>,
@@ -230,6 +243,8 @@ pub struct ExtPluginInfo {
     disabled_permissions: Vec<String>,
     /// 当前实际生效的权限（= permissions - disabledPermissions）。
     effective_permissions: Vec<String>,
+    /// 当前分级开关是否允许该插件（G 恒为 true）。
+    rating_allowed: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -284,6 +299,9 @@ pub struct ExtOverview {
     /// 启动时设置了 VBOX_DISABLE_APP_PLUGINS=1（安全模式）。
     disabled: bool,
     last_error: String,
+    /// 当前是否显示 R18 插件（关闭时隐藏 R18 插件）。
+    /// 旧版本字段 `allowedRatings` 反序列化时会被忽略，默认关闭。
+    show_r18: bool,
     plugins: Vec<ExtPluginInfo>,
 }
 
@@ -299,6 +317,7 @@ pub struct ExtRepoVersionInfo {
     sha256: String,
     size: Option<u64>,
     published_at: Option<String>,
+    rating: String,
     permissions: Vec<String>,
     net: Vec<String>,
 }
@@ -393,6 +412,8 @@ struct RepoVersionRaw {
     #[serde(default)]
     published_at: Option<String>,
     #[serde(default)]
+    rating: Option<String>,
+    #[serde(default)]
     permissions: Vec<String>,
     #[serde(default)]
     net: Vec<String>,
@@ -431,6 +452,9 @@ struct ExtState {
     /// 用户添加的自定义插件仓库索引地址（官方仓库内置，不在此列表）。
     #[serde(default)]
     repos: Vec<String>,
+    /// 是否显示 R18 插件（默认关闭）。
+    #[serde(default)]
+    show_r18: bool,
 }
 
 /// 单个插件的独立设置（持久化在 `extensions.json` 的插件条目里）。
@@ -510,6 +534,7 @@ impl Default for ExtState {
             plugins: HashMap::new(),
             dev: Vec::new(),
             repos: Vec::new(),
+            show_r18: false,
         }
     }
 }
@@ -639,6 +664,7 @@ impl ExtStore {
     pub fn overview(&self) -> ExtOverview {
         let safe = Self::safe_mode();
         let state = lock(&self.state).clone();
+        let show_r18 = state.show_r18;
         let (plugins, errors) = self.scan_plugins(&state, safe);
         ExtOverview {
             root: self.root.to_string_lossy().into_owned(),
@@ -646,6 +672,7 @@ impl ExtStore {
             sdk_version: SDK_VERSION.to_string(),
             disabled: safe,
             last_error: errors.join("；"),
+            show_r18,
             plugins,
         }
     }
@@ -657,6 +684,7 @@ impl ExtStore {
     ) -> (Vec<ExtPluginInfo>, Vec<String>) {
         let mut plugins = Vec::new();
         let mut errors = Vec::new();
+        let show_r18 = state.show_r18;
         let entries = match fs::read_dir(&self.root) {
             Ok(entries) => entries,
             Err(err) => {
@@ -685,12 +713,16 @@ impl ExtStore {
                         continue;
                     }
                     let saved = state.plugins.get(&manifest.id);
-                    let enabled = saved.map(|entry| entry.enabled).unwrap_or(true) && !safe_mode;
+                    let rating_allowed = !is_r18(&details.rating) || show_r18;
+                    let enabled = saved.map(|entry| entry.enabled).unwrap_or(true)
+                        && !safe_mode
+                        && rating_allowed;
                     let settings = saved.map(|entry| entry.settings.clone()).unwrap_or_default();
                     let effective_permissions = settings.effective_permissions(&details.permissions);
                     plugins.push(ExtPluginInfo {
                         details,
                         enabled,
+                        rating_allowed,
                         installed_at: saved.map(|entry| entry.installed_at).unwrap_or(0),
                         source: saved
                             .map(|entry| entry.source.clone())
@@ -930,6 +962,9 @@ impl ExtStore {
         if manifest.id != id {
             return Err("插件目录与清单 id 不一致".to_string());
         }
+        if enabled && !self.rating_allowed(&manifest.rating) {
+            return Err(Self::rating_blocked_error(&manifest.rating, "启用"));
+        }
         if enabled && Self::safe_mode() {
             return Err(
                 "已开启应用插件安全模式（VBOX_DISABLE_APP_PLUGINS=1），本次启动不能启用插件"
@@ -958,6 +993,45 @@ impl ExtStore {
             self.runtime.revoke_installed(id);
         }
         Ok(self.overview())
+    }
+
+    /// 开启/关闭「显示 R18 插件」；关闭时立即断开已打开的 R18 插件会话。
+    pub fn set_show_r18(&self, show: bool) -> Result<ExtOverview, String> {
+        {
+            let mut state = lock(&self.state);
+            let old_state = state.clone();
+            state.show_r18 = show;
+            if let Err(err) = state.save(&self.state_path) {
+                *state = old_state;
+                return Err(err);
+            }
+        }
+        if !show {
+            self.runtime.revoke_disallowed_ratings(false);
+        }
+        Ok(self.overview())
+    }
+
+    fn rating_allowed(&self, rating: &str) -> bool {
+        !is_r18(rating) || lock(&self.state).show_r18
+    }
+
+    fn rating_blocked_error(_rating: &str, action: &str) -> String {
+        format!("R18 插件已隐藏，请先在插件中心开启「显示 R18 插件」后再{action}")
+    }
+
+    fn decorate_dev_info(&self, mut info: ExtDevSessionInfo) -> ExtDevSessionInfo {
+        let rating_allowed = self.rating_allowed(&info.rating);
+        info.rating_allowed = rating_allowed;
+        info.enabled = info.enabled && rating_allowed;
+        info
+    }
+
+    fn dev_rating(&self, key: &str) -> Option<String> {
+        let devs = lock(&self.runtime.dev);
+        devs.get(key)
+            .and_then(|dev| dev.manifest.as_ref())
+            .map(|manifest| manifest.rating.clone())
     }
 
     /// 保存单个已安装插件的独立设置（代理覆盖 + 逐权限启用/禁用）。
@@ -1054,7 +1128,7 @@ impl ExtStore {
             .get(key)
             .map(DevPlugin::info)
             .ok_or_else(|| "开发插件不存在".to_string())?;
-        Ok(info)
+        Ok(self.decorate_dev_info(info))
     }
 
     fn uninstall(&self, id: &str) -> Result<ExtOverview, String> {
@@ -1275,6 +1349,8 @@ pub struct ExtDevSessionInfo {
     permissions: Vec<String>,
     net: Vec<String>,
     contributes: ExtContributes,
+    rating: String,
+    rating_allowed: bool,
     proxy_mode: ProxyOverrideMode,
     custom_proxy: String,
     disabled_permissions: Vec<String>,
@@ -1715,6 +1791,7 @@ impl RuntimeSession {
         }
     }
 
+
     fn effective_permissions(&self) -> Vec<String> {
         self.settings.effective_permissions(&self.manifest.permissions)
     }
@@ -1769,6 +1846,10 @@ impl DevPlugin {
             contributes: manifest
                 .map(|m| m.contributes.clone())
                 .unwrap_or_default(),
+            rating: manifest
+                .map(|m| m.rating.clone())
+                .unwrap_or_else(default_rating),
+            rating_allowed: false,
             proxy_mode: self.settings.proxy_mode,
             custom_proxy: self.settings.custom_proxy.clone(),
             disabled_permissions: self.settings.disabled_permissions.clone(),
@@ -2139,6 +2220,12 @@ impl ExtRuntime {
     pub fn revoke_installed(&self, plugin_id: &str) {
         lock(&self.sessions)
             .retain(|_, session| session.is_dev || session.manifest.id != plugin_id);
+    }
+
+    /// 关闭「显示 R18 插件」后，让 R18 插件已打开的会话立即失效。
+    pub fn revoke_disallowed_ratings(&self, show_r18: bool) {
+        lock(&self.sessions)
+            .retain(|_, session| !is_r18(&session.manifest.rating) || show_r18);
     }
 
     pub fn open_dev_session(&self, key: &str) -> Result<ExtSessionInfo, String> {
@@ -3311,7 +3398,11 @@ fn prune_expired_cache(file: &mut ExtCacheFile, now: u64) -> bool {
 
 impl ExtStore {
     pub fn dev_overview(&self) -> Vec<ExtDevSessionInfo> {
-        self.runtime.dev_overview()
+        self.runtime
+            .dev_overview()
+            .into_iter()
+            .map(|info| self.decorate_dev_info(info))
+            .collect()
     }
 
     pub fn dev_add_or_update(
@@ -3369,7 +3460,7 @@ impl ExtStore {
                 return Err(err);
             }
         }
-        let info = plugin.info();
+        let info = self.decorate_dev_info(plugin.info());
         self.runtime.upsert_dev(plugin);
         Ok(info)
     }
@@ -3416,7 +3507,7 @@ impl ExtStore {
                 return Err(err);
             }
         }
-        let info = plugin.info();
+        let info = self.decorate_dev_info(plugin.info());
         self.runtime.upsert_dev(plugin);
         Ok(info)
     }
@@ -3426,6 +3517,13 @@ impl ExtStore {
         key: &str,
         enabled: bool,
     ) -> Result<ExtDevSessionInfo, String> {
+        if enabled {
+            if let Some(rating) = self.dev_rating(key) {
+                if !self.rating_allowed(&rating) {
+                    return Err(Self::rating_blocked_error(&rating, "启用"));
+                }
+            }
+        }
         let info = self.runtime.set_dev_enabled(key, enabled)?;
         let save_result = {
             let mut state = lock(&self.state);
@@ -3450,11 +3548,12 @@ impl ExtStore {
             let _ = self.runtime.set_dev_enabled(key, !enabled);
             return Err(err);
         }
-        Ok(info)
+        Ok(self.decorate_dev_info(info))
     }
 
     pub fn dev_refresh(&self, key: &str) -> Result<ExtDevSessionInfo, String> {
-        self.runtime.reload_dev(key)
+        let info = self.runtime.reload_dev(key)?;
+        Ok(self.decorate_dev_info(info))
     }
 
     pub fn dev_remove(&self, key: &str) -> Result<(), String> {
@@ -3502,6 +3601,11 @@ impl ExtStore {
             );
         }
         if key.starts_with(DEV_KEY_PREFIX) {
+            if let Some(rating) = self.dev_rating(key) {
+                if !self.rating_allowed(&rating) {
+                    return Err(Self::rating_blocked_error(&rating, "打开"));
+                }
+            }
             return self.runtime.open_dev_session(key);
         }
         validate_id(key)?;
@@ -3514,6 +3618,9 @@ impl ExtStore {
             .and_then(|manifest| validate_and_normalize(manifest, Some(&dir)))?;
         if manifest.id != key {
             return Err("插件目录与清单 id 不一致".to_string());
+        }
+        if !self.rating_allowed(&manifest.rating) {
+            return Err(Self::rating_blocked_error(&manifest.rating, "打开"));
         }
         let (enabled, settings) = lock(&self.state)
             .plugins
@@ -4102,6 +4209,15 @@ pub fn ext_set_enabled(
     enabled: bool,
 ) -> Result<ExtOverview, String> {
     store.set_enabled(&id, enabled)
+}
+
+/// 开启/关闭「显示 R18 插件」。
+#[tauri::command]
+pub fn ext_set_show_r18(
+    store: State<'_, ExtStore>,
+    show: bool,
+) -> Result<ExtOverview, String> {
+    store.set_show_r18(show)
 }
 
 /// 保存单个应用插件的独立设置：代理覆盖（global / direct / system / custom）与权限启用状态。
@@ -4826,6 +4942,24 @@ pub async fn ext_auth_open_login(
 
 /* ---------------- 校验 ---------------- */
 
+fn normalize_rating(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let value = trimmed.to_ascii_uppercase();
+    if value == RATING_G || value == "ALL" || trimmed == "全年龄" {
+        return Ok(RATING_G.to_string());
+    }
+    if value == RATING_R18 {
+        return Ok(RATING_R18.to_string());
+    }
+    Err(format!(
+        "rating 只支持 G（全年龄）/ R18，收到: {raw}"
+    ))
+}
+
+fn is_r18(rating: &str) -> bool {
+    rating == RATING_R18
+}
+
 fn validate_and_normalize(
     mut manifest: ExtManifest,
     dir: Option<&Path>,
@@ -4927,6 +5061,8 @@ fn validate_and_normalize(
         }
         manifest.license = Some(license.trim().to_string());
     }
+
+    manifest.rating = normalize_rating(&manifest.rating)?;
 
     let mut permissions: Vec<String> = Vec::new();
     for permission in &manifest.permissions {
@@ -5315,6 +5451,7 @@ fn details_from_manifest(manifest: &ExtManifest, dir: &Path) -> Result<ExtDetail
             .unwrap_or_default(),
         homepage: manifest.homepage.clone().unwrap_or_default(),
         license: manifest.license.clone().unwrap_or_default(),
+        rating: manifest.rating.clone(),
         permissions: manifest.permissions.clone(),
         net: manifest.net.clone(),
         nav: manifest.contributes.nav.clone(),
@@ -5843,6 +5980,12 @@ fn parse_repo_index_json(text: &str) -> Result<Vec<RepoPluginCatalog>, String> {
                     Some(value.to_string())
                 }
             };
+            let rating = match raw_version.rating.as_deref() {
+                Some(raw) => normalize_rating(raw).map_err(|err| {
+                    format!("插件仓库索引 {id} 的版本 {normalized_version} 的 {err}")
+                })?,
+                None => default_rating(),
+            };
             let mut permissions: Vec<String> = Vec::new();
             for raw_permission in &raw_version.permissions {
                 let permission = raw_permission.trim();
@@ -5877,6 +6020,7 @@ fn parse_repo_index_json(text: &str) -> Result<Vec<RepoPluginCatalog>, String> {
                     sha256,
                     size: raw_version.size,
                     published_at,
+                    rating,
                     permissions,
                     net,
                 },
@@ -6355,6 +6499,7 @@ mod tests {
         assert_eq!(preview.details.id, "com.example.demo");
         assert!(!preview.is_update);
         assert_eq!(preview.details.permissions, vec!["net", "storage"]);
+        assert_eq!(preview.details.rating, "G");
         assert_eq!(preview.details.nav[0].page, "home");
 
         store.commit_staging(&preview.token).unwrap();
@@ -6378,6 +6523,80 @@ mod tests {
         assert!(overview.plugins.is_empty());
         assert!(!store.root.join("com.example.demo").exists());
         assert!(!store.data_root.join("com.example.demo").exists());
+    }
+
+    #[test]
+    fn rating_switch_gates_enable_open_and_revokes_session() {
+        let tmp = temp_dir("rating");
+        let store = ExtStore::new(&tmp.0);
+        let mut manifest: Value = serde_json::from_str(&manifest_json(
+            "com.example.demo",
+            "1.0.0",
+            &["net"],
+            &["api.example.com"],
+        ))
+        .unwrap();
+        manifest["rating"] = serde_json::json!(" r18 ");
+        let package = valid_package(&tmp.0, "rating.vboxpkg", &manifest.to_string());
+        let preview = store.import_local_package(&package).unwrap();
+        assert_eq!(preview.details.rating, "R18");
+        store.commit_staging(&preview.token).unwrap();
+
+        let overview = store.overview();
+        assert!(!overview.show_r18);
+        assert_eq!(overview.plugins[0].details.rating, "R18");
+        assert!(!overview.plugins[0].rating_allowed);
+        assert!(!overview.plugins[0].enabled);
+        let err = store.open_session("com.example.demo").unwrap_err();
+        assert!(err.contains("R18"), "{err}");
+        let err = store.set_enabled("com.example.demo", true).unwrap_err();
+        assert!(err.contains("R18"), "{err}");
+
+        let enabled = store.set_show_r18(true).unwrap();
+        assert!(enabled.show_r18);
+        assert!(enabled.plugins[0].rating_allowed);
+        assert!(enabled.plugins[0].enabled);
+        let session = store.open_session("com.example.demo").unwrap();
+        assert_eq!(session.plugin_id, "com.example.demo");
+
+        let disabled = store.set_show_r18(false).unwrap();
+        assert!(!disabled.show_r18);
+        assert!(!disabled.plugins[0].rating_allowed);
+        assert!(!disabled.plugins[0].enabled);
+        assert!(store.open_session("com.example.demo").unwrap_err().contains("R18"));
+        assert!(lock(&store.runtime.sessions).get(&session.session_id).is_none());
+
+        assert!(normalize_rating("r18").unwrap() == "R18");
+        assert!(normalize_rating("all").unwrap() == "G");
+        assert!(normalize_rating("全年龄").unwrap() == "G");
+        assert!(normalize_rating("R16").is_err());
+        assert!(normalize_rating("R19").is_err());
+    }
+
+    #[test]
+    fn repo_index_reads_rating_and_rejects_invalid() {
+        let mut raw = repo_index_json();
+        raw["plugins"][0]["versions"][0]["rating"] = serde_json::json!(" r18 ");
+        let catalog = parse_repo_index_json(&raw.to_string()).unwrap();
+        let version = catalog[0]
+            .versions
+            .iter()
+            .find(|item| item.info.version == "1.2.0")
+            .unwrap();
+        assert_eq!(version.info.rating, "R18");
+        // 未声明 rating 的旧索引条目按默认 G（全年龄）处理。
+        let catalog = parse_repo_index_json(&repo_index_json().to_string()).unwrap();
+        assert!(catalog[0]
+            .versions
+            .iter()
+            .all(|item| item.info.rating == "G"));
+
+        let mut bad = repo_index_json();
+        bad["plugins"][0]["versions"][0]["rating"] = serde_json::json!("R99");
+        assert!(parse_repo_index_json(&bad.to_string()).is_err());
+        let mut r16 = repo_index_json();
+        r16["plugins"][0]["versions"][0]["rating"] = serde_json::json!("R16");
+        assert!(parse_repo_index_json(&r16.to_string()).is_err());
     }
 
     #[test]

@@ -36,6 +36,7 @@ douyin-1.0.0.vboxpkg (zip)
   "version": "1.0.0",
   "sdk": "^1.0.0",
   "entry": "dist/index.html",
+  "rating": "G",
   "permissions": ["net", "media", "player", "download", "storage"],
   "net": ["www.douyin.com", "*.douyin.com", "*.douyinvod.com", "*.douyinpic.com"],
   "contributes": {
@@ -64,7 +65,7 @@ const handle = await vbox.player.play({
 
 | 能力 | 状态 | 说明 |
 | --- | --- | --- |
-| 插件生命周期、导航入口、iframe 沙箱、`window.vbox` 注入、主题 token、`vbox.ui`、`vbox.log`、`vbox.storage` | 已实现 | 插件运行的基础 |
+| 插件生命周期、导航入口、iframe 沙箱、`window.vbox` 注入、主题 token、`vbox.ui`、`vbox.log`、`vbox.storage`、R18 插件显示开关 | 已实现 | 插件运行的基础；`plugin.json` 的 `rating` 默认 `G`（全年龄）/ 可选 `R18`；插件中心提供单一「显示 R18 插件」开关，默认关闭，关闭时 R18 插件隐藏，开启前需确认协议与法律法规提示；仅 R18 插件醒目标注 `R18` |
 | `vbox.net`、`vbox.media.image`、`vbox.media.prefetch` | 已实现 | 宿主代发请求/图片代理与批量预取缓存，绕开 CORS 与 CSP |
 | `vbox.crypto` | 已实现 | 宿主注入的同步加密/哈希/压缩/精确 JSON 原语（SDK 1.11.0 起含 `hmacSha256` 与 `aesEcbEncryptNoPad` / `aesEcbDecryptNoPad`），无需权限、不走网络 |
 | `vbox.player.play` | 已实现 | VBox 原生 mpv 覆盖层播放；传入 `options.element` 时以 `player.embed` 内嵌到插件页元素位置；SDK 1.10.0 起支持 `options.rate` 与 `handle.setRate` 倍速 |

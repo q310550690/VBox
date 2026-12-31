@@ -516,6 +516,11 @@ export function extSetEnabled(id: string, enabled: boolean) {
   return invoke<AppPluginOverview>('ext_set_enabled', { id, enabled })
 }
 
+/** 开启 / 关闭「显示 R18 插件」开关 */
+export function extSetShowR18(show: boolean) {
+  return invoke<AppPluginOverview>('ext_set_show_r18', { show })
+}
+
 /** 保存单个应用插件的独立设置（代理覆盖 + 权限启用状态） */
 export function extSetPluginSettings(
   id: string,

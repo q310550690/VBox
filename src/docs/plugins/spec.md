@@ -67,6 +67,7 @@ douyin-1.0.0.vboxpkg（ZIP）
   "author": { "name": "Example", "url": "https://example.com" },
   "homepage": "https://github.com/example/vbox-douyin",
   "license": "MIT",
+  "rating": "G",
   "permissions": ["net", "media", "player", "download", "storage"],
   "net": [
     "api.example.com",
@@ -97,6 +98,7 @@ douyin-1.0.0.vboxpkg（ZIP）
 | `author` | object | 否 | `{ "name": "...", "url": "https://..." }`；`url` 可省略 |
 | `homepage` | string | 否 | 项目主页，`https://` |
 | `license` | string | 否 | SPDX 标识或许可证名称 |
+| `rating` | string | 否 | 插件分级：`G`（全年龄，默认）/ `R18`；也接受 `ALL` 或 `全年龄` 并归一化为 `G`，大小写不敏感；非法值拒绝安装。只有显式声明 `R18` 的插件才受插件中心「显示 R18 插件」开关控制：开关默认关闭，关闭时 R18 插件在插件市场、已安装、开发者模式和侧边栏中完全隐藏且不能打开；开启前前端需弹出协议与法律法规提示并由用户确认，开启后才显示 R18 插件，关闭时立即隐藏并断开已打开的 R18 会话。仅 R18 插件展示醒目的 `R18` 标记；未声明或 `G` 插件默认按全年龄处理且不显示分级标记 |
 | `permissions` | string[] | 否 | 权限列表，见第 5 节；默认空数组 |
 | `net` | string[] | 否 | 网络主机白名单，见 3.3；使用 `net` / `media` / `player` / `download` / `auth` 权限时通常必填 |
 | `auth` | object | 否 | 登录态 Cookie 的宿主受控桥接配置（`cookieBridge`），需同时声明 `auth` 权限；见 3.6 |
@@ -143,7 +145,7 @@ douyin-1.0.0.vboxpkg（ZIP）
 2. `plugin.json` 合法性、必填字段、类型、长度、版本格式。
 3. `entry` / `icon` 路径在包内存在。
 4. `sdk` 范围是否包含宿主 SDK 版本。
-5. `permissions` 是否只包含已知权限；`net` 格式；`auth.cookieBridge` 规则（来源/目标主机、Cookie 名、是否声明 `auth` 权限）；`nav` 字段与数量；`dev.url`（如提供）是否为本机回环地址。
+5. `permissions` 是否只包含已知权限；`net` 格式；`auth.cookieBridge` 规则（来源/目标主机、Cookie 名、是否声明 `auth` 权限）；`nav` 字段与数量；`dev.url`（如提供）是否为本机回环地址；`rating` 是否为 `G`（或兼容别名 `ALL` / `全年龄`）或 `R18`。
 6. 包内不得包含可执行文件、原生库、安装脚本；宿主可只接受白名单扩展名的静态资源。
 
 ### 3.6 auth.cookieBridge（登录态跨域桥接）
@@ -943,7 +945,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 用户在 VBox 插件中心（侧栏「插件」标题右侧的 + 打开）点击「本地安装」选择 `.vboxpkg` 文件：
 
 1. 宿主校验 ZIP 结构、大小、清单和入口（第 2、3 节），解析真实的 `permissions`、`net`、`name`、`version`、`author`。
-2. 展示安装确认页：插件信息、权限清单、白名单主机、版本号（更新时显示新旧版本）；用户确认后写入插件目录并启用。
+2. 展示安装确认页：插件信息、分级（仅 R18 插件显示 `R18` 标识）、权限清单、白名单主机、版本号（更新时显示新旧版本）；用户确认后写入插件目录并启用。若为 R18 插件且「显示 R18 插件」开关未开启，确认页提示安装后需开启该开关才会显示；未开启期间 R18 插件隐藏且启用/打开请求会被宿主拒绝。
 3. 安装失败时保留旧版本（如果存在），向用户显示失败原因。
 4. 本地导入不受网络限制，但仍受尺寸、路径安全和清单校验限制。浏览器/其它程序不能自动触发安装；必须由用户在 VBox 界面中选择文件。
 
@@ -974,6 +976,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
           "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
           "size": 1234567,
           "publishedAt": "2026-01-01T00:00:00Z",
+          "rating": "G",
           "permissions": ["net", "media", "player", "download", "storage"],
           "net": ["api.example.com", "*.douyin.com", "*.douyinvod.com", "*.douyinpic.com"]
         }
@@ -983,7 +986,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 }
 ```
 
-- 索引里的 `permissions` / `net` / `name` 只用于列表预览，**最终以插件包内的 `plugin.json` 为准**；宿主下载后必须重新展示实际权限并让用户确认。宿主解析索引时会校验 `permissions` 为已知权限、`net` 为主机白名单格式，并规范化去重。
+- 索引里的 `permissions` / `net` / `name` / `rating` 只用于列表预览，**最终以插件包内的 `plugin.json` 为准**；宿主下载后必须重新展示实际权限与分级并让用户确认。宿主解析索引时会校验 `permissions` 为已知权限、`net` 为主机白名单格式、`rating` 为合法分级（`G` / `R18`，省略时按默认 `G` 处理），并规范化去重。
 - 仓库条目的 `categories` 为可选分类字符串数组（如 `["影音娱乐", "工具效率"]`，每项 1–24 个字符且不含控制字符，最多 6 项，自动去重）；仅用于插件中心的分类筛选，省略时前端按名称/简介回退分类。
 - 仓库条目的 `icon` 为可选 HTTPS 图片地址（建议 256×256 的 PNG / WebP / JPG），`order` 为可选排序值（数字，升序；省略按 100，同值保持索引中的先后顺序）；两者仅影响仓库列表展示，不影响安装与更新。
 - 仓库条目的 `hidden` 为可选布尔值（默认 `false`）；为 `true` 时不在插件市场列表展示，但仍参与更新检测与下载安装，用于仅供特定入口（如开发者模式中的能力演示）安装的插件。
@@ -1000,7 +1003,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 
 - 宿主主窗口启动后会静默检查官方与自定义插件仓库索引（延迟执行、失败静默，不阻塞启动）；发现已安装插件存在兼容的新版本时，侧栏插件入口与对应插件入口显示更新标记，并弹出一次更新提示，用户可打开插件中心的「可更新」页确认更新。安装完成后插件默认加入侧栏；可在插件中心的「侧边栏插件」页拖动排序，也可通过侧栏每项右侧菜单或插件中心右上角「侧边栏插件」按钮固定置顶、隐藏显示；插件中心的「开发文档」按钮在独立 Tauri 窗口中打开开发文档。
 - 同一个 `id`、更高 `version` 的新包视为更新。仓库安装可检查更新；本地导入高版本同样可更新。
-- 更新流程与安装相同：重新校验 → 对比权限和 `net` → 若有新增权限/主机，必须让用户再次确认；没有新增则可以直接替换。
+- 更新流程与安装相同：重新校验 → 对比权限和 `net` → 若有新增权限/主机，必须让用户再次确认；没有新增则可以直接替换。更新后的 `rating` 以新包清单为准；若新版本变为 R18 且「显示 R18 插件」开关未开启，插件会被隐藏，直到开启该开关。
 - 更新后保留该插件的 `vbox.storage` 与 Cookie 容器；插件在更新后的首次启动负责迁移自己的存储结构。
 - 降级（安装同 id 的旧版本）允许但必须弹出确认；不同 `id` 视为不同插件。
 - 签名：v1 不带发布者签名；后续版本可增加 Ed25519 签名清单（规划），宿主在签名策略启用时拒绝未签名的仓库包。

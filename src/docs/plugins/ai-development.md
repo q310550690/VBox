@@ -130,7 +130,7 @@ AI 应按下面的顺序工作，每一步产出可见结果，再进入下一�
 
 ### 4.2 清单先行
 
-先写 `plugin.json`：id、name、version、sdk、entry、perms、net 白名单、nav。再写页面。写完后回读一次，确认每个权限都有对应的调用点，每个调用点都有对应权限。
+先写 `plugin.json`：id、name、version、sdk、entry、perms、net 白名单、nav、rating 分级（可选，默认 G 全年龄；仅 R18 插件需要声明 `R18`）。再写页面。写完后回读一次，确认每个权限都有对应的调用点，每个调用点都有对应权限。
 
 ### 4.3 界面与 mock
 
@@ -153,7 +153,7 @@ AI 应按下面的顺序工作，每一步产出可见结果，再进入下一�
 - [ ] `id` 为反域名且未改过；`version` 递增；`sdk` 为宿主版本范围。
 - [ ] `permissions` 与实际调用一致，无多余权限；`net` 只列必要主机，尽量精确。
 - [ ] `entry` 指向构建产物；`icon` 存在且不超过 1 MB；`contributes.nav` 的 `page` 与路由一致。
-- [ ] `manifestVersion: 1`；JSON 无注释、无尾随逗号。
+- [ ] `manifestVersion: 1`；JSON 无注释、无尾随逗号；`rating` 默认 `G`（全年龄），仅成人/限制级插件声明 `R18`（需用户在插件中心开启「显示 R18 插件」并确认协议与法律法规提示后才显示）。
 
 **安全/CSP**
 

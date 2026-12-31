@@ -24,6 +24,7 @@ import type {
   AppPluginRepoOverview,
   AppPluginRepoPlugin,
   AppPluginRepoVersion,
+  AppPluginRating,
   ExtDevSessionInfo,
   AppPluginNav,
   PluginProxyMode,
@@ -79,6 +80,7 @@ interface MarketItem {
   updateAvailable: boolean
   permissions: string[]
   net: string[]
+  rating: AppPluginRating
 }
 
 const ui = useUiStore()
@@ -92,6 +94,7 @@ const overview = ref<AppPluginOverview>({
   sdkVersion: '',
   disabled: false,
   lastError: '',
+  showR18: false,
   plugins: [],
 })
 const loading = ref(true)
@@ -104,6 +107,9 @@ const devSessions = ref<ExtDevSessionInfo[]>([])
 const devBusy = ref('')
 const devError = ref('')
 const imageProxyBase = ref<string | null>(null)
+const ratingDialogOpen = ref(false)
+const showR18Busy = ref(false)
+const legalDialogOpen = ref(false)
 
 function viewFromQuery(raw: unknown): PluginCenterView {
   const value = typeof raw === 'string' ? raw.trim() : ''
@@ -151,6 +157,70 @@ const settingsPermissionEnabledCount = computed(() => {
   if (!target) return 0
   return Math.max(0, target.permissions.length - settingsDisabledPermissions.value.length)
 })
+
+const ratingButtonTitle = computed(() =>
+  overview.value.showR18
+    ? '插件分级设置（R18 插件已显示）'
+    : '插件分级设置（R18 插件已隐藏）',
+)
+
+const visibleDevSessions = computed(() =>
+  devSessions.value.filter((dev) => isPluginVisible(dev.rating)),
+)
+
+function isR18Plugin(rating: AppPluginRating | null | undefined): boolean {
+  return rating === 'R18'
+}
+
+function isPluginVisible(rating: AppPluginRating | null | undefined): boolean {
+  return !isR18Plugin(rating) || overview.value.showR18
+}
+
+function visibleRepoPlugins(repo: AppPluginRepoEntry): AppPluginRepoPlugin[] {
+  return repo.plugins.filter((item) => isPluginVisible(item.latest?.rating))
+}
+
+function openRatingDialog() {
+  if (showR18Busy.value) return
+  ratingDialogOpen.value = true
+}
+
+function requestShowR18Change(show: boolean) {
+  if (showR18Busy.value) return
+  if (show) {
+    legalDialogOpen.value = true
+    return
+  }
+  void toggleShowR18(false)
+}
+
+function cancelLegalShowR18() {
+  if (showR18Busy.value) return
+  legalDialogOpen.value = false
+}
+
+async function confirmLegalShowR18() {
+  if (showR18Busy.value) return
+  legalDialogOpen.value = false
+  await toggleShowR18(true)
+}
+
+async function toggleShowR18(show: boolean) {
+  if (showR18Busy.value) return
+  showR18Busy.value = true
+  try {
+    const next = await api.appPluginSetShowR18(show)
+    overview.value = next
+    plugins.setInstalled(next.plugins)
+    plugins.setShowR18(next.showR18)
+    await loadDev()
+    ui.notify(show ? '已开启显示 R18 插件' : '已隐藏 R18 插件', 'success')
+  } catch (error) {
+    ui.notify('切换分级设置失败：' + api.formatError(error), 'error')
+  } finally {
+    showR18Busy.value = false
+  }
+}
 
 function proxyModeLabel(mode: PluginProxyMode | undefined): string {
   return PLUGIN_PROXY_MODES.find((item) => item.value === mode)?.label ?? '跟随全局'
@@ -354,6 +424,7 @@ function buildRepoCard(
     updateAvailable: entry.updateAvailable,
     permissions: latest?.permissions ?? installed?.permissions ?? [],
     net: latest?.net ?? installed?.net ?? [],
+    rating: installed?.rating ?? latest?.rating ?? 'G',
   }
 }
 
@@ -381,6 +452,7 @@ function buildInstalledOnlyCard(plugin: AppPluginInfo): MarketItem {
     updateAvailable: false,
     permissions: plugin.permissions,
     net: plugin.net,
+    rating: plugin.rating,
   }
 }
 
@@ -410,12 +482,12 @@ const repoCardById = computed<Map<string, MarketItem>>(
 const repoIdSet = computed(() => new Set(repoCards.value.map((item) => item.id)))
 
 const marketCards = computed<MarketItem[]>(() =>
-  repoCards.value.filter((item) => !item.hidden),
+  repoCards.value.filter((item) => !item.hidden && isPluginVisible(item.rating)),
 )
 
 const extraInstalledCards = computed<MarketItem[]>(() =>
   overview.value.plugins
-    .filter((plugin) => !repoIdSet.value.has(plugin.id))
+    .filter((plugin) => !repoIdSet.value.has(plugin.id) && isPluginVisible(plugin.rating))
     .map((plugin) => buildInstalledOnlyCard(plugin)),
 )
 
@@ -424,14 +496,18 @@ const allMarketItems = computed<MarketItem[]>(() => [
   ...extraInstalledCards.value,
 ])
 
+const visibleInstalledPlugins = computed(() =>
+  overview.value.plugins.filter((plugin) => isPluginVisible(plugin.rating)),
+)
+
 const installedItems = computed<MarketItem[]>(() =>
-  overview.value.plugins.map(
+  visibleInstalledPlugins.value.map(
     (plugin) => repoCardById.value.get(plugin.id) ?? buildInstalledOnlyCard(plugin),
   ),
 )
 
 const hiddenRepoItems = computed<MarketItem[]>(() =>
-  repoCards.value.filter((item) => item.hidden),
+  repoCards.value.filter((item) => item.hidden && isPluginVisible(item.rating)),
 )
 
 const updatableItems = computed<MarketItem[]>(() =>
@@ -631,6 +707,7 @@ async function loadOverview() {
     const next = await api.appPluginOverview()
     overview.value = next
     plugins.setInstalled(next.plugins)
+    plugins.setShowR18(next.showR18)
   } catch (error) {
     ui.notify('读取插件列表失败：' + api.formatError(error), 'error')
   } finally {
@@ -693,6 +770,11 @@ function installItem(item: MarketItem) {
 }
 
 function launchPlugin(plugin: AppPluginInfo) {
+  if (!isPluginVisible(plugin.rating)) {
+    ui.notify(`「${plugin.name}」为 R18 插件，请先开启「显示 R18 插件」`, 'warning')
+    openRatingDialog()
+    return
+  }
   if (!plugin.enabled) {
     ui.notify('插件已停用，请先在「已安装」中启用', 'warning')
     return
@@ -705,6 +787,11 @@ function launchPlugin(plugin: AppPluginInfo) {
 }
 
 function launchDev(dev: ExtDevSessionInfo) {
+  if (!isPluginVisible(dev.rating)) {
+    ui.notify(`「${dev.name || '开发插件'}」为 R18 插件，请先开启「显示 R18 插件」`, 'warning')
+    openRatingDialog()
+    return
+  }
   if (!dev.enabled || !dev.available) return
   const page = dev.contributes.nav[0]?.page
   void router.push({
@@ -715,6 +802,11 @@ function launchDev(dev: ExtDevSessionInfo) {
 
 async function togglePlugin(plugin: AppPluginInfo, enabled: boolean) {
   if (busy.value) return
+  if (enabled && !isPluginVisible(plugin.rating)) {
+    ui.notify(`「${plugin.name}」为 R18 插件，请先开启「显示 R18 插件」`, 'warning')
+    openRatingDialog()
+    return
+  }
   busy.value = `toggle:${plugin.id}`
   try {
     const next = await api.appPluginSetEnabled(plugin.id, enabled)
@@ -868,7 +960,13 @@ async function confirmInstall() {
     preview.value = null
     if (!wasInstalled) {
       plugins.showPluginNav(current.id)
-      ui.notify(`已安装「${current.name}」，已添加到侧边栏`, 'success')
+      if (!isPluginVisible(current.rating)) {
+        ui.notify(`已安装「${current.name}」，开启「显示 R18 插件」后才会显示`, 'warning')
+      } else {
+        ui.notify(`已安装「${current.name}」，已添加到侧边栏`, 'success')
+      }
+    } else if (!isPluginVisible(current.rating)) {
+      ui.notify(`已更新「${current.name}」，开启「显示 R18 插件」后才会显示`, 'warning')
     } else {
       ui.notify(`已更新「${current.name}」`, 'success')
     }
@@ -1031,6 +1129,11 @@ async function refreshDev(dev: ExtDevSessionInfo) {
 
 async function toggleDevEnabled(dev: ExtDevSessionInfo, enabled: boolean) {
   if (devBusy.value || busy.value) return
+  if (enabled && !isPluginVisible(dev.rating)) {
+    ui.notify(`「${dev.name || '开发插件'}」为 R18 插件，请先开启「显示 R18 插件」`, 'warning')
+    openRatingDialog()
+    return
+  }
   devBusy.value = `toggle:${dev.key}`
   try {
     await api.appPluginDevSetEnabled(dev.key, enabled)
@@ -1150,7 +1253,7 @@ onBeforeUnmount(() => {
           <div class="page-toolbar page-toolbar--meta">
             <span class="pc-toolbar-stats">
               共 {{ allMarketItems.length }} 个
-              · 已安装 {{ overview.plugins.length }}
+              · 已安装 {{ visibleInstalledPlugins.length }}
               <template v-if="updatableItems.length">· 可更新 {{ updatableItems.length }}</template>
             </span>
             <span class="page-toolbar__sep" aria-hidden="true" />
@@ -1213,6 +1316,17 @@ onBeforeUnmount(() => {
               @click="setView('developer')"
             >
               <template #icon><SolarIcon name="code-square" :size="15" /></template>
+            </el-button>
+            <el-button
+              circle
+              :type="overview.showR18 ? 'primary' : 'default'"
+              :disabled="showR18Busy"
+              aria-label="插件分级设置"
+              :title="ratingButtonTitle"
+              aria-haspopup="dialog"
+              @click="openRatingDialog"
+            >
+              <template #icon><SolarIcon name="lock" :size="15" /></template>
             </el-button>
             <el-button
               circle
@@ -1385,14 +1499,17 @@ onBeforeUnmount(() => {
                       <HintBar v-if="repo.error" variant="error">{{ repo.error }}</HintBar>
                       <template v-else>
                         <p class="pc-repo-summary">
-                          共 {{ repo.plugins.filter((item) => !item.hidden).length }} 个可用插件
-                          <span v-if="repo.plugins.length !== repo.plugins.filter((item) => !item.hidden).length">
-                            · {{ repo.plugins.filter((item) => item.hidden).length }} 个隐藏条目
+                          共 {{ visibleRepoPlugins(repo).filter((item) => !item.hidden).length }} 个可用插件
+                          <span v-if="visibleRepoPlugins(repo).some((item) => item.hidden)">
+                            · {{ visibleRepoPlugins(repo).filter((item) => item.hidden).length }} 个隐藏条目
                           </span>
                         </p>
-                        <div v-if="repo.plugins.length" class="pc-repo-chips">
+                        <div
+                          v-if="visibleRepoPlugins(repo).some((item) => !item.hidden)"
+                          class="pc-repo-chips"
+                        >
                           <button
-                            v-for="plugin in repo.plugins.filter((item) => !item.hidden).slice(0, 8)"
+                            v-for="plugin in visibleRepoPlugins(repo).filter((item) => !item.hidden).slice(0, 8)"
                             :key="plugin.id"
                             type="button"
                             class="pc-chip is-button"
@@ -1466,6 +1583,7 @@ onBeforeUnmount(() => {
                           <div class="pc-dev-title">
                             <strong>{{ item.name }}</strong>
                             <span class="pc-pill">插件库隐藏条目</span>
+                            <span v-if="isR18Plugin(item.rating)" class="pc-pill is-r18">R18</span>
                             <span v-if="item.installed" class="pc-pill is-success">已安装</span>
                             <span v-if="item.updateAvailable" class="pc-pill is-accent">可更新</span>
                           </div>
@@ -1526,7 +1644,7 @@ onBeforeUnmount(() => {
                       </div>
                     </li>
 
-                    <li v-for="dev in devSessions" :key="dev.key" class="pc-dev-card">
+                    <li v-for="dev in visibleDevSessions" :key="dev.key" class="pc-dev-card">
                       <div class="pc-dev-main">
                         <div class="pc-card-icon pc-dev-icon">
                           <img
@@ -1542,6 +1660,7 @@ onBeforeUnmount(() => {
                           <div class="pc-dev-title">
                             <strong>{{ dev.name || '（清单不可用）' }}</strong>
                             <span v-if="dev.version" class="pc-pill">v{{ dev.version }}</span>
+                            <span v-if="isR18Plugin(dev.rating)" class="pc-pill is-r18">R18</span>
                             <span class="pc-pill is-accent">开发中</span>
                             <span v-if="dev.devServer" class="pc-pill">Vite · {{ dev.devServer }}</span>
                             <span v-if="!dev.enabled" class="pc-pill is-warning">已停用</span>
@@ -1569,10 +1688,17 @@ onBeforeUnmount(() => {
                           type="button"
                           class="vbox-btn vbox-btn--primary"
                           :disabled="!dev.enabled || !dev.available"
+                          :title="
+                            !dev.available
+                              ? '开发插件不可用'
+                              : dev.enabled
+                                ? '打开插件'
+                                : '开发插件已停用'
+                          "
                           @click="launchDev(dev)"
                         >
                           <SolarIcon name="square-arrow-right-up" :size="14" />
-                          打开
+                          {{ !dev.available ? '不可用' : dev.enabled ? '打开' : '已停用' }}
                         </button>
                         <button
                           type="button"
@@ -1667,6 +1793,7 @@ onBeforeUnmount(() => {
                       <div class="pc-card-title">
                         <div class="pc-card-name-row">
                           <h3 :title="item.name">{{ item.name }}</h3>
+                          <span v-if="isR18Plugin(item.rating)" class="pc-pill is-r18">R18</span>
                           <span
                             v-if="item.installed"
                             class="pc-pill"
@@ -1761,7 +1888,11 @@ onBeforeUnmount(() => {
                           type="button"
                           class="vbox-btn vbox-btn--primary"
                           :disabled="!item.installed.enabled"
-                          :title="item.installed.enabled ? '打开插件' : '插件已停用，请先在已安装中启用'"
+                          :title="
+                            item.installed.enabled
+                              ? '打开插件'
+                              : '插件已停用，请先在已安装中启用'
+                          "
                           @click="launchPlugin(item.installed)"
                         >
                           <SolarIcon name="square-arrow-right-up" :size="15" />
@@ -1809,6 +1940,10 @@ onBeforeUnmount(() => {
                         </dd>
                         <dt>作者</dt>
                         <dd>{{ item.author || '未提供' }}</dd>
+                        <template v-if="isR18Plugin(item.rating)">
+                          <dt>分级</dt>
+                          <dd><span class="pc-pill is-r18">R18</span></dd>
+                        </template>
                         <dt v-if="item.license">许可证</dt>
                         <dd v-if="item.license">{{ item.license }}</dd>
                         <dt>导航入口</dt>
@@ -1972,6 +2107,7 @@ onBeforeUnmount(() => {
               <h3 class="preview-name">
                 {{ preview.name }}
                 <span class="pc-pill">v{{ preview.version }}</span>
+                <span v-if="isR18Plugin(preview.rating)" class="pc-pill is-r18">R18</span>
               </h3>
               <p class="preview-sub">
                 {{ preview.source === 'local' ? '本地安装' : '网络安装' }}
@@ -1997,9 +2133,17 @@ onBeforeUnmount(() => {
             本次更新新增了权限或可访问主机，请确认后再安装。
           </HintBar>
 
+          <HintBar v-if="isR18Plugin(preview.rating) && !overview.showR18" variant="warning">
+            该插件为 R18 插件，安装后需开启「显示 R18 插件」开关才会显示。
+          </HintBar>
+
           <div class="preview-grid">
             <span class="preview-grid-label">插件 ID</span>
             <span class="preview-grid-value">{{ preview.id }}</span>
+            <template v-if="isR18Plugin(preview.rating)">
+              <span class="preview-grid-label">分级</span>
+              <span class="preview-grid-value"><span class="pc-pill is-r18">R18</span></span>
+            </template>
             <span class="preview-grid-label">入口页面</span>
             <span class="preview-grid-value">{{ preview.entry }}</span>
             <span class="preview-grid-label">安装来源</span>
@@ -2214,6 +2358,69 @@ onBeforeUnmount(() => {
             @click="submitDevDialog"
           >
             {{ devDialogMode === 'add' ? '添加' : '保存' }}
+          </el-button>
+        </template>
+      </el-dialog>
+
+      <el-dialog
+        v-model="ratingDialogOpen"
+        title="插件分级设置"
+        class="pc-rating-dialog pc-dialog dlg-sm"
+        align-center
+        append-to-body
+        :close-on-click-modal="!showR18Busy"
+        :close-on-press-escape="!showR18Busy"
+        :show-close="!showR18Busy"
+      >
+        <div class="remote-body">
+          <div class="pc-perm-list pc-rating-list">
+            <div class="pc-perm-row">
+              <div class="pc-perm-text">
+                <span class="pc-perm-name">显示 R18 插件</span>
+                <code class="pc-perm-code">
+                  默认关闭；开启后才会在插件市场、已安装、开发者模式和侧边栏显示声明为 R18 的插件
+                </code>
+              </div>
+              <el-switch
+                :model-value="overview.showR18"
+                :disabled="showR18Busy"
+                size="small"
+                aria-label="显示 R18 插件"
+                @change="(value) => requestShowR18Change(Boolean(value))"
+              />
+            </div>
+          </div>
+        </div>
+        <template #footer>
+          <el-button :disabled="showR18Busy" @click="ratingDialogOpen = false">完成</el-button>
+        </template>
+      </el-dialog>
+
+      <el-dialog
+        v-model="legalDialogOpen"
+        title="开启 R18 插件显示"
+        class="pc-dialog dlg-md"
+        align-center
+        append-to-body
+        :close-on-click-modal="!showR18Busy"
+        :close-on-press-escape="!showR18Busy"
+        :show-close="!showR18Busy"
+      >
+        <div class="pc-legal-notice">
+          <p>开启「显示 R18 插件」前，请仔细阅读并确认以下协议与法律法规提示：</p>
+          <ol>
+            <li>你已阅读并同意遵守所在国家/地区的法律法规及平台规则，不利用插件从事任何违法违规活动。</li>
+            <li>插件及其内容由第三方提供，VBox 不提供任何内容，也不对第三方插件内容承担责任。</li>
+            <li>你应自行判断插件内容的合法性与适宜性，并承担使用插件产生的一切风险与后果。</li>
+            <li>请妥善保管设备，避免未成年人接触不适宜的内容；因未妥善管理造成的后果由你自行承担。</li>
+            <li>R18 插件可能包含仅限成年人浏览的内容，请确认你已年满 18 周岁，并遵守当地关于成人内容的全部法律法规。</li>
+          </ol>
+          <p>点击「确定」即表示你已阅读、理解并同意上述协议及法律法规要求。</p>
+        </div>
+        <template #footer>
+          <el-button :disabled="showR18Busy" @click="cancelLegalShowR18">取消</el-button>
+          <el-button type="primary" :loading="showR18Busy" @click="confirmLegalShowR18">
+            确定
           </el-button>
         </template>
       </el-dialog>
@@ -3186,6 +3393,35 @@ onBeforeUnmount(() => {
   color: var(--danger);
 }
 
+.pc-pill.is-r18 {
+  border-color: transparent;
+  background: var(--danger);
+  color: #fff;
+  font-weight: 700;
+  letter-spacing: 0.3px;
+}
+
+.pc-legal-notice {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  color: var(--text-regular);
+  font-size: 12.5px;
+  line-height: 1.75;
+}
+
+.pc-legal-notice p {
+  margin: 0;
+}
+
+.pc-legal-notice ol {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding-left: 18px;
+}
+
 .pc-card-foot {
   display: flex;
   align-items: center;
@@ -3488,6 +3724,19 @@ onBeforeUnmount(() => {
   gap: 12px;
   padding: 8px 2px;
   border-bottom: 1px solid var(--border-lighter);
+}
+
+.pc-rating-list {
+  border-top: 0;
+}
+
+.pc-rating-list .pc-perm-row:first-child {
+  padding-top: 4px;
+}
+
+.pc-rating-list .pc-perm-row:last-child {
+  border-bottom: 0;
+  padding-bottom: 4px;
 }
 
 .pc-perm-text {
@@ -3987,5 +4236,10 @@ onBeforeUnmount(() => {
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
+}
+
+.pc-rating-dialog .el-dialog__body {
+  padding-top: 8px;
+  padding-bottom: 8px;
 }
 </style>

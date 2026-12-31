@@ -1455,6 +1455,9 @@ export interface AppPluginNav {
   order: number
 }
 
+/** 插件分级：G（全年龄，默认）/ R18 */
+export type AppPluginRating = 'G' | 'R18'
+
 /** 应用型插件清单（后端 `ext_*` 返回的扁平化详情） */
 export interface AppPluginDetails {
   id: string
@@ -1471,6 +1474,8 @@ export interface AppPluginDetails {
   authorUrl: string
   homepage: string
   license: string
+  /** 分级标签，对应 plugin.json 的 rating，默认 G（全年龄） */
+  rating: AppPluginRating
   permissions: string[]
   net: string[]
   nav: AppPluginNav[]
@@ -1493,6 +1498,8 @@ export interface AppPluginSettings {
 
 export interface AppPluginInfo extends AppPluginDetails, AppPluginSettings {
   enabled: boolean
+  /** 当前分级开关是否允许该插件（G 恒为 true） */
+  ratingAllowed: boolean
   installedAt: number
   /** `local` 或安装来源 URL */
   source: string
@@ -1524,6 +1531,8 @@ export interface AppPluginOverview {
   /** 安全模式：`VBOX_DISABLE_APP_PLUGINS=1` 时为 true */
   disabled: boolean
   lastError: string
+  /** 是否显示 R18 插件（默认关闭；关闭时 R18 插件隐藏且不可用） */
+  showR18: boolean
   plugins: AppPluginInfo[]
 }
 
@@ -1535,6 +1544,8 @@ export interface AppPluginRepoVersion {
   sha256: string
   size: number | null
   publishedAt: string | null
+  /** 分级标签（索引预览用，最终以包内 plugin.json 为准） */
+  rating: AppPluginRating
   permissions: string[]
   net: string[]
 }
@@ -1638,6 +1649,8 @@ export interface ExtDevSessionInfo {
   contributes: {
     nav: AppPluginNav[]
   }
+  rating: AppPluginRating
+  ratingAllowed: boolean
   proxyMode: PluginProxyMode
   customProxy: string
   disabledPermissions: string[]

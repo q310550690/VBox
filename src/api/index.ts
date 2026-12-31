@@ -1165,10 +1165,12 @@ const DEMO_APP_PLUGIN: AppPluginInfo = {
   authorUrl: '',
   homepage: '',
   license: 'MIT',
+  rating: 'G',
   permissions: ['net', 'storage'],
   net: ['api.example.com'],
   nav: [{ id: 'home', title: 'Hello', icon: 'box', page: 'index.html', order: 100 }],
   enabled: true,
+  ratingAllowed: true,
   installedAt: 0,
   source: 'local',
   proxyMode: 'global',
@@ -1182,15 +1184,18 @@ let demoAppPluginEnabled = true
 let demoAppPluginProxyMode: AppPluginInfo['proxyMode'] = 'global'
 let demoAppPluginCustomProxy = ''
 let demoAppPluginDisabledPermissions: string[] = []
+let demoShowR18 = false
 let demoPreviewSeq = 0
 
 function demoAppPluginEntry(): AppPluginInfo {
   const disabled = demoAppPluginDisabledPermissions.filter((item) =>
     DEMO_APP_PLUGIN.permissions.includes(item),
   )
+  const ratingAllowed = DEMO_APP_PLUGIN.rating !== 'R18' || demoShowR18
   return {
     ...DEMO_APP_PLUGIN,
-    enabled: demoAppPluginEnabled,
+    enabled: demoAppPluginEnabled && ratingAllowed,
+    ratingAllowed,
     proxyMode: demoAppPluginProxyMode,
     customProxy: demoAppPluginCustomProxy,
     disabledPermissions: disabled,
@@ -1221,6 +1226,7 @@ function demoAppPluginOverview(): AppPluginOverview {
     sdkVersion: '1.14.0',
     disabled: false,
     lastError: '',
+    showR18: demoShowR18,
     plugins,
   }
 }
@@ -1267,6 +1273,13 @@ export function appPluginCancel(token: string): Promise<void> {
 export function appPluginSetEnabled(id: string, enabled: boolean): Promise<AppPluginOverview> {
   if (!demoMode) return core.extSetEnabled(id, enabled)
   if (id === DEMO_APP_PLUGIN.id) demoAppPluginEnabled = enabled
+  return Promise.resolve(demoAppPluginOverview())
+}
+
+/** 开启 / 关闭「显示 R18 插件」开关 */
+export function appPluginSetShowR18(show: boolean): Promise<AppPluginOverview> {
+  if (!demoMode) return core.extSetShowR18(show)
+  demoShowR18 = show
   return Promise.resolve(demoAppPluginOverview())
 }
 
@@ -1319,6 +1332,7 @@ function demoAppPluginRepoOverview(): AppPluginRepoOverview {
     sha256: '0'.repeat(64),
     size: 24800,
     publishedAt: null,
+    rating: 'G' as const,
     permissions: [...DEMO_APP_PLUGIN.permissions],
     net: [...DEMO_APP_PLUGIN.net],
   }

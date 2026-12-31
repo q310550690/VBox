@@ -56,7 +56,7 @@ function collectPluginNavEntries(
 ): PluginNavEntry[] {
   const entries: PluginNavEntry[] = []
   for (const plugin of installed) {
-    if (!plugin.enabled) continue
+    if (!plugin.enabled || !plugin.ratingAllowed) continue
     for (const nav of plugin.nav) {
       entries.push({
         key: plugin.id,
@@ -72,7 +72,7 @@ function collectPluginNavEntries(
     }
   }
   for (const session of dev) {
-    if (!session.enabled || !session.available) continue
+    if (!session.enabled || !session.available || !session.ratingAllowed) continue
     for (const nav of session.contributes.nav) {
       entries.push({
         key: session.key,
@@ -96,6 +96,8 @@ export const usePluginsStore = defineStore('plugins', {
     return {
       installed: [] as AppPluginInfo[],
       dev: [] as ExtDevSessionInfo[],
+      /** 是否显示 R18 插件（与后端设置同步） */
+      showR18: false,
       loaded: false,
       repoOverview: null as AppPluginRepoOverview | null,
       /** 当前打开中的插件独立窗口（主窗口据此显示占位与「缩回弹窗」） */
@@ -116,6 +118,7 @@ export const usePluginsStore = defineStore('plugins', {
       for (const repo of state.repoOverview?.repos ?? []) {
         for (const plugin of repo.plugins) {
           if (!plugin.updateAvailable || !plugin.latest || !plugin.installedVersion) continue
+          if (plugin.latest.rating === 'R18' && !state.showR18) continue
           if (map.has(plugin.id)) continue
           map.set(plugin.id, {
             id: plugin.id,
@@ -157,6 +160,9 @@ export const usePluginsStore = defineStore('plugins', {
     setDev(list: ExtDevSessionInfo[]) {
       this.dev = markRaw(list)
     },
+    setShowR18(value: boolean) {
+      this.showR18 = value
+    },
     async refresh() {
       const [installedResult, devResult] = await Promise.allSettled([
         api.appPluginOverview(),
@@ -164,6 +170,7 @@ export const usePluginsStore = defineStore('plugins', {
       ])
       if (installedResult.status === 'fulfilled') {
         this.installed = markRaw(installedResult.value.plugins)
+        this.showR18 = installedResult.value.showR18
       }
       if (devResult.status === 'fulfilled') {
         this.dev = markRaw(devResult.value)

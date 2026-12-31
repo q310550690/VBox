@@ -29,7 +29,7 @@ const options = computed<LibrarySourceOption[]>(() => {
   const list = [...LIBRARY_BUILTIN_SOURCES]
   const seen = new Set<string>()
   for (const plugin of plugins.installed) {
-    if (!plugin.id || seen.has(plugin.id)) continue
+    if (!plugin.id || !plugin.ratingAllowed || seen.has(plugin.id)) continue
     seen.add(plugin.id)
     list.push({
       key: pluginSourceKey(plugin.id),
@@ -41,7 +41,7 @@ const options = computed<LibrarySourceOption[]>(() => {
     })
   }
   for (const dev of plugins.dev) {
-    if (!dev.pluginId || !dev.enabled || !dev.available || seen.has(dev.pluginId)) continue
+    if (!dev.pluginId || !dev.enabled || !dev.available || !dev.ratingAllowed || seen.has(dev.pluginId)) continue
     seen.add(dev.pluginId)
     list.push({
       key: pluginSourceKey(dev.pluginId),

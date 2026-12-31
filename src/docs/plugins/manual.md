@@ -95,6 +95,7 @@ export default defineConfig({
   "description": "在 VBox 中刷抖音",
   "author": { "name": "你的名字", "url": "https://example.com" },
   "homepage": "https://github.com/example/vbox-douyin",
+  "rating": "G",
   "permissions": ["net", "media", "player", "download", "storage"],
   "net": [
     "www.douyin.com",
@@ -113,6 +114,7 @@ export default defineConfig({
 - `id` 用反向域名风格，安装后不能变；它是存储、Cookie 和权限的隔离键。
 - `sdk` 写成宿主 SDK 的语义范围，例如 `^1.0.0`。
 - `permissions` 只写真正用到的；`net` 只写真正访问的主机。权限越多、白名单越宽，用户的安装确认页越不信任。
+- `rating` 可选，声明插件分级：`G`（全年龄，默认）或 `R18`（也接受 `ALL` / `全年龄` 并归一化为 `G`）。插件默认按全年龄处理；只有显式声明 `"rating": "R18"` 的插件才受 VBox 插件中心「显示 R18 插件」开关控制——开关默认关闭，关闭时 R18 插件完全隐藏，开启前会弹出协议与法律法规提示，确认后才显示。仅 R18 插件显示醒目的 `R18` 标记。
 - `contributes.nav` 的 `page` 决定侧栏点击后 iframe 的 hash 路由（`#/home`）。一个插件可以提供多个导航项，共用一个 SPA。
 - 开发期可在清单里加 `"dev": { "url": "http://localhost:5173" }` 指定 Vite dev server；VBox 开发者模式里填写的地址优先级更高。打包发布时该字段可保留或删除，正式安装运行不会使用它。
 

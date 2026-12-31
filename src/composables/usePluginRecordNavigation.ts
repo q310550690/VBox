@@ -15,6 +15,10 @@ export function usePluginRecordNavigation() {
     if (!pluginId) return false
     const installed = plugins.installed.find((plugin) => plugin.id === pluginId)
     if (installed) {
+      if (!installed.ratingAllowed) {
+        ui.notify('插件「' + (installed.name || pluginId) + '」为 R18 插件，请先开启「显示 R18 插件」', 'warning')
+        return true
+      }
       const page = installed.nav[0]?.page
       void router.push({
         name: 'plugin',
@@ -24,6 +28,13 @@ export function usePluginRecordNavigation() {
     }
     const dev = plugins.dev.find((item) => item.pluginId === pluginId)
     if (dev) {
+      if (!dev.ratingAllowed) {
+        ui.notify(
+          '开发插件「' + (dev.name || pluginId) + '」为 R18 插件，请先开启「显示 R18 插件」',
+          'warning',
+        )
+        return true
+      }
       if (!dev.enabled || !dev.available) {
         ui.notify(`开发插件「${dev.name || pluginId}」当前不可用`, 'warning')
         return true

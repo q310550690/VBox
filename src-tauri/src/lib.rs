@@ -583,6 +583,7 @@ pub fn run() {
             app_plugins::ext_repo_add,
             app_plugins::ext_repo_remove,
             app_plugins::ext_set_enabled,
+            app_plugins::ext_set_show_r18,
             app_plugins::ext_set_plugin_settings,
             app_plugins::ext_dev_set_plugin_settings,
             app_plugins::ext_uninstall,
