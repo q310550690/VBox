@@ -43,9 +43,11 @@
   background-color: color-mix(in srgb, var(--el-color-primary) 62%, transparent);
 }
 
-/* 给百分比 min-height 一个确定的包含块高度，页面才能真的撑满一屏 */
+/* 撑满一屏：view 用 min-height: 100%（配合列向 flex + 内容壳 flex-grow）即可在内容不足时撑满，
+   不能固定 height: 100%：内容超过一屏时 view 不增高，内容壳被压缩后其 padding-bottom 会被溢出内容覆盖，
+   滚动到底部时最后一屏内容就没有底边距。 */
 .vbox-page-scroll--fill .el-scrollbar__view {
-  height: 100%;
+  height: auto;
 }
 
 /* 整页滚动页面的内容壳：与固定页的 padding/gap 同规格；页头 sticky 在其中吸顶 */
